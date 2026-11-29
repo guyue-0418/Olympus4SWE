@@ -1353,3 +1353,60 @@ class HillclimbReport(FingerprintedModel):
                 )
             prev_iter = row.iteration
         return self
+
+
+ZeusDispatchMode = Literal["autonomous", "collaborative"]
+
+
+class ZeusDispatchedRun(StrictModel):
+    """Structured run card emitted when Zeus dispatches a downstream workflow."""
+
+    run_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    workflow_name: str = Field(min_length=1)
+    workflow_family: str = "sdlc"
+    dispatch_mode: ZeusDispatchMode = "autonomous"
+    status: str = "created"
+    scope_paths: list[str] = Field(default_factory=list)
+    rationale: str = ""
+
+
+class ZeusMessage(StrictModel):
+    """One persisted turn in a workspace-scoped Zeus conversation."""
+
+    message_id: str = Field(default_factory=lambda: new_id("zmsg"))
+    thread_id: str = Field(min_length=1)
+    seq: int = Field(ge=1)
+    role: Literal["user", "assistant"]
+    content: str
+    dispatched_runs: list[ZeusDispatchedRun] = Field(default_factory=list)
+    tool_trace: list[dict[str, Any]] = Field(default_factory=list)
+    token_usage: dict[str, int] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ZeusThread(StrictModel):
+    """Pinned workspace-scoped Zeus Chief-of-Staff conversation header."""
+
+    thread_id: str = Field(default_factory=lambda: new_id("zeus"))
+    workspace_id: str | None = None
+    workspace_root: str | None = None
+    title: str = "Zeus"
+    pinned: bool = True
+    generation: int = Field(default=0, ge=0)
+    message_count: int = Field(default=0, ge=0)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class ZeusTurnResult(StrictModel):
+    """Complete result returned by one Zeus conversational turn."""
+
+    thread: ZeusThread
+    user_message: ZeusMessage
+    assistant_message: ZeusMessage
+    dispatched_runs: list[ZeusDispatchedRun] = Field(default_factory=list)
+    steps_taken: int = Field(default=0, ge=0)
+    stop_reason: str = "completed"
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)

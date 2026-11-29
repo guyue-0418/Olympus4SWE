@@ -679,6 +679,10 @@ export interface components {
             demo_id?: string | null;
             /** Goal */
             goal?: string | null;
+            /** Hillclimb Config */
+            hillclimb_config?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Init Git
              * @default false

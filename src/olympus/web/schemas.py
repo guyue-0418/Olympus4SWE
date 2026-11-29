@@ -224,6 +224,7 @@ class CreateRunRequest(StrictModel):
     task_type: TaskType | None = None
     base_ref: str | None = None
     scope_paths: list[str] | None = None
+    hillclimb_config: dict[str, Any] | None = None
     init_git: bool = False
 
 

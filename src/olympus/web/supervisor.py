@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import olympus.harness.activity as activity
-from olympus.core.contracts import ApprovalTarget, GoalSpec, RunStatus
+from olympus.core.contracts import ApprovalTarget, GoalSpec, HillclimbConfig, RunStatus
 from olympus.core.control import has_unfulfilled_revision, latest_revision_event_seq
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.graph import (
@@ -478,6 +478,9 @@ class RunSupervisor:
                 "scope_paths": list(snap.get("scope_paths") or []),
                 "_runtime": runtime,
             }
+            recorded_hc = self._recorded_hillclimb_config(run_id)
+            if recorded_hc is not None:
+                state["hillclimb_config"] = recorded_hc
             if snap["spec"] is not None:
                 state["spec"] = snap["spec"].model_dump(mode="json")
             if snap["design"] is not None:
@@ -1017,9 +1020,25 @@ class RunSupervisor:
         task_type: str = "feature",
         base_ref: str | None = None,
         scope_paths: list[str] | None = None,
+        hillclimb_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create a run and drive its workflow until a human gate or completion."""
         definition = load_workflow(workflow_name)
+        needs_hillclimb = any(node.type == "hillclimb_loop" for node in definition.nodes)
+        validated_hc: dict[str, Any] | None = None
+        if hillclimb_config is not None:
+            from pydantic import ValidationError
+
+            try:
+                validated_hc = HillclimbConfig.model_validate(hillclimb_config).model_dump(
+                    mode="json"
+                )
+            except ValidationError as exc:
+                raise ValueError(f"Invalid hillclimb_config: {exc}") from exc
+        elif needs_hillclimb:
+            raise ValueError(
+                f"Workflow '{definition.name}' requires a valid 'hillclimb_config' object"
+            )
         config = dict(provider_config) if provider_config else {"provider": "auto"}
         driver_config = ExecutionDriversConfig.resolve(
             worker_driver=worker_driver,
@@ -1041,20 +1060,23 @@ class RunSupervisor:
             actor="supervisor",
         )
         cleaned_constraints = [str(c).strip() for c in (constraints or []) if str(c).strip()]
+        input_payload: dict[str, Any] = {
+            "raw_input": raw_input,
+            "constraints": cleaned_constraints,
+            "workspace_id": workspace_id,
+            "workspace_mode": workspace_mode,
+            "task_type": task_type,
+            "base_ref": base_ref,
+            "scope_paths": normalized_scope,
+        }
+        if validated_hc is not None:
+            input_payload["hillclimb_config"] = validated_hc
         self.store.append_event(
             run_id=run_id,
             stage="graph",
             event_type="graph.input_recorded",
             actor="supervisor",
-            payload={
-                "raw_input": raw_input,
-                "constraints": cleaned_constraints,
-                "workspace_id": workspace_id,
-                "workspace_mode": workspace_mode,
-                "task_type": task_type,
-                "base_ref": base_ref,
-                "scope_paths": normalized_scope,
-            },
+            payload=input_payload,
         )
         with self._guard:
             self._managed_runs.add(run_id)
@@ -1102,6 +1124,14 @@ class RunSupervisor:
                 if isinstance(items, list):
                     return [str(item).strip() for item in items if str(item).strip()]
         return []
+
+    def _recorded_hillclimb_config(self, run_id: str) -> dict[str, Any] | None:
+        for ev in reversed(self.store.list_events(run_id, after_seq=0)):
+            if ev.event_type == "graph.input_recorded":
+                cfg = ev.payload.get("hillclimb_config")
+                if isinstance(cfg, dict):
+                    return dict(cfg)
+        return None
 
     def resume_run(self, run_id: str, *, sync: bool = False) -> dict[str, Any]:
         """Advance a paused/awaiting run to its next gate or completion."""

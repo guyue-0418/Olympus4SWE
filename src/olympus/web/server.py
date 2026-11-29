@@ -1531,6 +1531,21 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
                 "spec_only runs cannot enter an execution workflow "
                 "without binding an explicit target workspace"
             )
+        needs_hillclimb = any(node.type == "hillclimb_loop" for node in workflow_def.nodes)
+        validated_hillclimb: dict[str, Any] | None = None
+        if payload.hillclimb_config is not None:
+            from olympus.core.contracts import HillclimbConfig
+
+            try:
+                validated_hillclimb = HillclimbConfig.model_validate(
+                    payload.hillclimb_config
+                ).model_dump(mode="json")
+            except ValidationError as exc:
+                raise ValueError(f"Invalid hillclimb_config: {exc}") from exc
+        elif needs_hillclimb:
+            raise ValueError(
+                f"Workflow '{resolved_workflow}' requires a valid 'hillclimb_config' object"
+            )
 
         scope = service.prepare_run_scope(
             workspace_id=payload.workspace_id,
@@ -1557,6 +1572,7 @@ def create_fastapi_app(app: AriadneApp) -> FastAPI:
             task_type=scope.task_type,
             base_ref=scope.base_ref,
             scope_paths=scope.scope_paths,
+            hillclimb_config=validated_hillclimb,
         )
         return {"ok": True, **started}
 

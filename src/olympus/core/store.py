@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from pydantic import ValidationError
 
@@ -25,6 +25,9 @@ from olympus.core.contracts import (
     TaskNode,
     TaskPlan,
     TaskStatus,
+    ZeusDispatchedRun,
+    ZeusMessage,
+    ZeusThread,
     new_id,
     utc_now,
 )
@@ -131,6 +134,38 @@ CREATE TABLE IF NOT EXISTS workspaces (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS zeus_threads (
+    thread_id TEXT PRIMARY KEY,
+    workspace_id TEXT,
+    workspace_root TEXT,
+    scope_key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 1,
+    generation INTEGER NOT NULL DEFAULT 0,
+    pending_session_context_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_zeus_threads_workspace
+ON zeus_threads (workspace_id, workspace_root);
+
+CREATE TABLE IF NOT EXISTS zeus_messages (
+    message_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES zeus_threads (thread_id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    dispatched_runs_json TEXT NOT NULL DEFAULT '[]',
+    tool_trace_json TEXT NOT NULL DEFAULT '[]',
+    token_usage_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE (thread_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_zeus_messages_thread
+ON zeus_messages (thread_id, seq);
 """
 
 
@@ -155,8 +190,23 @@ class RunStore:
         try:
             conn.executescript(_SCHEMA_SQL)
             self._migrate_runs_columns(conn)
+            self._migrate_zeus_threads_columns(conn)
         finally:
             conn.close()
+
+    def _migrate_zeus_threads_columns(self, conn: sqlite3.Connection) -> None:
+        existing = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(zeus_threads)").fetchall()
+        }
+        additions: dict[str, str] = {
+            "generation": "generation INTEGER NOT NULL DEFAULT 0",
+            "pending_session_context_json": "pending_session_context_json TEXT",
+        }
+        for column, ddl in additions.items():
+            if column in existing:
+                continue
+            conn.execute(f"ALTER TABLE zeus_threads ADD COLUMN {ddl}")
 
     def _migrate_runs_columns(self, conn: sqlite3.Connection) -> None:
         """Idempotently add columns introduced after the initial schema shipped."""
@@ -549,6 +599,7 @@ class RunStore:
         task_type: str = "feature",
         base_ref: str | None = None,
         scope_paths: Sequence[str] | None = None,
+        zeus_turn_fence: tuple[str, int, int] | None = None,
     ) -> str:
         rid = run_id or new_id("run")
         policy = budget_policy or BudgetPolicy()
@@ -563,6 +614,14 @@ class RunStore:
         cleaned_scope = [str(item) for item in (scope_paths or [])]
         scope_json = json.dumps(cleaned_scope, ensure_ascii=False) if cleaned_scope else None
         with self._tx() as conn:
+            if zeus_turn_fence is not None:
+                z_tid, z_gen, z_seq = zeus_turn_fence
+                self._assert_zeus_turn_fresh_in_tx(
+                    conn,
+                    z_tid,
+                    expected_generation=z_gen,
+                    expected_prev_seq=z_seq,
+                )
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -1360,6 +1419,8 @@ class RunStore:
         *,
         limit: int | None = 50,
         workspace_id: str | None = None,
+        workspace_root: Path | str | None = None,
+        unbound_only: bool = False,
         workspace_mode: str | None = None,
         task_type: str | None = None,
         include_archived: bool = True,
@@ -1367,12 +1428,17 @@ class RunStore:
         """List runs newest-first with optional Scope/Type/archive filters."""
         clauses: list[str] = []
         params: list[Any] = []
+        if unbound_only:
+            clauses.append("r.workspace_id IS NULL AND r.workspace_root IS NULL")
         if workspace_id is not None:
             clauses.append(
                 "(r.workspace_id = ? OR (r.workspace_id IS NULL AND r.workspace_root = "
                 "(SELECT root_path FROM workspaces WHERE workspace_id = ?)))"
             )
             params.extend((workspace_id, workspace_id))
+        if workspace_root is not None:
+            clauses.append("r.workspace_root = ?")
+            params.append(self.canonical_root(workspace_root))
         if workspace_mode is not None:
             clauses.append("r.workspace_mode = ?")
             params.append(workspace_mode)
@@ -1623,3 +1689,396 @@ class RunStore:
             return self.list_events_in_tx(conn, run_id, after_seq=after_seq)
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------ Zeus threads
+
+    @classmethod
+    def _zeus_scope_key(
+        cls,
+        *,
+        workspace_id: str | None = None,
+        workspace_root: Path | str | None = None,
+    ) -> tuple[str, str | None, str | None]:
+        cleaned_id = (
+            workspace_id.strip()
+            if isinstance(workspace_id, str) and workspace_id.strip()
+            else None
+        )
+        canonical_root = cls.canonical_root(workspace_root) if workspace_root is not None else None
+        if cleaned_id is not None:
+            return f"ws:{cleaned_id}", cleaned_id, canonical_root
+        if canonical_root is not None:
+            return f"root:{canonical_root}", None, canonical_root
+        return "global", None, None
+
+    @staticmethod
+    def _zeus_thread_from_row(row: sqlite3.Row) -> ZeusThread:
+        return ZeusThread(
+            thread_id=str(row["thread_id"]),
+            workspace_id=row["workspace_id"],
+            workspace_root=row["workspace_root"],
+            title=str(row["title"]),
+            pinned=bool(row["pinned"]),
+            generation=int(row["generation"]),
+            message_count=int(row["message_count"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _zeus_message_from_row(row: sqlite3.Row) -> ZeusMessage:
+        raw_runs = json.loads(row["dispatched_runs_json"] or "[]")
+        raw_trace = json.loads(row["tool_trace_json"] or "[]")
+        raw_usage = json.loads(row["token_usage_json"] or "{}")
+        return ZeusMessage(
+            message_id=str(row["message_id"]),
+            thread_id=str(row["thread_id"]),
+            seq=int(row["seq"]),
+            role=cast(Literal["user", "assistant"], row["role"]),
+            content=str(row["content"]),
+            dispatched_runs=[ZeusDispatchedRun.model_validate(item) for item in raw_runs],
+            tool_trace=list(raw_trace) if isinstance(raw_trace, list) else [],
+            token_usage={
+                str(k): int(v)
+                for k, v in (raw_usage.items() if isinstance(raw_usage, dict) else ())
+            },
+            created_at=row["created_at"],
+        )
+
+    def get_or_create_zeus_thread(
+        self,
+        *,
+        workspace_id: str | None = None,
+        workspace_root: Path | str | None = None,
+        title: str | None = None,
+    ) -> ZeusThread:
+        """Return the pinned Zeus conversation for a workspace scope, creating it idempotently."""
+        scope_key, cleaned_id, canonical_root = self._zeus_scope_key(
+            workspace_id=workspace_id,
+            workspace_root=workspace_root,
+        )
+        default_title = title.strip() if isinstance(title, str) and title.strip() else ""
+        if not default_title:
+            if canonical_root:
+                default_title = f"[Zeus] {Path(canonical_root).name}"
+            elif cleaned_id:
+                default_title = f"[Zeus] {cleaned_id}"
+            else:
+                default_title = "[Zeus] Global"
+        now = utc_now().isoformat()
+        with self._tx() as conn:
+            row = conn.execute(
+                """
+                SELECT t.*, (SELECT COUNT(*) FROM zeus_messages m WHERE m.thread_id = t.thread_id)
+                       AS message_count
+                FROM zeus_threads AS t
+                WHERE t.scope_key = ?
+                """,
+                (scope_key,),
+            ).fetchone()
+            if row is not None:
+                if canonical_root and not row["workspace_root"]:
+                    conn.execute(
+                        """
+                        UPDATE zeus_threads
+                        SET workspace_root = ?, updated_at = ?
+                        WHERE thread_id = ?
+                        """,
+                        (canonical_root, now, row["thread_id"]),
+                    )
+                    row = conn.execute(
+                        """
+                        SELECT t.*,
+                               (SELECT COUNT(*) FROM zeus_messages m
+                                WHERE m.thread_id = t.thread_id) AS message_count
+                        FROM zeus_threads AS t
+                        WHERE t.thread_id = ?
+                        """,
+                        (row["thread_id"],),
+                    ).fetchone()
+                return self._zeus_thread_from_row(row)
+
+            thread_id = new_id("zeus")
+            conn.execute(
+                """
+                INSERT INTO zeus_threads (
+                    thread_id, workspace_id, workspace_root, scope_key,
+                    title, pinned, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (thread_id, cleaned_id, canonical_root, scope_key, default_title, now, now),
+            )
+            created = conn.execute(
+                """
+                SELECT t.*, 0 AS message_count
+                FROM zeus_threads AS t
+                WHERE t.thread_id = ?
+                """,
+                (thread_id,),
+            ).fetchone()
+            return self._zeus_thread_from_row(created)
+
+    def get_zeus_thread(self, thread_id: str) -> ZeusThread | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT t.*, (SELECT COUNT(*) FROM zeus_messages m WHERE m.thread_id = t.thread_id)
+                       AS message_count
+                FROM zeus_threads AS t
+                WHERE t.thread_id = ?
+                """,
+                (thread_id,),
+            ).fetchone()
+            return self._zeus_thread_from_row(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def list_zeus_threads(
+        self,
+        *,
+        workspace_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ZeusThread]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if workspace_id is not None:
+            clauses.append("t.workspace_id = ?")
+            params.append(workspace_id)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(limit)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT t.*, (SELECT COUNT(*) FROM zeus_messages m WHERE m.thread_id = t.thread_id)
+                       AS message_count
+                FROM zeus_threads AS t
+                {where}ORDER BY t.pinned DESC, t.updated_at DESC, t.rowid DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            return [self._zeus_thread_from_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def _assert_zeus_turn_fresh_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        thread_id: str,
+        *,
+        expected_generation: int,
+        expected_prev_seq: int,
+    ) -> None:
+        thread_row = conn.execute(
+            "SELECT generation FROM zeus_threads WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+        if thread_row is None:
+            raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+        current_gen = int(thread_row["generation"])
+        if current_gen != expected_generation:
+            raise ConcurrencyConflictError(
+                f"Zeus thread '{thread_id}' generation changed "
+                f"(expected {expected_generation}, actual {current_gen})"
+            )
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM zeus_messages WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+        current_max_seq = int(row["max_seq"])
+        if current_max_seq != expected_prev_seq:
+            raise ConcurrencyConflictError(
+                f"Zeus thread '{thread_id}' advanced concurrently "
+                f"(expected seq {expected_prev_seq}, actual {current_max_seq})"
+            )
+
+    def assert_zeus_turn_fresh(
+        self,
+        thread_id: str,
+        *,
+        expected_generation: int,
+        expected_prev_seq: int,
+    ) -> None:
+        """Verify that a Zeus thread has not reset or advanced before side-effecting dispatch."""
+        conn = self._connect()
+        try:
+            self._assert_zeus_turn_fresh_in_tx(
+                conn,
+                thread_id,
+                expected_generation=expected_generation,
+                expected_prev_seq=expected_prev_seq,
+            )
+        finally:
+            conn.close()
+
+    def append_zeus_message(
+        self,
+        thread_id: str,
+        *,
+        role: Literal["user", "assistant"],
+        content: str,
+        dispatched_runs: Sequence[ZeusDispatchedRun] = (),
+        tool_trace: Sequence[Mapping[str, Any]] = (),
+        token_usage: Mapping[str, int] | None = None,
+        expected_generation: int | None = None,
+        expected_prev_seq: int | None = None,
+    ) -> ZeusMessage:
+        now = utc_now().isoformat()
+        message_id = new_id("zmsg")
+        runs_json = json.dumps(
+            [item.model_dump(mode="json") for item in dispatched_runs],
+            ensure_ascii=False,
+        )
+        trace_json = json.dumps([dict(item) for item in tool_trace], ensure_ascii=False)
+        usage_json = json.dumps(
+            {str(k): int(v) for k, v in (token_usage or {}).items()},
+            ensure_ascii=False,
+        )
+        with self._tx() as conn:
+            thread_row = conn.execute(
+                "SELECT generation FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if thread_row is None:
+                raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+            current_gen = int(thread_row["generation"])
+            if expected_generation is not None and current_gen != expected_generation:
+                raise ConcurrencyConflictError(
+                    f"Zeus thread '{thread_id}' generation changed "
+                    f"(expected {expected_generation}, actual {current_gen})"
+                )
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM zeus_messages WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            current_max_seq = int(row["max_seq"])
+            if expected_prev_seq is not None and current_max_seq != expected_prev_seq:
+                raise ConcurrencyConflictError(
+                    f"Zeus thread '{thread_id}' advanced concurrently "
+                    f"(expected seq {expected_prev_seq}, actual {current_max_seq})"
+                )
+            next_seq = current_max_seq + 1
+            conn.execute(
+                """
+                INSERT INTO zeus_messages (
+                    message_id, thread_id, seq, role, content,
+                    dispatched_runs_json, tool_trace_json, token_usage_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message_id,
+                    thread_id,
+                    next_seq,
+                    role,
+                    content,
+                    runs_json,
+                    trace_json,
+                    usage_json,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE zeus_threads SET updated_at = ? WHERE thread_id = ?",
+                (now, thread_id),
+            )
+            created = conn.execute(
+                "SELECT * FROM zeus_messages WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            return self._zeus_message_from_row(created)
+
+    def list_zeus_messages(
+        self,
+        thread_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int | None = None,
+    ) -> list[ZeusMessage]:
+        params: list[Any] = [thread_id, after_seq]
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT ?"
+            params.append(limit)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM zeus_messages
+                WHERE thread_id = ? AND seq > ?
+                ORDER BY seq ASC{limit_sql}
+                """,
+                tuple(params),
+            ).fetchall()
+            return [self._zeus_message_from_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def set_zeus_pending_session_context(
+        self,
+        thread_id: str,
+        context: Mapping[str, Any] | None,
+    ) -> None:
+        """Persist or clear pending ``session start --workflow auto`` options on a Zeus thread."""
+        now = utc_now().isoformat()
+        encoded = (
+            json.dumps(dict(context), ensure_ascii=False, sort_keys=True)
+            if context is not None
+            else None
+        )
+        with self._tx() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if exists is None:
+                raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+            conn.execute(
+                """
+                UPDATE zeus_threads
+                SET pending_session_context_json = ?, updated_at = ?
+                WHERE thread_id = ?
+                """,
+                (encoded, now, thread_id),
+            )
+
+    def get_zeus_pending_session_context(self, thread_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT pending_session_context_json FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if row is None or not row["pending_session_context_json"]:
+                return None
+            parsed = json.loads(row["pending_session_context_json"])
+            return dict(parsed) if isinstance(parsed, dict) else None
+        finally:
+            conn.close()
+
+    def reset_zeus_thread(self, thread_id: str) -> int:
+        """Clear all messages in a Zeus thread, incrementing generation to fence stale turns."""
+        now = utc_now().isoformat()
+        with self._tx() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM zeus_threads WHERE thread_id = ?",
+                (thread_id,),
+            ).fetchone()
+            if exists is None:
+                raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+            cursor = conn.execute(
+                "DELETE FROM zeus_messages WHERE thread_id = ?",
+                (thread_id,),
+            )
+            conn.execute(
+                """
+                UPDATE zeus_threads
+                SET generation = generation + 1,
+                    pending_session_context_json = NULL,
+                    updated_at = ?
+                WHERE thread_id = ?
+                """,
+                (now, thread_id),
+            )
+            return int(cursor.rowcount)

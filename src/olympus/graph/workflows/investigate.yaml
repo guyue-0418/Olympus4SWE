@@ -4,7 +4,7 @@ description: >-
   mutation (write_scope=[]) and emits a structured EvidenceBrief mechanism report grounded in
   verified file:line facts.
 family: pstack
-autonomy: autonomous_hard_stops
+autonomy: read_only
 applicable_scenarios:
   - read-only root-cause forensics and "why does this happen?" codebase investigations
   - runtime failure trace analysis and file:line mechanism diagnosis with zero workspace mutation

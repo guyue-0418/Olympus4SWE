@@ -28,6 +28,7 @@ from olympus.core.contracts import (
     TaskNode,
     TaskPlan,
     TaskStatus,
+    ZeusDispatchedRun,
 )
 from olympus.core.control import (
     RunControl,
@@ -133,6 +134,7 @@ class SessionConfig:
     workflow_explicit: bool = True
     gate_policy: GatePolicyName | None = None
     step_mode: StepMode = StepMode.EXECUTE
+    step_mode_explicit: bool = True
     provider: str = "auto"
     model: str | None = None
     base_url: str | None = None
@@ -281,6 +283,12 @@ def _recorded_workspace(state_dir: Path | str | None, run_id: str) -> Path | Non
         row = conn.execute(
             "SELECT workspace_root FROM runs WHERE run_id = ?", (run_id,)
         ).fetchone()
+        if row is None:
+            with suppress(sqlite3.Error):
+                row = conn.execute(
+                    "SELECT workspace_root FROM zeus_threads WHERE thread_id = ?",
+                    (run_id,),
+                ).fetchone()
     except sqlite3.Error:
         return None
     finally:
@@ -338,6 +346,7 @@ class SessionRunner:
         constraints: list[str] | None = None,
         hillclimb_config: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        zeus_turn_fence: tuple[str, int, int] | None = None,
     ) -> SessionEnvelope:
         """Create a run and drive it until a pause or completion."""
         clean_goal = goal.strip()
@@ -346,13 +355,204 @@ class SessionRunner:
                 error="session start requires a non-empty goal",
                 step_mode=self.config.step_mode,
             )
-        try:
-            definition = load_workflow(self.config.workflow)
-        except Exception as exc:  # noqa: BLE001 - surfaced as a stable failed envelope
-            return SessionEnvelope.failure(
-                error=str(exc), step_mode=self.config.step_mode, workflow=self.config.workflow
+        if self.config.workflow.strip().lower() == "auto":
+            return self._start_via_zeus(
+                goal=clean_goal,
+                title=title,
+                constraints=constraints,
+                hillclimb_config=hillclimb_config,
+                metadata=metadata,
             )
-        workflow_path = _yaml_workflow_path(self.config.workflow)
+        return self._start_with_workflow(
+            workflow=self.config.workflow,
+            goal=clean_goal,
+            title=title,
+            constraints=constraints,
+            hillclimb_config=hillclimb_config,
+            metadata=metadata,
+            zeus_turn_fence=zeus_turn_fence,
+        )
+
+    def _start_via_zeus(
+        self,
+        *,
+        goal: str,
+        title: str | None = None,
+        constraints: list[str] | None = None,
+        hillclimb_config: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        thread_id: str | None = None,
+    ) -> SessionEnvelope:
+        from dataclasses import replace
+
+        from olympus.session.zeus import (
+            WorkspaceModeName,
+            ZeusConfig,
+            ZeusDispatchRequest,
+            ZeusService,
+        )
+
+        provider = self._provider()
+        effective_caller_hc = (
+            dict(hillclimb_config)
+            if hillclimb_config is not None
+            else (
+                dict(self.config.hillclimb_config)
+                if self.config.hillclimb_config is not None
+                else None
+            )
+        )
+        ws_mode: WorkspaceModeName = (
+            "greenfield"
+            if self.config.workspace_mode == "greenfield"
+            else "spec_only"
+            if self.config.workspace_mode == "spec_only"
+            else "brownfield"
+        )
+        created_runs: list[tuple[str, WorkflowDefinition, str]] = []
+
+        if thread_id is not None:
+            resolved_thread = self.store.get_zeus_thread(thread_id)
+            if resolved_thread is None:
+                return SessionEnvelope.failure(
+                    error=f"Zeus thread '{thread_id}' not found",
+                    run_id=thread_id,
+                    step_mode=self.config.step_mode,
+                    workflow="auto",
+                )
+        else:
+            resolved_thread = self.store.get_or_create_zeus_thread(
+                workspace_id=self.config.workspace_id,
+                workspace_root=self.workspace_root,
+            )
+
+        def _dispatch_and_create(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
+            merged_constraints = list(dict.fromkeys([*(constraints or []), *req.constraints]))
+            merged_scope = list(dict.fromkeys([*self.config.scope_paths, *req.scope_paths]))
+            merged_meta: dict[str, Any] = {
+                **dict(metadata or {}),
+                "dispatched_by": "zeus",
+                "zeus_thread_id": resolved_thread.thread_id,
+                "zeus_rationale": req.rationale,
+            }
+            effective_hc = (
+                effective_caller_hc
+                if effective_caller_hc is not None
+                else req.hillclimb_config
+            )
+            run_id, definition, clean_goal = self._create_run_record(
+                workflow=req.workflow_name,
+                goal=req.raw_input,
+                title=title or req.title,
+                constraints=merged_constraints,
+                hillclimb_config=effective_hc,
+                metadata=merged_meta,
+                workspace_mode_override=req.workspace_mode,
+                task_type_override=req.task_type,
+                base_ref_override=req.base_ref,
+                scope_paths_override=merged_scope,
+                zeus_turn_fence=req.turn_fence,
+            )
+            created_runs.append((run_id, definition, clean_goal))
+            return ZeusDispatchedRun(
+                run_id=run_id,
+                title=title or req.title,
+                workflow_name=definition.name,
+                workflow_family=req.workflow_family,
+                dispatch_mode=req.dispatch_mode,
+                status="created",
+                scope_paths=merged_scope,
+                rationale=req.rationale,
+            )
+
+        zeus = ZeusService(
+            store=self.store,
+            provider=provider,
+            config=ZeusConfig(
+                workspace_root=self.workspace_root,
+                workspace_id=self.config.workspace_id,
+                default_workspace_mode=ws_mode,
+                default_base_ref=self.config.base_ref,
+                max_dispatches_per_turn=1,
+            ),
+            run_dispatcher=_dispatch_and_create,
+        )
+        turn, _ = zeus.send_message(
+            goal,
+            thread_id=resolved_thread.thread_id,
+            constraints=list(constraints or []),
+            hillclimb_config=effective_caller_hc,
+        )
+        zeus_usage = TokenUsageSummary(
+            llm_calls=turn.steps_taken,
+            input_tokens=turn.input_tokens,
+            output_tokens=turn.output_tokens,
+            total_tokens=turn.input_tokens + turn.output_tokens,
+            by_actor={
+                "zeus": ActorTokenUsage(
+                    llm_calls=turn.steps_taken,
+                    input_tokens=turn.input_tokens,
+                    output_tokens=turn.output_tokens,
+                    total_tokens=turn.input_tokens + turn.output_tokens,
+                )
+            },
+        )
+        if not created_runs:
+            pending_ctx: dict[str, Any] = {
+                "title": title,
+                "constraints": list(constraints or []),
+                "step_mode": self.config.step_mode.value,
+                "gate_policy": (
+                    self.config.gate_policy.value
+                    if self.config.gate_policy is not None
+                    else None
+                ),
+                "hillclimb_config": effective_caller_hc,
+                "workspace_mode": ws_mode,
+                "task_type": self.config.task_type,
+                "base_ref": self.config.base_ref,
+                "scope_paths": list(self.config.scope_paths),
+                "metadata": {**dict(self.config.metadata), **dict(metadata or {})},
+            }
+            self.store.set_zeus_pending_session_context(turn.thread.thread_id, pending_ctx)
+            return SessionEnvelope(
+                run_id=turn.thread.thread_id,
+                status=SessionStatus.NEEDS_INPUT,
+                pause_kind=PauseKind.CLARIFY,
+                step_mode=self.config.step_mode,
+                workflow="auto",
+                message=turn.assistant_message.content,
+                token_usage=zeus_usage,
+            )
+
+        self.store.set_zeus_pending_session_context(turn.thread.thread_id, None)
+        run_id, definition, clean_goal = created_runs[0]
+        del replace
+        return self._drive(
+            run_id=run_id,
+            raw_input=clean_goal,
+            start_from=None,
+            definition=definition,
+        )
+
+    def _create_run_record(
+        self,
+        *,
+        workflow: str,
+        goal: str,
+        title: str | None = None,
+        constraints: list[str] | None = None,
+        hillclimb_config: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        workspace_mode_override: str | None = None,
+        task_type_override: str | None = None,
+        base_ref_override: str | None = None,
+        scope_paths_override: list[str] | None = None,
+        zeus_turn_fence: tuple[str, int, int] | None = None,
+    ) -> tuple[str, WorkflowDefinition, str]:
+        clean_goal = goal.strip()
+        definition = load_workflow(workflow)
+        workflow_path = _yaml_workflow_path(workflow)
         clean_constraints = [str(item).strip() for item in (constraints or []) if str(item).strip()]
         explicit_meta = dict(metadata or {})
         merged_metadata: dict[str, Any] = {
@@ -380,6 +580,11 @@ class SessionRunner:
             merged_metadata["hillclimb_config"] = effective_hillclimb_cfg
         drivers = self._drivers_config()
         provider_config = self._provider_config()
+        effective_scope = (
+            list(scope_paths_override)
+            if scope_paths_override is not None
+            else list(self.config.scope_paths)
+        )
         run_id = self.store.create_run(
             title=title or clean_goal[:60],
             mode=RunMode.EXECUTION,
@@ -388,11 +593,12 @@ class SessionRunner:
             execution_drivers=drivers.model_dump(mode="json"),
             workspace_root=self.workspace_root,
             workspace_id=self.config.workspace_id,
-            workspace_mode=self.config.workspace_mode,
-            task_type=self.config.task_type,
-            base_ref=self.config.base_ref,
-            scope_paths=list(self.config.scope_paths),
+            workspace_mode=workspace_mode_override or self.config.workspace_mode,
+            task_type=task_type_override or self.config.task_type,
+            base_ref=base_ref_override if base_ref_override is not None else self.config.base_ref,
+            scope_paths=effective_scope,
             actor="session",
+            zeus_turn_fence=zeus_turn_fence,
         )
         toplevel = _git_toplevel(self.workspace_root)
         started_payload: dict[str, Any] = {
@@ -417,6 +623,43 @@ class SessionRunner:
             actor="session",
             payload=started_payload,
         )
+        return run_id, definition, clean_goal
+
+    def _start_with_workflow(
+        self,
+        *,
+        workflow: str,
+        goal: str,
+        title: str | None = None,
+        constraints: list[str] | None = None,
+        hillclimb_config: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        workspace_mode_override: str | None = None,
+        task_type_override: str | None = None,
+        base_ref_override: str | None = None,
+        scope_paths_override: list[str] | None = None,
+        zeus_turn_fence: tuple[str, int, int] | None = None,
+    ) -> SessionEnvelope:
+        try:
+            run_id, definition, clean_goal = self._create_run_record(
+                workflow=workflow,
+                goal=goal,
+                title=title,
+                constraints=constraints,
+                hillclimb_config=hillclimb_config,
+                metadata=metadata,
+                workspace_mode_override=workspace_mode_override,
+                task_type_override=task_type_override,
+                base_ref_override=base_ref_override,
+                scope_paths_override=scope_paths_override,
+                zeus_turn_fence=zeus_turn_fence,
+            )
+        except ConcurrencyConflictError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - surfaced as a stable failed envelope
+            return SessionEnvelope.failure(
+                error=str(exc), step_mode=self.config.step_mode, workflow=workflow
+            )
         return self._drive(
             run_id=run_id,
             raw_input=clean_goal,
@@ -427,6 +670,96 @@ class SessionRunner:
     def reply(self, *, run_id: str, message: str) -> SessionEnvelope:
         """Route one free-form reply and continue the same workflow."""
         text = message.strip()
+        zeus_thread = self.store.get_zeus_thread(run_id)
+        if zeus_thread is not None:
+            if zeus_thread.workspace_root:
+                recorded_root = Path(zeus_thread.workspace_root).resolve()
+                if recorded_root != self.workspace_root:
+                    return SessionEnvelope.failure(
+                        error=(
+                            f"--workspace {self.workspace_root} does not match the Zeus thread's "
+                            f"recorded workspace {recorded_root}; refusing to continue in a "
+                            "different repository"
+                        ),
+                        run_id=run_id,
+                        step_mode=self.config.step_mode,
+                        workflow="auto",
+                    )
+            pending_ctx = self.store.get_zeus_pending_session_context(zeus_thread.thread_id) or {}
+            restored_step_mode = self.config.step_mode
+            if not self.config.step_mode_explicit and isinstance(
+                pending_ctx.get("step_mode"), str
+            ):
+                with suppress(ValueError):
+                    restored_step_mode = StepMode(pending_ctx["step_mode"])
+            restored_gate_policy = self.config.gate_policy
+            if restored_gate_policy is None and isinstance(pending_ctx.get("gate_policy"), str):
+                with suppress(ValueError):
+                    restored_gate_policy = GatePolicyName(pending_ctx["gate_policy"])
+            if not text:
+                return SessionEnvelope(
+                    run_id=run_id,
+                    status=SessionStatus.NEEDS_INPUT,
+                    pause_kind=PauseKind.CLARIFY,
+                    step_mode=restored_step_mode,
+                    workflow="auto",
+                    message="Reply was empty; please answer Zeus's clarifying question.",
+                )
+            from dataclasses import replace
+
+            restored_cfg = replace(
+                self.config,
+                step_mode=restored_step_mode,
+                gate_policy=restored_gate_policy,
+                workspace_mode=str(
+                    pending_ctx.get("workspace_mode") or self.config.workspace_mode
+                ),
+                task_type=str(pending_ctx.get("task_type") or self.config.task_type),
+                base_ref=(
+                    self.config.base_ref
+                    if self.config.base_ref is not None
+                    else pending_ctx.get("base_ref")
+                ),
+                scope_paths=list(
+                    self.config.scope_paths or pending_ctx.get("scope_paths") or []
+                ),
+                hillclimb_config=(
+                    self.config.hillclimb_config
+                    if self.config.hillclimb_config is not None
+                    else (
+                        dict(pending_ctx["hillclimb_config"])
+                        if isinstance(pending_ctx.get("hillclimb_config"), dict)
+                        else None
+                    )
+                ),
+                metadata={
+                    **(
+                        dict(pending_ctx["metadata"])
+                        if isinstance(pending_ctx.get("metadata"), dict)
+                        else {}
+                    ),
+                    **dict(self.config.metadata),
+                },
+            )
+            restored_runner = SessionRunner(restored_cfg)
+            restored_constraints = (
+                [str(c) for c in pending_ctx["constraints"]]
+                if isinstance(pending_ctx.get("constraints"), list)
+                else None
+            )
+            restored_title = (
+                str(pending_ctx["title"])
+                if isinstance(pending_ctx.get("title"), str) and pending_ctx["title"].strip()
+                else None
+            )
+            return restored_runner._start_via_zeus(
+                goal=text,
+                title=restored_title,
+                constraints=restored_constraints,
+                hillclimb_config=restored_cfg.hillclimb_config,
+                metadata=restored_cfg.metadata,
+                thread_id=zeus_thread.thread_id,
+            )
         try:
             snap = self.store.get_run(run_id)
         except NotFoundError as exc:

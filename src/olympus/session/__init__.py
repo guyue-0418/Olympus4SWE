@@ -15,6 +15,15 @@ from olympus.session.runner import (
     resolve_state_dir,
     resolve_workspace_binding,
 )
+from olympus.session.zeus import (
+    ZeusConfig,
+    ZeusDispatchRequest,
+    ZeusRunDispatcher,
+    ZeusService,
+    ZeusToolkit,
+    load_workflow_catalog,
+    summarize_workflow_catalog,
+)
 
 __all__ = [
     "GatePolicyName",
@@ -26,7 +35,14 @@ __all__ = [
     "SessionRunner",
     "SessionStatus",
     "StepMode",
+    "ZeusConfig",
+    "ZeusDispatchRequest",
+    "ZeusRunDispatcher",
+    "ZeusService",
+    "ZeusToolkit",
+    "load_workflow_catalog",
     "parse_reply",
     "resolve_state_dir",
     "resolve_workspace_binding",
+    "summarize_workflow_catalog",
 ]

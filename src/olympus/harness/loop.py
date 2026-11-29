@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ValidationError
 
@@ -21,9 +21,16 @@ from olympus.harness.hooks import PreToolUseHook
 from olympus.harness.receipt import build_turn_receipt
 from olympus.harness.turn_control import NativeTurnControl
 from olympus.providers.base import ChatMessage, LLMProvider, ToolSpec, canonical_tool_specs
-from olympus.tools.aci import WorkspaceToolkit
 
 Observer = Callable[[str, dict[str, Any]], None]
+
+
+class ToolExecutor(Protocol):
+    """Minimal protocol satisfied by ``WorkspaceToolkit`` and composite read-only toolkits."""
+
+    def tool_specs(self) -> list[ToolSpec]: ...
+
+    def execute(self, name: str, arguments: dict[str, Any]) -> str: ...
 
 
 class TurnCancelledError(RuntimeError):
@@ -276,7 +283,7 @@ class AgentLoop:
         self,
         *,
         provider: LLMProvider,
-        toolkit: WorkspaceToolkit | None = None,
+        toolkit: ToolExecutor | None = None,
         store: RunStore | None = None,
         run_id: str | None = None,
         actor: str = "agent",

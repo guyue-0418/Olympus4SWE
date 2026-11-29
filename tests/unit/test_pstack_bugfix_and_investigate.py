@@ -197,7 +197,7 @@ def test_pstack_bugfix_and_investigate_manifests_and_skills_validate() -> None:
     inv_def = load_workflow("investigate")
     inv_summary = WorkflowSummary.model_validate(describe_workflow(inv_def))
     assert inv_summary.family == "pstack"
-    assert inv_summary.autonomy == "autonomous_hard_stops"
+    assert inv_summary.autonomy == "read_only"
     assert inv_summary.stop_after == "report"
     assert [node.name for node in inv_def.nodes] == ["explore"]
     assert inv_def.nodes[0].god == "prometheus"
@@ -214,7 +214,7 @@ def test_all_six_builtin_workflows_have_complete_non_overlapping_manifests() -> 
         "pstack_craft": ("pstack", "autonomous_hard_stops", "verify"),
         "pstack_arena": ("pstack", "autonomous_hard_stops", "verify"),
         "pstack_bugfix": ("pstack", "autonomous_hard_stops", "verify"),
-        "investigate": ("pstack", "autonomous_hard_stops", "report"),
+        "investigate": ("pstack", "read_only", "report"),
         "pstack_hillclimb": ("pstack", "autonomous_hard_stops", "verify"),
     }
     assert set(list_builtin_workflows()) == set(expected)

@@ -917,6 +917,18 @@
             ],
             "title": "Goal"
           },
+          "hillclimb_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hillclimb Config"
+          },
           "init_git": {
             "default": false,
             "title": "Init Git",

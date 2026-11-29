@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -35,7 +36,10 @@ StateDirOpt = Annotated[
 ]
 WorkflowOpt = Annotated[
     str,
-    typer.Option("--workflow", help="Builtin workflow name or YAML path."),
+    typer.Option(
+        "--workflow",
+        help="Builtin workflow name, YAML path, or 'auto' to route via Zeus.",
+    ),
 ]
 ReplyWorkflowOpt = Annotated[
     str | None,
@@ -54,6 +58,13 @@ GatePolicyOpt = Annotated[
 StepModeOpt = Annotated[
     StepMode,
     typer.Option("--step-mode", help="Stop after planning or execute accepted task changes."),
+]
+ReplyStepModeOpt = Annotated[
+    StepMode | None,
+    typer.Option(
+        "--step-mode",
+        help="Override step mode (defaults to the step mode recorded at session start).",
+    ),
 ]
 ProviderOpt = Annotated[
     str | None,
@@ -146,7 +157,7 @@ def _build_runner(
     state_dir: Path | None,
     workflow: str | None,
     gate_policy: GatePolicyName | None,
-    step_mode: StepMode,
+    step_mode: StepMode | None,
     provider: str | None,
     model: str | None,
     base_url: str | None,
@@ -170,7 +181,8 @@ def _build_runner(
         workflow=workflow or "full_sdlc_tdd",
         workflow_explicit=workflow is not None,
         gate_policy=gate_policy,
-        step_mode=step_mode,
+        step_mode=step_mode or StepMode.EXECUTE,
+        step_mode_explicit=step_mode is not None,
         provider=provider or "auto",
         model=model,
         base_url=base_url,
@@ -186,6 +198,22 @@ def _build_runner(
     return SessionRunner(config)
 
 
+def _parse_hillclimb_config(raw: str | None) -> dict[str, Any] | None:
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.startswith("@"):
+        text = Path(text[1:]).expanduser().read_text(encoding="utf-8")
+    elif not text.startswith("{"):
+        candidate = Path(text).expanduser()
+        if candidate.is_file():
+            text = candidate.read_text(encoding="utf-8")
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("--hillclimb-config must decode to a JSON object")
+    return parsed
+
+
 @session_app.command("start")
 def cmd_start(
     goal: Annotated[
@@ -195,6 +223,13 @@ def cmd_start(
     title: Annotated[str | None, typer.Option("--title", help="Optional run title.")] = None,
     constraint: Annotated[
         list[str] | None, typer.Option("--constraint", "-c", help="Explicit constraint.")
+    ] = None,
+    hillclimb_config: Annotated[
+        str | None,
+        typer.Option(
+            "--hillclimb-config",
+            help="HillclimbConfig JSON string or path to a JSON file (for pstack_hillclimb).",
+        ),
     ] = None,
     workspace: WorkspaceOpt = None,
     state_dir: StateDirOpt = None,
@@ -215,6 +250,7 @@ def cmd_start(
     """Create a run and drive it until a pause, completion, or failure."""
     raw_goal = (message or goal or "").strip()
     try:
+        parsed_hc = _parse_hillclimb_config(hillclimb_config)
         runner = _build_runner(
             workspace=workspace,
             state_dir=state_dir,
@@ -240,7 +276,12 @@ def cmd_start(
         )
         return
     try:
-        envelope = runner.start(goal=raw_goal, title=title, constraints=list(constraint or []))
+        envelope = runner.start(
+            goal=raw_goal,
+            title=title,
+            constraints=list(constraint or []),
+            hillclimb_config=parsed_hc,
+        )
     except (ProviderError, ValueError, OSError) as exc:
         envelope = SessionEnvelope.failure(
             error=str(exc), step_mode=step_mode, workflow=workflow
@@ -259,7 +300,7 @@ def cmd_reply(
     state_dir: StateDirOpt = None,
     workflow: ReplyWorkflowOpt = None,
     gate_policy: GatePolicyOpt = None,
-    step_mode: StepModeOpt = StepMode.EXECUTE,
+    step_mode: ReplyStepModeOpt = None,
     provider: ProviderOpt = "auto",
     model: ModelOpt = None,
     base_url: BaseUrlOpt = None,
@@ -297,7 +338,7 @@ def cmd_reply(
             SessionEnvelope.failure(
                 error=str(exc),
                 run_id=run_id,
-                step_mode=step_mode,
+                step_mode=step_mode or StepMode.EXECUTE,
                 workflow=workflow or "",
             )
         )
@@ -308,7 +349,7 @@ def cmd_reply(
         envelope = SessionEnvelope.failure(
             error=str(exc),
             run_id=run_id,
-            step_mode=step_mode,
+            step_mode=step_mode or StepMode.EXECUTE,
             workflow=workflow or "",
         )
     _emit(envelope)
