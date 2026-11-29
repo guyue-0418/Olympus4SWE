@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -590,14 +591,17 @@ def test_cli_zeus_commands_and_session_hillclimb_option(
     assert "cleared 2 messages" in res_reset.output
 
     # Root CLI mounts `zeus`
-    res_help = runner.invoke(root_cli_app, ["--help"])
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    res_help = runner.invoke(root_cli_app, ["--help"], env={"NO_COLOR": "1", "COLUMNS": "140"})
     assert res_help.exit_code == 0
-    assert "zeus" in res_help.output
+    assert "zeus" in ansi_re.sub("", res_help.output)
 
     # Session CLI exposes --hillclimb-config
-    res_sess_help = runner.invoke(session_app, ["start", "--help"])
+    res_sess_help = runner.invoke(
+        session_app, ["start", "--help"], env={"NO_COLOR": "1", "COLUMNS": "140"}
+    )
     assert res_sess_help.exit_code == 0
-    assert "--hillclimb-config" in res_sess_help.output
+    assert "--hillclimb-config" in ansi_re.sub("", res_sess_help.output)
 
 
 def test_web_create_run_request_and_supervisor_pass_hillclimb_config(tmp_path: Path) -> None:
