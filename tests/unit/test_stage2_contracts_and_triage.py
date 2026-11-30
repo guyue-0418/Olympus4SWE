@@ -609,6 +609,21 @@ def test_triage_provider_probe_repairs_invalid_json_once(tmp_path: Path) -> None
     assert nested_result.maturity == InputMaturity.GOAL_SPEC_READY
     assert len(nested_provider.recorded_requests) == 2
 
+    # Valid goal from attempt 0 is preserved even if attempt 1 repair returns invalid JSON.
+    partial_fallback_provider = MockLLMProvider(
+        responses=[
+            LLMResponse(
+                content=json.dumps({"design": {}, "goal": spec.model_dump(mode="json")})
+            ),
+            LLMResponse(content="still broken json"),
+        ]
+    )
+    partial_result = triage_input(
+        structured_prose, provider=partial_fallback_provider, workspace_root=tmp_path
+    )
+    assert partial_result.maturity == InputMaturity.GOAL_SPEC_READY
+    assert len(partial_fallback_provider.recorded_requests) == 2
+
 
 def test_design_spec_v2_invariants_cycles_contracts_and_strategy() -> None:
     from olympus.core.contracts import ExecutionStrategy, TaskKind

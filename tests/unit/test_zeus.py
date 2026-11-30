@@ -1391,3 +1391,43 @@ def test_zeus_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Pat
     assert p2.calls == 2
     assert r2.steps_taken == 2
     assert r2.stop_reason.startswith("provider_error:")
+
+    # Under max_steps=3, if call 2 times out, call 3 (the final budget slot) must synthesize
+    # with tools=(), and timeout hidden in __context__ beside a non-timeout __cause__ still retries.
+    seen_tools_3: list[int] = []
+
+    class _MaxStepsThreeTimeoutProvider:
+        model_name = "max3-timeout"
+
+        def complete(
+            self,
+            *,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolSpec] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            del messages, temperature
+            seen_tools_3.append(len(tools))
+            if len(seen_tools_3) == 1:
+                return LLMResponse(
+                    content="Listing",
+                    tool_calls=(ToolCall(id="tc-1", name="list_workflows", arguments={}),),
+                    usage=UsageStats(20, 5),
+                )
+            if len(seen_tools_3) == 2:
+                try:
+                    raise httpx.ReadTimeout("hidden in context")
+                except httpx.ReadTimeout:
+                    raise RuntimeError("wrapped error") from ValueError("non-timeout cause")
+            return LLMResponse(content="Final synthesis on call 3", usage=UsageStats(30, 10))
+
+    svc3 = ZeusService(
+        store=store,
+        provider=_MaxStepsThreeTimeoutProvider(),
+        config=ZeusConfig(workspace_root=ws, max_steps=3),
+    )
+    r3, _ = svc3.send_message("Check workflows", thread_id=thread.thread_id)
+    assert seen_tools_3[0] > 0 and seen_tools_3[1] > 0 and seen_tools_3[2] == 0
+    assert r3.steps_taken == 3
+    assert r3.stop_reason == "completed"
+    assert r3.assistant_message.content == "Final synthesis on call 3"

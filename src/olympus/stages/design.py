@@ -233,16 +233,18 @@ def _probe_with_provider(
     ]
     design: DesignSpec | None = None
     goal: GoalSpec | None = None
+    fallback_design: DesignSpec | None = None
+    fallback_goal: GoalSpec | None = None
     for attempt in range(2):
         try:
             response = provider.complete(messages=messages)
-        except Exception:  # noqa: BLE001 - any provider failure downgrades to raw intent
-            return None
+        except Exception:  # noqa: BLE001 - any provider failure downgrades or uses valid prior
+            break
         try:
             probe = parse_model_json(response.content, ExtractionProbe)
         except (ValueError, json.JSONDecodeError, ValidationError) as exc:
             if attempt == 1:
-                return None
+                break
             messages.append(ChatMessage(role="assistant", content=response.content))
             messages.append(
                 ChatMessage(
@@ -270,6 +272,8 @@ def _probe_with_provider(
             except ValidationError as exc:
                 inner_err = inner_err or exc
         if inner_err is not None and attempt == 0:
+            fallback_design = design
+            fallback_goal = goal
             messages.append(ChatMessage(role="assistant", content=response.content))
             messages.append(
                 ChatMessage(
@@ -283,8 +287,9 @@ def _probe_with_provider(
             )
             continue
         break
-    else:
-        return None
+
+    design = design or fallback_design
+    goal = goal or fallback_goal
 
     if design is not None and not validate_design_spec(design):
         return TriageResult(

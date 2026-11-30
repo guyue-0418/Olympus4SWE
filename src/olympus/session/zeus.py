@@ -1353,10 +1353,13 @@ class _ZeusRouterOutcome:
 
 
 def _is_transient_timeout(exc: BaseException) -> bool:
-    """Detect built-in and HTTP/SDK timeout errors across an exception chain."""
+    """Detect built-in and HTTP/SDK timeout errors across __cause__ and __context__."""
     seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
+    pending: list[BaseException] = [exc]
+    while pending:
+        cur = pending.pop()
+        if id(cur) in seen:
+            continue
         seen.add(id(cur))
         if isinstance(cur, TimeoutError):
             return True
@@ -1364,7 +1367,10 @@ def _is_transient_timeout(exc: BaseException) -> bool:
         msg = str(cur).lower()
         if "timeout" in cls_name or "timed out" in msg or "timeout" in msg:
             return True
-        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        if cur.__cause__ is not None:
+            pending.append(cur.__cause__)
+        if cur.__context__ is not None:
+            pending.append(cur.__context__)
     return False
 
 
@@ -1388,12 +1394,15 @@ def _run_zeus_router_turn(
     total_in = 0
     total_out = 0
     provider_calls = 0
+    retried_timeout = False
+    synthesis_prompt_appended = False
 
     while provider_calls < limit:
         synthesizing = provider_calls == limit - 1 and any(
             msg.role == "tool" for msg in messages
         )
-        if synthesizing:
+        if synthesizing and not synthesis_prompt_appended:
+            synthesis_prompt_appended = True
             messages.append(
                 ChatMessage(
                     role="user",
@@ -1404,33 +1413,25 @@ def _run_zeus_router_turn(
                 )
             )
         step_tools: Sequence[ToolSpec] = () if synthesizing else tools
-        resp: Any = None
-        last_exc: Exception | None = None
-        for attempt in range(2):
-            if provider_calls >= limit:
-                break
-            provider_calls += 1
-            try:
-                resp = provider.complete(
-                    messages=messages,
-                    tools=step_tools,
-                    temperature=temperature,
-                )
-                last_exc = None
-                break
-            except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and token accounting
-                last_exc = exc
-                if attempt == 0 and _is_transient_timeout(exc) and provider_calls < limit:
-                    continue
-                break
-        if resp is None:
+        provider_calls += 1
+        try:
+            resp = provider.complete(
+                messages=messages,
+                tools=step_tools,
+                temperature=temperature,
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and token accounting
+            if not retried_timeout and _is_transient_timeout(exc) and provider_calls < limit:
+                retried_timeout = True
+                continue
             return _ZeusRouterOutcome(
                 final_content="",
                 steps_taken=provider_calls,
-                stop_reason=f"provider_error: {last_exc}",
+                stop_reason=f"provider_error: {exc}",
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
             )
+        retried_timeout = False
 
         total_in += resp.usage.input_tokens
         total_out += resp.usage.output_tokens
