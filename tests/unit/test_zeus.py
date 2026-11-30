@@ -1317,3 +1317,77 @@ def test_zeus_max_steps_two_synthesizes_on_second_call(tmp_path: Path) -> None:
     assert result.assistant_message.content == "Synthesized answer"
     assert len(seen_tools) == 2
     assert seen_tools[0] > 0 and seen_tools[1] == 0
+
+
+def test_zeus_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Path) -> None:
+    import httpx
+
+    ws = _sample_workspace(tmp_path)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+
+    class _HttpTimeoutProvider:
+        model_name = "http-timeout"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(
+            self,
+            *,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolSpec] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            del messages, tools, temperature
+            self.calls += 1
+            if self.calls == 1:
+                raise httpx.ReadTimeout("read timed out")
+            return LLMResponse(content="Recovered after ReadTimeout", usage=UsageStats(40, 12))
+
+    p1 = _HttpTimeoutProvider()
+    svc1 = ZeusService(
+        store=store,
+        provider=p1,
+        config=ZeusConfig(workspace_root=ws, max_steps=4),
+    )
+    r1, _ = svc1.send_message("Ping", thread_id=thread.thread_id)
+    assert p1.calls == 2
+    assert r1.steps_taken == 2
+    assert r1.stop_reason == "completed"
+    assert r1.assistant_message.content == "Recovered after ReadTimeout"
+
+    # Under max_steps=2, synthesis timeout must not exceed 2 provider calls.
+    class _SynthTimeoutProvider:
+        model_name = "synth-timeout"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(
+            self,
+            *,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolSpec] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            del messages, tools, temperature
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    content="Listing",
+                    tool_calls=(ToolCall(id="tc-1", name="list_workflows", arguments={}),),
+                    usage=UsageStats(30, 8),
+                )
+            raise httpx.ReadTimeout("synthesis timed out")
+
+    p2 = _SynthTimeoutProvider()
+    svc2 = ZeusService(
+        store=store,
+        provider=p2,
+        config=ZeusConfig(workspace_root=ws, max_steps=2),
+    )
+    r2, _ = svc2.send_message("List workflows", thread_id=thread.thread_id)
+    assert p2.calls == 2
+    assert r2.steps_taken == 2
+    assert r2.stop_reason.startswith("provider_error:")

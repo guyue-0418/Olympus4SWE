@@ -1352,26 +1352,20 @@ class _ZeusRouterOutcome:
     total_output_tokens: int
 
 
-def _complete_with_timeout_retry(
-    provider: LLMProvider,
-    *,
-    messages: Sequence[ChatMessage],
-    tools: Sequence[ToolSpec],
-    temperature: float,
-) -> Any:
-    """Invoke ``provider.complete`` with one retry on transient ``TimeoutError``."""
-    try:
-        return provider.complete(
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-        )
-    except TimeoutError:
-        return provider.complete(
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-        )
+def _is_transient_timeout(exc: BaseException) -> bool:
+    """Detect built-in and HTTP/SDK timeout errors across an exception chain."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, TimeoutError):
+            return True
+        cls_name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        if "timeout" in cls_name or "timed out" in msg or "timeout" in msg:
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
 
 
 def _run_zeus_router_turn(
@@ -1393,10 +1387,12 @@ def _run_zeus_router_turn(
     limit = max(1, max_steps)
     total_in = 0
     total_out = 0
-    steps = 0
+    provider_calls = 0
 
-    for step in range(1, limit + 1):
-        synthesizing = step == limit and step > 1
+    while provider_calls < limit:
+        synthesizing = provider_calls == limit - 1 and any(
+            msg.role == "tool" for msg in messages
+        )
         if synthesizing:
             messages.append(
                 ChatMessage(
@@ -1407,22 +1403,35 @@ def _run_zeus_router_turn(
                     ),
                 )
             )
-        try:
-            resp = _complete_with_timeout_retry(
-                provider,
-                messages=messages,
-                tools=() if synthesizing else tools,
-                temperature=temperature,
-            )
-        except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and token accounting
+        step_tools: Sequence[ToolSpec] = () if synthesizing else tools
+        resp: Any = None
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            if provider_calls >= limit:
+                break
+            provider_calls += 1
+            try:
+                resp = provider.complete(
+                    messages=messages,
+                    tools=step_tools,
+                    temperature=temperature,
+                )
+                last_exc = None
+                break
+            except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and token accounting
+                last_exc = exc
+                if attempt == 0 and _is_transient_timeout(exc) and provider_calls < limit:
+                    continue
+                break
+        if resp is None:
             return _ZeusRouterOutcome(
                 final_content="",
-                steps_taken=steps,
-                stop_reason=f"provider_error: {exc}",
+                steps_taken=provider_calls,
+                stop_reason=f"provider_error: {last_exc}",
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
             )
-        steps += 1
+
         total_in += resp.usage.input_tokens
         total_out += resp.usage.output_tokens
         messages.append(
@@ -1435,7 +1444,7 @@ def _run_zeus_router_turn(
         if synthesizing:
             return _ZeusRouterOutcome(
                 final_content=resp.content,
-                steps_taken=steps,
+                steps_taken=provider_calls,
                 stop_reason="completed" if resp.content.strip() else "max_steps",
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
@@ -1443,7 +1452,7 @@ def _run_zeus_router_turn(
         if not resp.tool_calls:
             return _ZeusRouterOutcome(
                 final_content=resp.content,
-                steps_taken=steps,
+                steps_taken=provider_calls,
                 stop_reason="completed",
                 total_input_tokens=total_in,
                 total_output_tokens=total_out,
@@ -1464,7 +1473,7 @@ def _run_zeus_router_turn(
 
     return _ZeusRouterOutcome(
         final_content="",
-        steps_taken=steps,
+        steps_taken=provider_calls,
         stop_reason="max_steps",
         total_input_tokens=total_in,
         total_output_tokens=total_out,

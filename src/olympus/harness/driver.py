@@ -70,14 +70,14 @@ def register_external_driver(
     is_available: DriverAvailabilityProbe | None = None,
 ) -> None:
     """Register an additional external coding agent driver (e.g. future CLIs or test doubles)."""
-    cleaned = name.strip().lower()
     if (
-        not cleaned
-        or "@" in cleaned
-        or any(ch.isspace() for ch in cleaned)
-        or cleaned in _RESERVED_DRIVER_NAMES
+        not name
+        or "@" in name
+        or any(ch.isspace() for ch in name)
+        or name.lower() in _RESERVED_DRIVER_NAMES
     ):
         raise ValueError(f"Invalid external driver name {name!r}")
+    cleaned = name.lower()
     with _EXTRA_DRIVERS_LOCK:
         _EXTRA_EXTERNAL_DRIVERS[cleaned] = (factory, is_available)
 

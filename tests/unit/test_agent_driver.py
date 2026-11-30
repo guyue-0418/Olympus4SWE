@@ -70,7 +70,17 @@ def test_native_driver_spec_rejected_everywhere(bad_spec: str) -> None:
 def test_registry_and_plugin_hook_reject_native_name() -> None:
     with pytest.raises(ValueError, match="removed"):
         DriverRegistry({"native": _CustomExternalDriver()})
-    for bad_name in ("native", "auto", "pi", "opencode", "native@other", "bad name", "foo@bar"):
+    for bad_name in (
+        "native",
+        "auto",
+        "pi",
+        "opencode",
+        "native@other",
+        "bad name",
+        " foo",
+        "foo\t",
+        "foo@bar",
+    ):
         with pytest.raises(ValueError, match="Invalid external driver name"):
             register_external_driver(bad_name, lambda _ctx: _CustomExternalDriver())
 
@@ -118,6 +128,7 @@ def test_session_runner_recovers_legacy_native_run_with_explicit_override(
             "stage_driver": "native",
             "worker_driver": "auto",
             "reviewer_driver": "auto",
+            "role_drivers": {"builder": "native"},
         },
     )
     definition = load_workflow("repo_fast_patch")
@@ -129,17 +140,19 @@ def test_session_runner_recovers_legacy_native_run_with_explicit_override(
     with pytest.raises(ValueError, match="removed"):
         unpatched._runtime(run_id, definition)
 
-    # With explicit override, legacy run recovers cleanly.
+    # With explicit overrides (including unnormalized role key casing/whitespace), recovery works.
     overridden = SessionRunner(
         SessionConfig(
             workspace_root=repo,
             state_dir=state_dir,
             provider="mock",
             stage_driver="opencode",
+            role_drivers={" BUILDER ": "opencode"},
         )
     )
     runtime = overridden._runtime(run_id, definition)
     assert runtime.execution_drivers.stage_driver == "opencode"
+    assert runtime.execution_drivers.role_drivers["builder"] == "opencode"
 
 
 @pytest.mark.real_driver_resolution

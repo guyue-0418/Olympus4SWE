@@ -1029,12 +1029,22 @@ class SessionRunner:
                 merged_recorded = {**recorded_drivers, **explicit_overrides}
                 if self.config.role_drivers:
                     base_roles = merged_recorded.get("role_drivers")
-                    merged_roles = (
-                        {**base_roles, **self.config.role_drivers}
+                    normalized_base = (
+                        {
+                            (k.strip().lower() if isinstance(k, str) else k): v
+                            for k, v in base_roles.items()
+                        }
                         if isinstance(base_roles, dict)
-                        else dict(self.config.role_drivers)
+                        else {}
                     )
-                    merged_recorded["role_drivers"] = merged_roles
+                    normalized_override = {
+                        (k.strip().lower() if isinstance(k, str) else k): v
+                        for k, v in self.config.role_drivers.items()
+                    }
+                    merged_recorded["role_drivers"] = {
+                        **normalized_base,
+                        **normalized_override,
+                    }
             else:
                 merged_recorded = recorded_drivers
             drivers = ExecutionDriversConfig.model_validate(merged_recorded)

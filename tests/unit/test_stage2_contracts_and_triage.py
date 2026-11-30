@@ -594,6 +594,21 @@ def test_triage_provider_probe_repairs_invalid_json_once(tmp_path: Path) -> None
     assert result.maturity == InputMaturity.GOAL_SPEC_READY
     assert len(provider.recorded_requests) == 2
 
+    # Inner schema failure (e.g. {"goal": {}}) also triggers the repair retry.
+    nested_provider = MockLLMProvider(
+        responses=[
+            LLMResponse(content=json.dumps({"design": None, "goal": {}})),
+            LLMResponse(
+                content=json.dumps({"design": None, "goal": spec.model_dump(mode="json")})
+            ),
+        ]
+    )
+    nested_result = triage_input(
+        structured_prose, provider=nested_provider, workspace_root=tmp_path
+    )
+    assert nested_result.maturity == InputMaturity.GOAL_SPEC_READY
+    assert len(nested_provider.recorded_requests) == 2
+
 
 def test_design_spec_v2_invariants_cycles_contracts_and_strategy() -> None:
     from olympus.core.contracts import ExecutionStrategy, TaskKind

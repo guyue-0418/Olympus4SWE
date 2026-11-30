@@ -231,7 +231,8 @@ def _probe_with_provider(
         ChatMessage(role="system", content=system_prompt),
         ChatMessage(role="user", content=user_prompt),
     ]
-    probe: ExtractionProbe | None = None
+    design: DesignSpec | None = None
+    goal: GoalSpec | None = None
     for attempt in range(2):
         try:
             response = provider.complete(messages=messages)
@@ -239,7 +240,6 @@ def _probe_with_provider(
             return None
         try:
             probe = parse_model_json(response.content, ExtractionProbe)
-            break
         except (ValueError, json.JSONDecodeError, ValidationError) as exc:
             if attempt == 1:
                 return None
@@ -248,47 +248,66 @@ def _probe_with_provider(
                 ChatMessage(
                     role="user",
                     content=(
-                        f"Your previous response was not valid JSON ({exc}). "
-                        'Return ONLY a single JSON object: {"design": <DesignSpec|null>, '
+                        f"Your previous response failed schema validation ({exc}). "
+                        'Return ONLY a single valid JSON object: {"design": <DesignSpec|null>, '
                         '"goal": <GoalSpec|null>}.'
                     ),
                 )
             )
-    if probe is None:
+            continue
+
+        inner_err: ValidationError | None = None
+        design = None
+        goal = None
+        if probe.design is not None:
+            try:
+                design = DesignSpec.model_validate(probe.design)
+            except ValidationError as exc:
+                inner_err = exc
+        if probe.goal is not None:
+            try:
+                goal = GoalSpec.model_validate(probe.goal)
+            except ValidationError as exc:
+                inner_err = inner_err or exc
+        if inner_err is not None and attempt == 0:
+            messages.append(ChatMessage(role="assistant", content=response.content))
+            messages.append(
+                ChatMessage(
+                    role="user",
+                    content=(
+                        f"Your previous response failed nested schema validation ({inner_err}). "
+                        'Return ONLY a single valid JSON object: {"design": <DesignSpec|null>, '
+                        '"goal": <GoalSpec|null>}.'
+                    ),
+                )
+            )
+            continue
+        break
+    else:
         return None
 
-    if probe.design is not None:
-        try:
-            design = DesignSpec.model_validate(probe.design)
-        except ValidationError:
-            design = None
-        if design is not None and not validate_design_spec(design):
-            return TriageResult(
-                maturity=InputMaturity.DESIGN_SPEC_READY,
-                reasons=[
-                    "Provider extraction produced a valid DesignSpec with disjoint module "
-                    "paths and at least one seam.",
-                ],
-                extracted_design=design,
-            )
+    if design is not None and not validate_design_spec(design):
+        return TriageResult(
+            maturity=InputMaturity.DESIGN_SPEC_READY,
+            reasons=[
+                "Provider extraction produced a valid DesignSpec with disjoint module "
+                "paths and at least one seam.",
+            ],
+            extracted_design=design,
+        )
 
-    if probe.goal is not None:
-        try:
-            goal = GoalSpec.model_validate(probe.goal)
-        except ValidationError:
-            goal = None
-        if goal is not None and not validate_goal_spec(
-            goal, strict_ears=False, require_out_of_scope=False
-        ):
-            return TriageResult(
-                maturity=InputMaturity.GOAL_SPEC_READY,
-                reasons=[
-                    "Provider extraction produced a valid GoalSpec, but the design seams "
-                    "below are still missing.",
-                    *_missing_seam_reasons(goal),
-                ],
-                extracted_goal=goal,
-            )
+    if goal is not None and not validate_goal_spec(
+        goal, strict_ears=False, require_out_of_scope=False
+    ):
+        return TriageResult(
+            maturity=InputMaturity.GOAL_SPEC_READY,
+            reasons=[
+                "Provider extraction produced a valid GoalSpec, but the design seams "
+                "below are still missing.",
+                *_missing_seam_reasons(goal),
+            ],
+            extracted_goal=goal,
+        )
     return None
 
 
