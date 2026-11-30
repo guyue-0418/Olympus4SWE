@@ -2770,7 +2770,7 @@ def test_live_worker_milestones_reach_ariadne_before_receipt(tmp_path: Path) -> 
         try:
             assert started.wait(3)
             initial = task(app.get_run_payload(run_id))["live_progress"]
-            assert initial["driver_name"] == "native"
+            assert initial["driver_name"] == "test_mock"
             assert initial["current_tool"]["tool"] == "write_file"
             assert initial["last_event_at"]
             assert initial["preview"] == "writing feature.py"
@@ -2861,8 +2861,8 @@ def test_cli_run_combines_flags_and_env_for_role_models(tmp_path: Path, monkeypa
             responder=_stage_responder(plan=plan, file_name="feature.py", review_passes=[True]),
         )
 
-    monkeypatch.setenv("OLYMPUS_WORKER_DRIVER", "native@ignored-worker-env")
-    monkeypatch.setenv("OLYMPUS_REVIEWER_DRIVER", "native@reviewer-env")
+    monkeypatch.setenv("OLYMPUS_WORKER_DRIVER", "auto@ignored-worker-env")
+    monkeypatch.setenv("OLYMPUS_REVIEWER_DRIVER", "auto@reviewer-env")
     monkeypatch.setattr(cli_app, "build_provider", build_provider)
     result = CliRunner().invoke(
         cli_app.app,
@@ -2872,7 +2872,7 @@ def test_cli_run_combines_flags_and_env_for_role_models(tmp_path: Path, monkeypa
             "--workspace",
             str(tmp_path),
             "--worker-driver",
-            "native@worker-flag",
+            "auto@worker-flag",
             "--monitor-model",
             "monitor-flag",
         ],
@@ -3229,28 +3229,6 @@ def test_max_steps_exceeded_with_valid_diff_still_verifies_and_accepts(tmp_path:
     assert out["status"] == RunStatus.COMPLETED
     assert seen_max_steps == [5]
     assert out["plan"].tasks[0].status == TaskStatus.ACCEPTED
-
-
-def test_agent_loop_supports_unlimited_max_steps() -> None:
-    from olympus.harness.loop import AgentLoop
-    from olympus.providers.base import ToolCall
-
-    responses = [
-        LLMResponse(
-            content="",
-            tool_calls=(ToolCall(id=f"c{i}", name="unknown_tool", arguments={}),),
-        )
-        for i in range(25)
-    ] + [LLMResponse(content="finished after 26 steps")]
-    loop = AgentLoop(
-        provider=MockLLMProvider(responses=responses),
-        max_steps=None,
-    )
-    res = loop.run(system_prompt="sys", user_prompt="user")
-    assert res.completed is True
-    assert res.stop_reason == "final_response"
-    assert res.steps_taken == 26
-    assert res.final_content == "finished after 26 steps"
 
 
 class _GatedDriver:

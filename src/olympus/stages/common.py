@@ -5,8 +5,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from pydantic import BaseModel
-
 from olympus.core.store import RunStore
 from olympus.harness.driver import (
     AgentDriver,
@@ -15,8 +13,7 @@ from olympus.harness.driver import (
     default_driver_factories,
     resolve_driver_spec,
 )
-from olympus.harness.loop import (
-    AgentLoop,
+from olympus.harness.parsing import (
     extract_json_payload,
     parse_model_json,
     strip_schema_meta_keys,
@@ -68,23 +65,6 @@ def format_workspace_inventory(
     return f"Observed workspace files ({len(files)}/{total}): " + ", ".join(files) + suffix
 
 
-def run_structured_loop[T: BaseModel](
-    *,
-    loop: AgentLoop,
-    system_prompt: str,
-    user_prompt: str,
-    model_cls: type[T],
-    max_parse_retries: int = 2,
-) -> T:
-    """Compatibility shim delegating to ``AgentLoop.run_structured``."""
-    return loop.run_structured(
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        model_cls=model_cls,
-        max_parse_retries=max_parse_retries,
-    )
-
-
 def default_artifacts_root(store: RunStore, workspace_root: Path) -> Path:
     """Keep default stage traces outside the repository when the DB lives outside it."""
     db_path = getattr(store, "db_path", None)
@@ -103,18 +83,16 @@ def resolve_stage_driver(
     provider: LLMProvider,
     store: RunStore,
     run_id: str,
-) -> tuple[AgentDriver | None, str | None]:
-    """Resolve the planning-stage driver; ``None`` means the native ``AgentLoop``."""
+) -> tuple[AgentDriver, str | None]:
+    """Resolve the planning-stage external agent driver (never falls back to native)."""
     config = settings or ExecutionDriversConfig.resolve()
     spec = resolve_driver_spec(config.stage_driver, provider=provider)
-    if spec.partition("@")[0] == "native":
-        return None, None
     resolved_registry = (registry or DriverRegistry()).with_factories(
         default_driver_factories(
             store=store, run_id=run_id, provider=provider, execution_drivers=config
         )
     )
-    return resolved_registry.resolve_external(spec)
+    return resolved_registry.resolve(spec)
 
 
 __all__ = [
@@ -123,6 +101,5 @@ __all__ = [
     "format_workspace_inventory",
     "parse_model_json",
     "resolve_stage_driver",
-    "run_structured_loop",
     "strip_schema_meta_keys",
 ]

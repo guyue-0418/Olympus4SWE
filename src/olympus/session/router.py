@@ -997,7 +997,7 @@ def parse_reply(
 
 
 def _extract_json(content: str) -> str:
-    from olympus.harness.loop import extract_json_payload
+    from olympus.harness.parsing import extract_json_payload
 
     return extract_json_payload(content)
 

@@ -1,10 +1,10 @@
 """Shared read-only structured-output runner for repository planning stages.
 
-Native callers keep ``AgentLoop.run_structured`` semantics unchanged. External
-``AgentDriver`` turns (e.g. ``PiDriver``) run with ``read_only=True`` on the
-workspace root, validate the returned JSON with Pydantic plus the caller's
-zero-token gate, and feed violations back through a bounded retry budget. The
-control plane, never the agent, persists the resulting artifact.
+External ``AgentDriver`` turns (e.g. ``PiDriver`` or ``OpenCodeDriver``) run
+with ``read_only=True`` on the workspace root, validate the returned JSON with
+Pydantic plus the caller's zero-token gate, and feed violations back through a
+bounded retry budget. The control plane, never the agent, persists the
+resulting artifact.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from pydantic import BaseModel, ValidationError
 from olympus.core.contracts import BudgetLedger, BudgetPolicy
 from olympus.core.store import RunStore
 from olympus.harness.driver import AgentDriver, DriverEvent, DriverTurnRequest, TurnOutcome
-from olympus.harness.loop import AgentLoop, parse_model_json
+from olympus.harness.parsing import parse_model_json
 
 
 class StructuredTurnError(RuntimeError):
@@ -87,8 +87,7 @@ def _settle_turn_usage(
 
 def run_structured_turn[T: BaseModel](
     *,
-    loop: AgentLoop,
-    driver: AgentDriver | None,
+    driver: AgentDriver,
     driver_model: str | None,
     store: RunStore | None,
     run_id: str | None,
@@ -109,22 +108,7 @@ def run_structured_turn[T: BaseModel](
     on_validation_exhausted: Callable[[T, list[str]], T] | None = None,
     on_event: DriverEvent | None = None,
 ) -> T:
-    """Return one validated payload from the native loop or an external driver."""
-    if driver is None:
-        return loop.run_structured(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            model_cls=model_cls,
-            max_parse_retries=max_parse_retries,
-            temperature=temperature,
-            transform=transform,
-            validator=validator,
-            max_validation_retries=max_validation_retries,
-            validation_header=validation_header,
-            validation_instruction=validation_instruction,
-            on_validation_exhausted=on_validation_exhausted,
-        )
-
+    """Return one validated structured payload from an external agent driver."""
     prompt = user_prompt
     turn_max_steps = max_steps
     turn_disable_tools = False

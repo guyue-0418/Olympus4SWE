@@ -1,4 +1,4 @@
-"""Execution contract for built-in and external agent harnesses."""
+"""Execution contract for external coding agent harnesses (Pi, OpenCode, and future drivers)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,63 @@ if TYPE_CHECKING:
 
 DriverEvent = Callable[[str, dict[str, Any]], None]
 DriverFactory = Callable[[], "AgentDriver"]
+ModelProviderFactory = Callable[[str], LLMProvider]
+
+
+@dataclass(frozen=True)
+class ExternalDriverContext:
+    """Context passed to registered external driver factories."""
+
+    store: RunStore | None
+    run_id: str | None
+    provider: LLMProvider | None
+    execution_drivers: ExecutionDriversConfig
+    model_provider: ModelProviderFactory | None = None
+
+
+ExternalDriverFactory = Callable[[ExternalDriverContext], "AgentDriver"]
+DriverAvailabilityProbe = Callable[[LLMProvider | None], bool]
 NonEmptySetting = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+_REMOVED_NATIVE_ERROR = (
+    "Custom native coding agent has been removed; configure an external driver "
+    "('pi', 'opencode', or 'auto')."
+)
+
+
+class ExternalDriverUnavailableError(RuntimeError):
+    """Raised when ``auto`` cannot find any available external coding agent driver."""
+
+
+def _reject_native_spec(spec: str) -> str:
+    cleaned = spec.strip()
+    name = cleaned.partition("@")[0].strip().lower()
+    if name == "native":
+        raise ValueError(_REMOVED_NATIVE_ERROR)
+    return cleaned
+
+
+_EXTRA_EXTERNAL_DRIVERS: dict[
+    str, tuple[ExternalDriverFactory, DriverAvailabilityProbe | None]
+] = {}
+
+
+def register_external_driver(
+    name: str,
+    factory: ExternalDriverFactory,
+    *,
+    is_available: DriverAvailabilityProbe | None = None,
+) -> None:
+    """Register an additional external coding agent driver (e.g. future CLIs or test doubles)."""
+    cleaned = name.strip().lower()
+    if not cleaned or cleaned in {"native", "auto"}:
+        raise ValueError(f"Invalid external driver name {name!r}")
+    _EXTRA_EXTERNAL_DRIVERS[cleaned] = (factory, is_available)
+
+
+def unregister_external_driver(name: str) -> None:
+    """Remove a previously registered external coding agent driver."""
+    _EXTRA_EXTERNAL_DRIVERS.pop(name.strip().lower(), None)
 
 # Pi ``--thinking`` levels per its documented thinkingLevelMap scale.
 VALID_THINKING_LEVELS = frozenset(
@@ -132,6 +188,13 @@ class ExecutionDriversConfig(StrictModel):
     thinking_level: NonEmptySetting | None = None
     context_window: int | None = Field(default=None, ge=1024)
 
+    @field_validator("stage_driver", "worker_driver", "reviewer_driver", mode="before")
+    @classmethod
+    def _reject_removed_native(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip():
+            return _reject_native_spec(value)
+        return value
+
     @field_validator("role_drivers", mode="before")
     @classmethod
     def _normalize_role_drivers(cls, value: object) -> object:
@@ -149,7 +212,7 @@ class ExecutionDriversConfig(StrictModel):
                 raise ValueError(
                     f"role_drivers[{raw_role!r}] must be a non-empty string, got {raw_spec!r}"
                 )
-            normalized[raw_role.strip().lower()] = raw_spec.strip()
+            normalized[raw_role.strip().lower()] = _reject_native_spec(raw_spec)
         return normalized
 
     @field_validator("thinking_level", mode="before")
@@ -258,30 +321,48 @@ def _is_external_driver_eligible(provider: LLMProvider | None) -> bool:
     return isinstance(provider, PooledProvider)
 
 
-def resolve_driver_spec(spec: str, *, provider: LLMProvider | None) -> str:
-    """Resolve ``auto``/``auto@<model>`` against the provider kind and Pi availability.
+def resolve_driver_spec(
+    spec: str,
+    *,
+    provider: LLMProvider | None,
+) -> str:
+    """Resolve ``auto``/``auto@<model>`` strictly to an available external agent driver.
 
-    ``auto`` becomes ``pi`` (carrying the explicit or provider model) only on a
-    real remote provider when the cached Pi probe succeeds. Mock/in-process test
-    providers and missing binaries fall back to ``native`` so offline tests and
-    zero-Node environments keep working. Explicit specs pass through untouched,
-    preserving strict ``pi`` failure and ``native`` routing semantics.
+    Never falls back to any custom built-in coding agent. Resolution order for ``auto``:
+    1. Registered extra external drivers whose availability probe passes.
+    2. ``pi`` (when ``pi_available()`` on an external-driver-eligible provider).
+    3. ``opencode`` (when ``opencode_available()`` on an external-driver-eligible provider).
+    Raises :class:`ExternalDriverUnavailableError` if none is available.
     """
-    name, _, raw_model = spec.partition("@")
+    cleaned = _reject_native_spec(spec)
+    name, _, raw_model = cleaned.partition("@")
     if name != "auto":
-        return spec
-    if not _is_external_driver_eligible(provider):
-        return "native"
-    from olympus.harness.pi import pi_available
-
-    if not pi_available():
-        return "native"
+        return cleaned
     model = raw_model.strip() or str(getattr(provider, "model_name", "") or "").strip()
-    return f"pi@{model}" if model else "pi"
+
+    for extra_name, (_factory, probe) in _EXTRA_EXTERNAL_DRIVERS.items():
+        if probe is None or probe(provider):
+            return f"{extra_name}@{model}" if model else extra_name
+
+    if _is_external_driver_eligible(provider):
+        from olympus.harness.opencode import opencode_available
+        from olympus.harness.pi import pi_available
+
+        if pi_available():
+            return f"pi@{model}" if model else "pi"
+        if opencode_available():
+            return f"opencode@{model}" if model else "opencode"
+
+    raise ExternalDriverUnavailableError(
+        "No external coding agent driver is available (checked: pi, opencode). "
+        "Install Pi (https://github.com/badlogic/pi-mono) or OpenCode (https://opencode.ai), "
+        "or configure an explicit registered external driver. Custom native coding agent "
+        "fallback has been removed."
+    )
 
 
 class DriverRegistry:
-    """Resolve driver specs against explicit drivers, lazy factories, and the native factory."""
+    """Resolve external agent driver specs against explicit drivers and lazy factories."""
 
     def __init__(
         self,
@@ -289,9 +370,15 @@ class DriverRegistry:
         *,
         factories: Mapping[str, DriverFactory] | None = None,
     ) -> None:
+        for key in (*(drivers or ()), *(factories or ())):
+            if str(key).strip().lower() == "native":
+                raise ValueError(_REMOVED_NATIVE_ERROR)
         self._drivers = dict(drivers or {})
         self._factories = dict(factories or {})
         self._built: dict[str, AgentDriver] = {}
+
+    def explicit_driver_names(self) -> tuple[str, ...]:
+        return tuple(self._drivers.keys())
 
     def with_factories(self, factories: Mapping[str, DriverFactory]) -> DriverRegistry:
         """Return a registry that keeps explicit drivers and adds lazy default drivers."""
@@ -301,7 +388,8 @@ class DriverRegistry:
 
     @staticmethod
     def _split_spec(spec: str) -> tuple[str, str | None]:
-        name, separator, raw_model = spec.partition("@")
+        cleaned = _reject_native_spec(spec)
+        name, separator, raw_model = cleaned.partition("@")
         model = raw_model.strip() or None
         if separator and model is None:
             raise ValueError(f"Missing model override in driver spec {spec!r}")
@@ -316,25 +404,20 @@ class DriverRegistry:
                 built = self._factories[name]()
                 self._built[name] = built
             return built
-        registered = sorted({"native", *self._drivers, *self._factories})
+        registered = sorted({*self._drivers, *self._factories})
         raise ValueError(
-            f"Unknown agent driver {name!r}; registered drivers: "
+            f"Unknown agent driver {name!r}; registered external drivers: "
             f"{', '.join(registered)}"
         )
 
-    def resolve(
-        self, spec: str, *, native_factory: Callable[[str | None], AgentDriver]
-    ) -> tuple[AgentDriver, str | None]:
+    def resolve(self, spec: str) -> tuple[AgentDriver, str | None]:
+        """Resolve an external driver spec to ``(driver, model_override)``."""
         name, model = self._split_spec(spec)
-        driver = native_factory(model) if name == "native" else self._build(name)
-        return driver, model
+        return self._build(name), model
 
     def resolve_external(self, spec: str) -> tuple[AgentDriver, str | None]:
-        """Resolve a spec that must not use the built-in native driver."""
-        name, model = self._split_spec(spec)
-        if name == "native":
-            raise ValueError("native is not an external agent driver")
-        return self._build(name), model
+        """Alias of :meth:`resolve` (all drivers are external)."""
+        return self.resolve(spec)
 
 
 def default_driver_factories(
@@ -343,6 +426,7 @@ def default_driver_factories(
     run_id: str | None,
     provider: LLMProvider | None = None,
     execution_drivers: ExecutionDriversConfig | None = None,
+    model_provider: ModelProviderFactory | None = None,
 ) -> dict[str, DriverFactory]:
     """Lazily build the external drivers shipped with Olympus (never at import time)."""
     from olympus.harness.opencode import OpenCodeDriver
@@ -352,7 +436,7 @@ def default_driver_factories(
     pi_provider = settings.pi_provider
     thinking_level = settings.thinking_level
     context_window = settings.context_window
-    return {
+    factories: dict[str, DriverFactory] = {
         "pi": lambda: PiDriver(
             store=store,
             run_id=run_id,
@@ -368,3 +452,18 @@ def default_driver_factories(
             context_window=context_window,
         ),
     }
+
+    ctx = ExternalDriverContext(
+        store=store,
+        run_id=run_id,
+        provider=provider,
+        execution_drivers=settings,
+        model_provider=model_provider,
+    )
+
+    def _bind_extra(factory_fn: ExternalDriverFactory) -> DriverFactory:
+        return lambda: factory_fn(ctx)
+
+    for extra_name, (extra_factory, _probe) in _EXTRA_EXTERNAL_DRIVERS.items():
+        factories[extra_name] = _bind_extra(extra_factory)
+    return factories

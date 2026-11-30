@@ -2049,7 +2049,7 @@ def test_session_start_records_stage_driver_option_and_defaults_to_auto(
             "--gate-policy",
             "default",
             "--stage-driver",
-            "native",
+            "auto@stage-override",
             *_base(repo, tmp_path / "state-explicit"),
         ]
     )
@@ -2057,7 +2057,7 @@ def test_session_start_records_stage_driver_option_and_defaults_to_auto(
     explicit = RunStore(tmp_path / "state-explicit" / "olympus.db").get_run(
         str(start["run_id"])
     )["execution_drivers"]
-    assert explicit["stage_driver"] == "native"
+    assert explicit["stage_driver"] == "auto@stage-override"
     assert explicit["worker_driver"] == "auto"
     assert explicit["reviewer_driver"] == "auto"
 
@@ -2476,7 +2476,7 @@ def test_session_reply_preserves_builtin_workflow_and_explicit_stage_driver_over
             "--workflow",
             "repo_fast_patch",
             "--stage-driver",
-            "native",
+            "auto",
             "--workspace",
             str(repo),
             "--state-dir",

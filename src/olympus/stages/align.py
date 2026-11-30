@@ -29,7 +29,6 @@ from olympus.core.control import (
 from olympus.core.dag import validate_goal_spec
 from olympus.core.store import ConcurrencyConflictError, RunStore
 from olympus.harness.driver import DriverRegistry, ExecutionDriversConfig
-from olympus.harness.loop import AgentLoop
 from olympus.harness.structured import run_structured_turn
 from olympus.providers.base import LLMProvider
 from olympus.stages.common import format_workspace_inventory, resolve_stage_driver
@@ -734,15 +733,6 @@ class AlignStage:
             run_id=run_id,
         )
         toolkit = WorkspaceToolkit(self.workspace_root, read_only=True)
-        loop = AgentLoop(
-            provider=self.provider,
-            toolkit=toolkit,
-            store=self.store,
-            run_id=run_id,
-            actor="align:proposer",
-            max_steps=max_steps,
-            trace_path=self._trace_file(run_id, "align-proposer"),
-        )
         greenfield = (workspace_mode or "").strip().lower() == "greenfield"
         inventory = (
             "Observed workspace files: (skipped: greenfield target has no existing repository)"
@@ -804,7 +794,6 @@ class AlignStage:
             return candidate
 
         draft = run_structured_turn(
-            loop=loop,
             driver=driver,
             driver_model=driver_model,
             store=self.store,
@@ -918,15 +907,6 @@ class AlignStage:
                 run_id=run_id,
             )
             toolkit = WorkspaceToolkit(self.workspace_root, read_only=True)
-            loop = AgentLoop(
-                provider=self.provider,
-                toolkit=toolkit,
-                store=self.store,
-                run_id=run_id,
-                actor=f"align:critic-{perspective.value}",
-                max_steps=10,
-                trace_path=self._trace_file(run_id, f"align-critic-{perspective.value}"),
-            )
             inventory = format_workspace_inventory(toolkit)
             sys_prompt = _CRITIQUE_SYSTEM_TEMPLATE.format(perspective=perspective.value)
             user_prompt = (
@@ -938,7 +918,6 @@ class AlignStage:
                 f"Return JSON matching schema:\n{critique_schema}"
             )
             out = run_structured_turn(
-                loop=loop,
                 driver=driver,
                 driver_model=driver_model,
                 store=self.store,
@@ -1002,16 +981,6 @@ class AlignStage:
             provider=self.provider,
             store=self.store,
             run_id=run_id,
-        )
-        toolkit = WorkspaceToolkit(self.workspace_root, read_only=True)
-        loop = AgentLoop(
-            provider=self.provider,
-            toolkit=toolkit,
-            store=self.store,
-            run_id=run_id,
-            actor="align:resynthesizer",
-            max_steps=max_steps,
-            trace_path=self._trace_file(run_id, "align-resynthesizer"),
         )
         resolved_ambiguities = [
             {
@@ -1088,7 +1057,6 @@ class AlignStage:
             return candidate
 
         draft = run_structured_turn(
-            loop=loop,
             driver=driver,
             driver_model=driver_model,
             store=self.store,

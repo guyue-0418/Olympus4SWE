@@ -1296,9 +1296,7 @@ def test_structured_turn_falls_back_when_driver_rejects_disable_tools(
         TurnOutcome,
         default_driver_factories,
     )
-    from olympus.harness.loop import AgentLoop
     from olympus.harness.structured import run_structured_turn
-    from olympus.tools.aci import WorkspaceToolkit
 
     repo = tmp_path / "repo"
     _init_git_repo(repo, {"app.py": "def f() -> int:\n    return 1\n"})
@@ -1335,16 +1333,7 @@ def test_structured_turn_falls_back_when_driver_rejects_disable_tools(
     )
     driver, ext_model = registry.resolve_external("opencode@fake/free_tier")
     assert driver is not None
-    loop = AgentLoop(
-        provider=MockLLMProvider([]),
-        toolkit=WorkspaceToolkit(repo, read_only=True),
-        store=store,
-        run_id=run_id,
-        actor="prometheus:explore",
-        max_steps=4,
-    )
     result = run_structured_turn(
-        loop=loop,
         driver=driver,
         driver_model=ext_model,
         store=store,
@@ -1408,7 +1397,6 @@ def test_structured_turn_falls_back_when_driver_rejects_disable_tools(
     capped_driver = _CountingRejectDriver()
     with pytest.raises(StructuredTurnError, match="budget_exhausted"):
         run_structured_turn(
-            loop=loop,
             driver=capped_driver,
             driver_model=None,
             store=store,
@@ -1453,7 +1441,6 @@ def test_structured_turn_falls_back_when_driver_rejects_disable_tools(
         stop_driver = _NonRetryableStopDriver(non_retryable)
         with pytest.raises(StructuredTurnError, match=non_retryable):
             run_structured_turn(
-                loop=loop,
                 driver=stop_driver,
                 driver_model=None,
                 store=None,

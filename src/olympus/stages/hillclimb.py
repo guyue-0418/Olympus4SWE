@@ -57,7 +57,6 @@ from olympus.harness.driver import (
     default_driver_factories,
     resolve_driver_spec,
 )
-from olympus.harness.native import NativeDriver
 from olympus.harness.worktree import (
     SandboxBaseline,
     SandboxHandle,
@@ -1235,7 +1234,7 @@ class HillclimbStage:
         node_name: str,
         role: str,
         cold_start: bool = True,
-    ) -> tuple[AgentDriver | None, str | None, str]:
+    ) -> tuple[AgentDriver, str | None, str]:
         raw_spec = self.execution_drivers.resolve_driver_for_role(role)
         resolved_spec = resolve_driver_spec(raw_spec, provider=self.provider)
         self.store.append_event(
@@ -1250,16 +1249,13 @@ class HillclimbStage:
                 "cold_start": cold_start,
             },
         )
-        name, _, model_override = resolved_spec.partition("@")
-        model = model_override.strip() or None
-        if name == "native":
-            return None, model, resolved_spec
         registry = self.driver_registry.with_factories(
             default_driver_factories(
                 store=self.store,
                 run_id=run_id,
                 provider=self.provider,
                 execution_drivers=self.execution_drivers,
+                model_provider=self.model_provider,
             )
         )
         driver, ext_model = registry.resolve_external(resolved_spec)
@@ -1280,20 +1276,11 @@ class HillclimbStage:
         max_steps: int,
         trace_name: str,
     ) -> tuple[TurnOutcome, str]:
-        driver, driver_model, resolved_spec = self._resolve_role_driver(
+        active_driver, driver_model, resolved_spec = self._resolve_role_driver(
             run_id=run_id,
             node_name=node_name,
             role=role,
             cold_start=True,
-        )
-        active_driver: AgentDriver = (
-            driver
-            if driver is not None
-            else NativeDriver(
-                provider=self._provider_for_model(driver_model),
-                store=self.store,
-                run_id=run_id,
-            )
         )
         trace_path = self._hillclimb_dir(run_id) / f"{trace_name}.jsonl"
         request = DriverTurnRequest(

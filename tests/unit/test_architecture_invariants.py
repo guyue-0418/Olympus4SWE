@@ -430,3 +430,31 @@ def test_pydantic_minimum_version_supports_exclude_if() -> None:
         f"src/olympus/ uses Pydantic 2.12+ Field(exclude_if=...), "
         f"but pyproject.toml declares {pydantic_specs[0]!r}"
     )
+
+
+def test_no_custom_native_coding_agent_in_production() -> None:
+    """Enforce zero custom Coding Agent policy: only external drivers are allowed."""
+    forbidden_files = (
+        OLYMPUS_SRC / "harness" / "native.py",
+        OLYMPUS_SRC / "harness" / "loop.py",
+    )
+    for forbidden in forbidden_files:
+        assert not forbidden.exists(), (
+            f"Custom native coding agent module must not exist: "
+            f"{forbidden.relative_to(REPO_ROOT)}"
+        )
+
+    forbidden_classes = frozenset({"NativeDriver", "AgentLoop"})
+    offenders: list[str] = []
+    for py_file in sorted(OLYMPUS_SRC.rglob("*.py")):
+        if "__pycache__" in py_file.parts:
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name in forbidden_classes:
+                rel = py_file.relative_to(REPO_ROOT)
+                offenders.append(f"{rel}:{node.lineno}: class {node.name}")
+    assert not offenders, (
+        "Production code under src/olympus/ must never define a custom native coding agent:\n"
+        + "\n".join(offenders)
+    )

@@ -1097,9 +1097,16 @@ def test_opencode_availability_registry_and_auto_isolation(
     assert isinstance(driver, OpenCodeDriver)
     assert model == "opencode/hy4-flash-free#high"
 
-    # auto never routes to opencode (Decision 3A)
+    # MockLLMProvider never routes to opencode; with test_mock unregistered it fails closed
+    from olympus.harness.driver import (
+        ExternalDriverUnavailableError,
+        unregister_external_driver,
+    )
+
     monkeypatch.setattr("olympus.harness.pi.pi_available", lambda **_: False)
-    assert resolve_driver_spec("auto", provider=MockLLMProvider(responses=[])) == "native"
+    unregister_external_driver("test_mock")
+    with pytest.raises(ExternalDriverUnavailableError):
+        resolve_driver_spec("auto", provider=MockLLMProvider(responses=[]))
 
     assert _safe_argv(["opencode", "run", "--", "secret prompt text"]) == [
         "run",

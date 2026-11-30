@@ -936,7 +936,7 @@ def test_create_run_resolves_role_drivers_from_api_and_environment(
             "/api/runs",
             json={
                 "raw_input": "Build an inventory REST API",
-                "worker_driver": "native@custom-worker",
+                "worker_driver": "auto@custom-worker",
                 "sync": True,
             },
         )
@@ -944,7 +944,7 @@ def test_create_run_resolves_role_drivers_from_api_and_environment(
         snap = app.store.get_run(response.json()["run_id"])
         assert snap["execution_drivers"] == {
             "stage_driver": "auto",
-            "worker_driver": "native@custom-worker",
+            "worker_driver": "auto@custom-worker",
             "reviewer_driver": "auto",
             "monitor_model": "environment-monitor",
             "pi_provider": None,
@@ -957,14 +957,14 @@ def test_create_run_resolves_role_drivers_from_api_and_environment(
     started = supervisor.start_run(
         title="Inventory",
         raw_input="Build an inventory REST API",
-        reviewer_driver="native@custom-reviewer",
+        reviewer_driver="auto@custom-reviewer",
         monitor_model="custom-monitor",
         sync=True,
     )
     assert app.store.get_run(started["run_id"])["execution_drivers"] == {
         "stage_driver": "auto",
         "worker_driver": "environment-worker",
-        "reviewer_driver": "native@custom-reviewer",
+        "reviewer_driver": "auto@custom-reviewer",
         "monitor_model": "custom-monitor",
         "pi_provider": None,
         "thinking_level": None,
@@ -1007,8 +1007,8 @@ def test_ariadne_pause_cancels_worker_without_spending_a_review_cycle(tmp_path: 
             raw_input="Build an inventory REST API",
             workflow_name="full_sdlc_tdd",
             provider_config={"provider": "mock"},
-            worker_driver="native@worker-role",
-            reviewer_driver="native@reviewer-role",
+            worker_driver="auto@worker-role",
+            reviewer_driver="auto@reviewer-role",
             auto_approve=True,
         )
         run_id = started["run_id"]

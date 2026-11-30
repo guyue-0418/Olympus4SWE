@@ -24,9 +24,10 @@ from olympus.core.control import RunControl
 from olympus.core.dag import validate_design_spec, validate_goal_spec
 from olympus.core.store import RunStore
 from olympus.harness.driver import DriverRegistry, ExecutionDriversConfig
-from olympus.harness.loop import AgentLoop
+from olympus.harness.parsing import parse_model_json
 from olympus.harness.structured import run_structured_turn
 from olympus.providers.base import LLMProvider
+from olympus.providers.types import ChatMessage
 from olympus.stages.common import (
     default_artifacts_root,
     format_workspace_inventory,
@@ -208,20 +209,13 @@ def _probe_with_provider(
     workspace_root: Path,
 ) -> TriageResult | None:
     """One structured extraction probe; any failure downgrades instead of crashing."""
-    toolkit = WorkspaceToolkit(workspace_root, read_only=True)
-    loop = AgentLoop(
-        provider=provider,
-        toolkit=toolkit,
-        actor="intake:probe",
-        max_steps=2,
-        synthesize_on_max_steps=True,
-    )
+    _ = workspace_root
     goal_schema = json.dumps(GoalSpec.model_json_schema(), ensure_ascii=False)
     design_schema = json.dumps(DesignSpec.model_json_schema(), ensure_ascii=False)
     user_prompt = (
         "Decide whether the input already contains a frozen DesignSpec (modules, target "
         "paths, interfaces) or a frozen GoalSpec (requirements with verifiable acceptance "
-        "criteria). Return ONLY JSON: {\"design\": <DesignSpec|null>, \"goal\": <GoalSpec|null>}. "
+        'criteria). Return ONLY JSON: {"design": <DesignSpec|null>, "goal": <GoalSpec|null>}. '
         "Never invent module boundaries that the input does not support; leave both null "
         "when the text is just a raw idea. Preserve design_tradeoffs only when the input "
         "explicitly supports both the selected choice and its cost.\n"
@@ -229,15 +223,18 @@ def _probe_with_provider(
         f"GoalSpec schema: {goal_schema}\n\n"
         f"Input:\n{text}"
     )
+    system_prompt = (
+        "You are the Olympus4SWE intake triager. Never trust filenames or UI claims; "
+        "judge only the actual content. Prefer returning null over inventing detail."
+    )
     try:
-        probe = loop.run_structured(
-            system_prompt=(
-                "You are the Olympus4SWE intake triager. Never trust filenames or UI claims; "
-                "judge only the actual content. Prefer returning null over inventing detail."
-            ),
-            user_prompt=user_prompt,
-            model_cls=ExtractionProbe,
+        response = provider.complete(
+            messages=[
+                ChatMessage(role="system", content=system_prompt),
+                ChatMessage(role="user", content=user_prompt),
+            ],
         )
+        probe = parse_model_json(response.content, ExtractionProbe)
     except Exception:  # noqa: BLE001 - any provider/parse failure downgrades to raw intent
         return None
 
@@ -445,16 +442,6 @@ class DesignStage:
             f"Return DesignSpec JSON matching schema:\n{schema_json}"
         )
 
-        loop = AgentLoop(
-            provider=self.provider,
-            toolkit=toolkit,
-            store=self.store,
-            run_id=run_id,
-            actor="design:architect",
-            max_steps=max_steps,
-            trace_path=trace_path,
-        )
-
         def stamp_binding(candidate: DesignSpec) -> DesignSpec:
             return candidate.model_copy(
                 update={
@@ -471,7 +458,6 @@ class DesignStage:
             raise DesignValidationError(violations)
 
         design = run_structured_turn(
-            loop=loop,
             driver=driver,
             driver_model=driver_model,
             store=self.store,

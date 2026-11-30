@@ -82,23 +82,23 @@ StageDriverOpt = Annotated[
     str | None,
     typer.Option(
         "--stage-driver",
-        help="Planning driver for Align/Design/Plan: auto|native|pi (optionally driver@model).",
+        help="Planning driver for Align/Design/Plan: auto|pi|opencode (optionally driver@model).",
     ),
 ]
 WorkerDriverOpt = Annotated[
     str | None,
     typer.Option(
         "--worker-driver",
-        help="Stage 2 worker driver: auto|native|pi (optionally driver@model). "
-        "Default auto selects Pi when available on eligible remote providers.",
+        help="Stage 2 worker driver: auto|pi|opencode (optionally driver@model). "
+        "Default auto selects an available external agent (Pi or OpenCode).",
     ),
 ]
 ReviewerDriverOpt = Annotated[
     str | None,
     typer.Option(
         "--reviewer-driver",
-        help="Stage 2 reviewer driver: auto|native|pi (optionally driver@model). "
-        "Default auto selects Pi when available on eligible remote providers.",
+        help="Stage 2 reviewer driver: auto|pi|opencode (optionally driver@model). "
+        "Default auto selects an available external agent (Pi or OpenCode).",
     ),
 ]
 MonitorModelOpt = Annotated[

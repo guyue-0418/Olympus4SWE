@@ -862,7 +862,7 @@ def test_upstream_provider_error_mentioning_budget_exhausted_not_misclassified(
         workspace_root=tmp_path,
         artifacts_root=tmp_path / "artifacts",
         execution_drivers=ExecutionDriversConfig(
-            worker_driver="native", reviewer_driver="native"
+            worker_driver="auto", reviewer_driver="auto"
         ),
     )
     with pytest.raises(RuntimeError, match="provider_error"):
@@ -888,7 +888,7 @@ def test_run_execution_does_not_overwrite_concurrent_human_pause(
         workspace_root=tmp_path,
         artifacts_root=tmp_path / "artifacts",
         execution_drivers=ExecutionDriversConfig(
-            worker_driver="native", reviewer_driver="native"
+            worker_driver="auto", reviewer_driver="auto"
         ),
     )
     snap = orch.run_execution(run_id=run_id)
@@ -945,7 +945,7 @@ def test_pause_for_budget_preserves_existing_human_hint(tmp_path: Path) -> None:
         workspace_root=tmp_path,
         artifacts_root=tmp_path / "artifacts",
         execution_drivers=ExecutionDriversConfig(
-            worker_driver="native", reviewer_driver="native"
+            worker_driver="auto", reviewer_driver="auto"
         ),
     )
     snap = orch.run_execution(run_id=run_id)

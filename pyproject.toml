@@ -44,6 +44,7 @@ norecursedirs = [".*", "build", "dist", "benchmarks/blacknote"]
 markers = [
     "live_api: live LLM evaluation tests requiring --run-live-api",
     "slow: longer benchmark sweeps",
+    "real_driver_resolution: opt out of test-only mock external driver auto-registration",
 ]
 
 [tool.ruff]

@@ -394,31 +394,31 @@ def test_role_drivers_single_model_fallback_and_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     default_cfg = ExecutionDriversConfig.resolve(
-        stage_driver="native@stage-m",
-        worker_driver="native@worker-m",
-        reviewer_driver="native@review-m",
+        stage_driver="pi@stage-m",
+        worker_driver="pi@worker-m",
+        reviewer_driver="pi@review-m",
     )
-    assert default_cfg.resolve_driver_for_role("explorer") == "native@stage-m"
-    assert default_cfg.resolve_driver_for_role("architect") == "native@stage-m"
-    assert default_cfg.resolve_driver_for_role("builder") == "native@worker-m"
-    assert default_cfg.resolve_driver_for_role("hygiene") == "native@worker-m"
-    assert default_cfg.resolve_driver_for_role("interrogator") == "native@review-m"
-    assert default_cfg.resolve_driver_for_role("verifier") == "native@review-m"
-    assert default_cfg.resolve_driver_for_role("arena_judge") == "native@review-m"
-    assert default_cfg.resolve_driver_for_role(None) == "native@worker-m"
-    assert default_cfg.resolve_driver_for_role("custom_unknown") == "native@worker-m"
+    assert default_cfg.resolve_driver_for_role("explorer") == "pi@stage-m"
+    assert default_cfg.resolve_driver_for_role("architect") == "pi@stage-m"
+    assert default_cfg.resolve_driver_for_role("builder") == "pi@worker-m"
+    assert default_cfg.resolve_driver_for_role("hygiene") == "pi@worker-m"
+    assert default_cfg.resolve_driver_for_role("interrogator") == "pi@review-m"
+    assert default_cfg.resolve_driver_for_role("verifier") == "pi@review-m"
+    assert default_cfg.resolve_driver_for_role("arena_judge") == "pi@review-m"
+    assert default_cfg.resolve_driver_for_role(None) == "pi@worker-m"
+    assert default_cfg.resolve_driver_for_role("custom_unknown") == "pi@worker-m"
 
     monkeypatch.setenv(
         "OLYMPUS_ROLE_DRIVERS",
         '{"Interrogator": "opencode@gpt-6.2-sol", "arena_judge": "pi@claude-opus"}',
     )
     overridden = ExecutionDriversConfig.resolve(
-        worker_driver="native@default-m",
+        worker_driver="pi@default-m",
         role_drivers={"interrogator": "opencode@override-m"},
     )
     assert overridden.resolve_driver_for_role("interrogator") == "opencode@override-m"
     assert overridden.resolve_driver_for_role("arena_judge") == "pi@claude-opus"
-    assert overridden.resolve_driver_for_role("builder") == "native@default-m"
+    assert overridden.resolve_driver_for_role("builder") == "pi@default-m"
 
     monkeypatch.setenv("OLYMPUS_ROLE_DRIVERS", "not-json")
     with pytest.raises(ValueError, match="OLYMPUS_ROLE_DRIVERS"):
@@ -426,7 +426,7 @@ def test_role_drivers_single_model_fallback_and_overrides(
 
     monkeypatch.delenv("OLYMPUS_ROLE_DRIVERS", raising=False)
     with pytest.raises(ValidationError):
-        ExecutionDriversConfig(role_drivers={" ": "native"})
+        ExecutionDriversConfig(role_drivers={" ": "pi"})
 
 
 def test_headless_session_runner_propagates_workspace_context_and_role_drivers(
@@ -463,7 +463,7 @@ def test_headless_session_runner_propagates_workspace_context_and_role_drivers(
             task_type="refactor",
             base_ref="origin/main",
             scope_paths=["src/app.py", "tests/test_app.py"],
-            role_drivers={"interrogator": "native@review-override"},
+            role_drivers={"interrogator": "pi@review-override"},
             provider_builder=lambda **_kwargs: MockLLMProvider(
                 ['{"action": "approve", "feedback": "", "answers": {}}']
             ),
@@ -486,7 +486,7 @@ def test_headless_session_runner_propagates_workspace_context_and_role_drivers(
     assert snap["base_ref"] == "origin/main"
     assert snap["scope_paths"] == ["src/app.py", "tests/test_app.py"]
     assert snap["execution_drivers"]["role_drivers"] == {
-        "interrogator": "native@review-override"
+        "interrogator": "pi@review-override"
     }
 
 

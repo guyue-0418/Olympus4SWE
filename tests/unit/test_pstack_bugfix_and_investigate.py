@@ -279,9 +279,9 @@ def test_pstack_bugfix_blocks_when_repro_does_not_fail_on_base_ref(tmp_path: Pat
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([passing_brief]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_never_called)}),
     )
@@ -451,9 +451,9 @@ def test_pstack_bugfix_e2e_red_test_first_to_green_fix_and_promotion(tmp_path: P
         provider=_mock_provider([evidence_json, _sample_bug_sketch(), clean_review]),
         apply_to_workspace=True,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": driver}),
     )
@@ -533,9 +533,9 @@ def test_build_direct_failing_test_first_two_phase_red_test_creation(tmp_path: P
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_two_phase_worker)}),
     )
@@ -580,9 +580,9 @@ def test_build_direct_failing_test_first_blocks_if_red_test_turn_does_not_fail(
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_noop_red_worker)}),
     )
@@ -798,9 +798,9 @@ def test_failing_test_first_restricts_red_phase_to_test_files_only(tmp_path: Pat
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_cheating_red_worker)}),
     )
@@ -851,9 +851,9 @@ def test_failing_test_first_rejects_deleted_red_test_and_vacuous_zero_test_green
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_revert_test_worker)}),
     )
@@ -892,9 +892,9 @@ def test_failing_test_first_rejects_deleted_red_test_and_vacuous_zero_test_green
         sandbox_root=tmp_path / "sandboxes2",
         provider=_mock_provider([]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_emptying_test_worker)}),
     )
@@ -941,9 +941,9 @@ def test_failing_test_first_rejects_deleted_red_test_and_vacuous_zero_test_green
         provider=_mock_provider([]),
         command_runner=_vacuous_runner,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_fix_only_prod_worker)}),
     )
@@ -999,9 +999,9 @@ def test_failing_test_first_ignores_stale_historical_base_ref_repro_receipt(tmp_
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([brief_json]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_noop_worker)}),
     )
@@ -1170,9 +1170,9 @@ def test_green_phase_blocks_skip_and_weakened_assertions_via_sha256_lock(tmp_pat
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_weaken_assertion_worker)}),
     )
@@ -1231,9 +1231,9 @@ def test_stale_red_test_receipt_invalidated_when_sandbox_baseline_changes(tmp_pa
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_noop_worker)}),
     )
@@ -1529,9 +1529,9 @@ def test_recreating_sandbox_after_new_commit_refreshes_baseline_and_invalidates_
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([]),
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_noop_worker)}),
     )

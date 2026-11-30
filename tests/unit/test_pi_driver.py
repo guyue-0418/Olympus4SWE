@@ -848,7 +848,7 @@ def test_pi_worker_heterogeneous_run_with_argus_review(
         provider=MockLLMProvider(responder=_review_responder),
         workspace_root=tmp_path,
         execution_drivers=ExecutionDriversConfig(
-            worker_driver="pi", reviewer_driver="native"
+            worker_driver="pi", reviewer_driver="auto"
         ),
     )
     snap = stage.run_execution(run_id=run_id)
@@ -1494,11 +1494,11 @@ def test_execution_drivers_config_defaults_to_auto_and_accepts_legacy_snapshots(
     assert default.reviewer_driver == "auto"
 
     legacy = ExecutionDriversConfig.model_validate(
-        {"worker_driver": "pi", "reviewer_driver": "native", "monitor_model": "monitor-x"}
+        {"worker_driver": "pi", "reviewer_driver": "opencode", "monitor_model": "monitor-x"}
     )
     assert legacy.stage_driver == "auto"
     assert legacy.worker_driver == "pi"
-    assert legacy.reviewer_driver == "native"
+    assert legacy.reviewer_driver == "opencode"
     assert legacy.monitor_model == "monitor-x"
 
 
@@ -1513,30 +1513,39 @@ def test_execution_drivers_config_resolve_prefers_explicit_over_environment(
     assert resolved.stage_driver == "pi@env-stage"
     assert resolved.worker_driver == "auto"
 
-    explicit = ExecutionDriversConfig.resolve(stage_driver="native")
-    assert explicit.stage_driver == "native"
+    explicit = ExecutionDriversConfig.resolve(stage_driver="opencode")
+    assert explicit.stage_driver == "opencode"
 
 
+@pytest.mark.real_driver_resolution
 def test_resolve_driver_spec_auto_matrix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import olympus.harness.opencode as opencode_mod
+    from olympus.harness.driver import ExternalDriverUnavailableError
+
     provider = _StageProvider()
     mock = MockLLMProvider()
     fake = _write_fake_pi(tmp_path, rpc=True)
     monkeypatch.setenv("OLYMPUS_PI_BIN", str(fake))
+    monkeypatch.setattr(opencode_mod, "opencode_available", lambda: False)
     _reset_pi_availability_cache()
     try:
-        assert resolve_driver_spec("auto", provider=mock) == "native"
-        assert resolve_driver_spec("auto", provider=object()) == "native"  # type: ignore[arg-type] -- custom test double stays native
+        with pytest.raises(ExternalDriverUnavailableError):
+            resolve_driver_spec("auto", provider=mock)
+        with pytest.raises(ExternalDriverUnavailableError):
+            resolve_driver_spec("auto", provider=object())  # type: ignore[arg-type]
         assert resolve_driver_spec("auto", provider=provider) == "pi@stage-model"
         assert resolve_driver_spec("auto@review-model", provider=provider) == "pi@review-model"
         assert resolve_driver_spec("pi", provider=provider) == "pi"
         assert resolve_driver_spec("pi@explicit", provider=provider) == "pi@explicit"
-        assert resolve_driver_spec("native@local", provider=provider) == "native@local"
+        with pytest.raises(ValueError, match="removed"):
+            resolve_driver_spec("native@local", provider=provider)
 
         monkeypatch.setenv("OLYMPUS_PI_BIN", str(tmp_path / "missing-pi"))
         _reset_pi_availability_cache()
-        assert resolve_driver_spec("auto", provider=provider) == "native"
+        with pytest.raises(ExternalDriverUnavailableError):
+            resolve_driver_spec("auto", provider=provider)
     finally:
         _reset_pi_availability_cache()
 
@@ -1915,12 +1924,13 @@ for raw in sys.stdin:
     assert outcome.final_content == '{"ok": true}'
 
 
+@pytest.mark.real_driver_resolution
 def test_auto_driver_rejects_unconfigured_mock_and_invalidates_path_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from unittest.mock import Mock
 
-    from olympus.harness.driver import resolve_driver_spec
+    from olympus.harness.driver import ExternalDriverUnavailableError, resolve_driver_spec
     from olympus.harness.pi import pi_available
 
     good_dir = tmp_path / "good"
@@ -1938,7 +1948,8 @@ def test_auto_driver_rejects_unconfigured_mock_and_invalidates_path_cache(
     monkeypatch.delenv("OLYMPUS_PI_BIN", raising=False)
     monkeypatch.setenv("PATH", f"{good_dir}:{os.environ.get('PATH', '')}")
     assert pi_available() is True
-    assert resolve_driver_spec("auto", provider=Mock()) == "native"
+    with pytest.raises(ExternalDriverUnavailableError):
+        resolve_driver_spec("auto", provider=Mock())
 
     monkeypatch.setenv("PATH", f"{bad_dir}:{os.environ.get('PATH', '')}")
     assert pi_available() is False
@@ -2463,7 +2474,6 @@ def test_pi_driver_redacts_milestone_records_and_preserves_draft_on_max_steps(
 ) -> None:
     from pydantic import BaseModel
 
-    from olympus.harness.loop import AgentLoop
     from olympus.harness.structured import run_structured_turn
 
     class _Payload(BaseModel):
@@ -2517,7 +2527,6 @@ else:
     assert secret not in trace.read_text(encoding="utf-8")
 
     result = run_structured_turn(
-        loop=AgentLoop(provider=MockLLMProvider()),
         driver=driver,
         driver_model=None,
         store=None,

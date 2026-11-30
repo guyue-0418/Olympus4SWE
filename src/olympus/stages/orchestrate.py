@@ -61,8 +61,7 @@ from olympus.harness.driver import (
     resolve_driver_spec,
 )
 from olympus.harness.escape_hatches import scan_diff_escape_hatches
-from olympus.harness.loop import AgentLoop, BudgetExhaustedError, parse_model_json
-from olympus.harness.native import NativeDriver
+from olympus.harness.parsing import BudgetExhaustedError, parse_model_json
 from olympus.harness.structured import run_structured_turn
 from olympus.harness.worktree import (
     SandboxHandle,
@@ -1043,21 +1042,6 @@ class OrchestrateStage:
         self.sandbox_root = Path(sandbox_root).resolve() if sandbox_root is not None else None
         self._promotion_lock = Lock()
 
-    def _native_driver(
-        self, run_id: str, model: str | None, *, review: bool = False
-    ) -> NativeDriver:
-        provider = self.provider
-        if model is not None and model != provider.model_name:
-            if self.model_provider is None:
-                raise ValueError("A native model override requires a provider factory")
-            provider = self.model_provider(model)
-        return NativeDriver(
-            provider=provider,
-            store=self.store,
-            run_id=run_id,
-            response_model=ReviewVerdict if review else None,
-        )
-
     def _run_dir(self, run_id: str) -> Path:
         return self.artifacts_root / run_id
 
@@ -1155,15 +1139,6 @@ class OrchestrateStage:
             provider=self.provider,
             store=self.store,
             run_id=run_id,
-        )
-        loop = AgentLoop(
-            provider=self.provider,
-            toolkit=toolkit,
-            store=self.store,
-            run_id=run_id,
-            actor="orchestrate:planner",
-            max_steps=max_steps,
-            trace_path=self._run_dir(run_id) / "traces" / "planner.jsonl",
         )
         inventory = format_workspace_inventory(toolkit)
         schema_json = json.dumps(TaskPlan.model_json_schema(), ensure_ascii=False)
@@ -1275,7 +1250,6 @@ class OrchestrateStage:
             raise PlanValidationError(violations)
 
         plan = run_structured_turn(
-            loop=loop,
             driver=driver,
             driver_model=driver_model,
             store=self.store,
@@ -3511,15 +3485,14 @@ class OrchestrateStage:
                 run_id=run_id,
                 provider=self.provider,
                 execution_drivers=self.execution_drivers,
+                model_provider=self.model_provider,
             )
         )
         worker = registry.resolve(
             resolve_driver_spec(self.execution_drivers.worker_driver, provider=self.provider),
-            native_factory=lambda model: self._native_driver(run_id, model),
         )
         reviewer = registry.resolve(
             resolve_driver_spec(self.execution_drivers.reviewer_driver, provider=self.provider),
-            native_factory=lambda model: self._native_driver(run_id, model, review=True),
         )
         interrupted = Event()
         while True:

@@ -365,8 +365,8 @@ def test_arena_race_runs_concurrent_worktrees_judges_and_cleans_up(tmp_path: Pat
     registry = DriverRegistry({"runner1": d1, "runner2": d2, "judge": judge})
 
     drivers_cfg = ExecutionDriversConfig.resolve(
-        stage_driver="native",
-        worker_driver="native",
+        stage_driver="auto",
+        worker_driver="auto",
         reviewer_driver="judge",
         role_drivers={
             "arena_runner_1": "runner1@model-a",
@@ -495,7 +495,7 @@ def test_arena_race_grafts_non_winner_idea_and_enforces_diff_gate(tmp_path: Path
         }
     )
     cfg = ExecutionDriversConfig.resolve(
-        stage_driver="native",
+        stage_driver="auto",
         worker_driver="worker",
         reviewer_driver="judge",
     )
@@ -606,7 +606,7 @@ def test_arena_race_guarantees_worktree_cleanup_on_injected_failure(tmp_path: Pa
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -670,7 +670,7 @@ def test_arena_race_rejects_judge_picking_diff_gate_rejected_candidate(tmp_path:
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -774,7 +774,7 @@ def test_pstack_arena_end_to_end_graph_verify_and_promote(tmp_path: Path) -> Non
         sandbox_root=sandbox_root,
         provider=provider,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -858,7 +858,7 @@ def test_arena_normalizes_absolute_write_scope_under_workspace_root(tmp_path: Pa
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=tmp_path / "sandboxes",
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -899,7 +899,7 @@ def test_arena_verification_plan_sanitizer_preserves_fail_closed(tmp_path: Path)
 
 def test_arena_verification_failure_and_cancellation_cannot_win(tmp_path: Path) -> None:
     """Finding 1: failed verification and cancelled turns are never eligible winners."""
-    from olympus.harness.loop import TurnCancelledError
+    from olympus.harness.parsing import TurnCancelledError
 
     repo = tmp_path / "repo"
     _init_demo_repo(repo)
@@ -945,7 +945,7 @@ def test_arena_verification_failure_and_cancellation_cannot_win(tmp_path: Path) 
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -992,7 +992,7 @@ def test_arena_verification_failure_and_cancellation_cannot_win(tmp_path: Path) 
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -1077,7 +1077,7 @@ def test_arena_verification_failure_and_cancellation_cannot_win(tmp_path: Path) 
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="cancelling",
             reviewer_driver="judge",
         ),
@@ -1155,7 +1155,7 @@ def test_arena_graft_failure_preserves_winner_craft_sandbox(tmp_path: Path) -> N
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -1198,7 +1198,7 @@ def test_arena_graft_failure_preserves_winner_craft_sandbox(tmp_path: Path) -> N
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -1310,7 +1310,7 @@ def test_arena_strict_cleanup_on_partial_create_and_removal_failure(
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -1499,7 +1499,7 @@ def test_arena_locks_base_ref_uniformly_and_rejects_explicit_ref_in_non_git(
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=tmp_path / "sandboxes",
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -1583,7 +1583,7 @@ def test_arena_verdict_rejects_duplicate_stripped_criteria_and_excess_grafts(
         artifacts_root=artifacts_root,
         sandbox_root=tmp_path / "sandboxes",
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -1669,7 +1669,7 @@ def test_arena_graft_patch_write_failure_and_dir_mode_rollback(
         artifacts_root=artifacts_root,
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -1831,7 +1831,7 @@ def test_arena_craft_sandbox_init_failure_cleans_up_craft_worktree(
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -1939,7 +1939,7 @@ def test_arena_unborn_head_git_repo_locks_single_frozen_baseline(
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=sandbox_root,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -2228,7 +2228,7 @@ def test_arena_unborn_head_default_sandbox_root_none_locks_baseline_across_candi
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=None,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="worker",
             reviewer_driver="judge",
         ),
@@ -2341,7 +2341,7 @@ def test_unborn_head_default_sandbox_preserves_graft_through_hygiene_pass(
         ).model_dump_json()
 
     drivers_cfg = ExecutionDriversConfig.resolve(
-        stage_driver="native",
+        stage_driver="auto",
         worker_driver="worker",
         reviewer_driver="judge",
     )

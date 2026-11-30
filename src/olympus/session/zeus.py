@@ -37,8 +37,8 @@ from olympus.graph.loader import (
     list_builtin_workflows,
     load_workflow,
 )
-from olympus.harness.loop import AgentLoop
 from olympus.providers.base import LLMProvider, ToolSpec
+from olympus.providers.types import ChatMessage
 from olympus.tools.aci import WorkspaceToolkit
 
 WorkspaceModeName = Literal["brownfield", "greenfield", "spec_only"]
@@ -1297,17 +1297,12 @@ class ZeusService:
             catalog_summary=catalog_summary,
             constraints=constraints,
         )
-        loop = AgentLoop(
+        loop_result = _run_zeus_router_turn(
             provider=self.provider,
             toolkit=toolkit,
-            actor="zeus",
-            max_steps=self.config.max_steps,
-            synthesize_on_max_steps=True,
-            pre_tool_hook=toolkit.as_pre_tool_hook(),
-        )
-        loop_result = loop.run(
             system_prompt=_ZEUS_SYSTEM_PROMPT,
             user_prompt=user_prompt,
+            max_steps=self.config.max_steps,
             temperature=self.config.temperature,
         )
         reply_text = loop_result.final_content.strip()
@@ -1346,6 +1341,100 @@ class ZeusService:
             output_tokens=loop_result.total_output_tokens,
         )
         return turn_result, list(toolkit.dispatch_requests)
+
+
+@dataclass(frozen=True)
+class _ZeusRouterOutcome:
+    final_content: str
+    steps_taken: int
+    stop_reason: str
+    total_input_tokens: int
+    total_output_tokens: int
+
+
+def _run_zeus_router_turn(
+    *,
+    provider: LLMProvider,
+    toolkit: ZeusToolkit,
+    system_prompt: str,
+    user_prompt: str,
+    max_steps: int,
+    temperature: float,
+) -> _ZeusRouterOutcome:
+    """Bounded read-only CoS routing turn over Zeus's control/read tools."""
+    messages: list[ChatMessage] = [
+        ChatMessage(role="system", content=system_prompt),
+        ChatMessage(role="user", content=user_prompt),
+    ]
+    tools = toolkit.tool_specs()
+    pre_tool_hook = toolkit.as_pre_tool_hook()
+    total_in = 0
+    total_out = 0
+    steps = 0
+
+    for _ in range(max(1, max_steps)):
+        resp = provider.complete(
+            messages=messages,
+            tools=tools,
+            temperature=temperature,
+        )
+        steps += 1
+        total_in += resp.usage.input_tokens
+        total_out += resp.usage.output_tokens
+        messages.append(
+            ChatMessage(
+                role="assistant",
+                content=resp.content,
+                tool_calls=resp.tool_calls,
+            )
+        )
+        if not resp.tool_calls:
+            return _ZeusRouterOutcome(
+                final_content=resp.content,
+                steps_taken=steps,
+                stop_reason="completed",
+                total_input_tokens=total_in,
+                total_output_tokens=total_out,
+            )
+        for tc in resp.tool_calls:
+            allowed, reason = pre_tool_hook(tc.name, tc.arguments)
+            output = (
+                f"BLOCKED: {reason}" if not allowed else toolkit.execute(tc.name, tc.arguments)
+            )
+            messages.append(
+                ChatMessage(
+                    role="tool",
+                    content=output,
+                    tool_call_id=tc.id,
+                    name=tc.name,
+                )
+            )
+
+    messages.append(
+        ChatMessage(
+            role="user",
+            content=(
+                "Tool step limit reached. Synthesize your final response concisely "
+                "using the evidence gathered so far, with no further tool calls."
+            ),
+        )
+    )
+    synth = provider.complete(
+        messages=messages,
+        tools=(),
+        temperature=temperature,
+    )
+    steps += 1
+    total_in += synth.usage.input_tokens
+    total_out += synth.usage.output_tokens
+    final_content = synth.content
+    return _ZeusRouterOutcome(
+        final_content=final_content,
+        steps_taken=steps,
+        stop_reason="completed" if final_content.strip() else "max_steps",
+        total_input_tokens=total_in,
+        total_output_tokens=total_out,
+    )
 
 
 __all__ = [

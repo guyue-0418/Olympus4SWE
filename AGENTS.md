@@ -13,7 +13,7 @@ This file is the canonical technical guide for both human contributors and AI co
   - `core/` — Strict Pydantic contracts, SHA-256 content fingerprints, DAG & `write_scope` validation, SQLite event/state store, deterministic control primitives
   - `providers/` — Pluggable LLM provider layer (`dialects/`, `registry.py`, `factory.py`, `base.py`, `types.py`) isolating official vendor SDKs (`openai`, `anthropic`)
   - `tools/` — Safe ACI file/shell primitives with absolute-path enforcement and bounded output
-  - `harness/` — Transparent append-only loop, `AgentDriver` abstraction (`native`, `pi`), `DiffGate`, `escape_hatches`, `git worktree` sandbox, `TurnReceipt`
+  - `harness/` — External `AgentDriver` abstraction (`pi`, `opencode`, and extensible third-party harnesses via `register_external_driver`), `DiffGate`, `escape_hatches`, `git worktree` sandbox, `TurnReceipt`, structured parsing (`parsing.py`)
   - `stages/` — Stage 1 `Align` (`align.py`), Stage 2a `Design` (`design.py`), Stage 2 `Orchestrate & Verify` (`orchestrate.py`)
   - `graph/` — Declarative workflow loader/engine (`engine.py`, `loader.py`, `progress.py`) and YAML workflow templates (`workflows/*.yaml`)
   - `session/` — Headless session routing, policy, and runner (`contracts.py`, `policy.py`, `router.py`, `runner.py`)
@@ -32,6 +32,7 @@ These boundaries are mechanically checked by `tests/unit/test_architecture_invar
 4. **Presentation isolation**: Core and runtime layers (`core/`, `providers/`, `tools/`, `harness/`, `stages/`, `graph/`, `session/`) must not import `olympus.web`, `olympus.cli`, `fastapi`, `uvicorn`, or `typer`.
 5. **Evaluation independence**: Dependency is strictly one-way (`tests/evals/ → src/olympus/`). Production code under `src/olympus/` must never import `tests`, and benchmark schemas stay separate in `tests/evals/schemas.py`.
 6. **Frontend contract discipline**: No untyped `.js`/`.jsx` files under `web/src/`. Any backend API schema change must keep `web/src/api/schema.d.ts` and built assets under `src/olympus/web/static` in sync.
+7. **External-driver-only execution (zero custom coding agent)**: Production code under `src/olympus/` must never implement or fall back to a custom built-in Coding Agent (`NativeDriver` / `AgentLoop`). All coding and structured repo turns execute strictly via external `AgentDriver` harnesses (`pi`, `opencode`, or registered external agents); `auto` fails closed with `ExternalDriverUnavailableError` when none is available.
 
 ## Platform Core Change Protocol
 

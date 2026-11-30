@@ -736,6 +736,17 @@ def respond(messages, tools):
 
 
 session_cmd.build_session_provider = lambda **kwargs: MockLLMProvider(responder=respond)
+import pathlib
+
+sys.path.insert(0, str(pathlib.Path("__SRC__").resolve().parent))
+from olympus.harness.driver import register_external_driver
+from tests.support.fake_driver import make_mock_provider_driver
+
+register_external_driver(
+    "test_mock",
+    make_mock_provider_driver,
+    is_available=lambda p: isinstance(p, MockLLMProvider),
+)
 
 from olympus.cli.app import app
 

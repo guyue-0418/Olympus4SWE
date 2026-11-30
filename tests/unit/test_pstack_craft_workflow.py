@@ -285,9 +285,9 @@ def test_pstack_craft_autonomous_happy_path_filters_unproven_findings_and_promot
         provider=provider,
         apply_to_workspace=True,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": builder_driver}),
     )
@@ -513,9 +513,9 @@ def test_interrogate_proven_finding_loops_back_to_build_and_caps_at_max_visits(
         sandbox_root=tmp_path / "sandboxes",
         provider=provider,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_build_then_repair)}),
     )
@@ -555,9 +555,9 @@ def test_interrogate_proven_finding_loops_back_to_build_and_caps_at_max_visits(
         sandbox_root=tmp_path / "sandboxes",
         provider=cap_provider,
         execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
         ),
         driver_registry=DriverRegistry({"scripted": stubborn_builder}),
     )
@@ -1180,9 +1180,9 @@ def test_pstack_craft_cli_web_clarify_plan_only_and_blocked_recovery(
             workflow="pstack_craft",
             step_mode=StepMode.EXECUTE,
             provider="mock",
-            stage_driver="native",
+            stage_driver="auto",
             worker_driver="scripted",
-            reviewer_driver="native",
+            reviewer_driver="auto",
             provider_builder=lambda **_kw: shared_provider,
         )
     )
