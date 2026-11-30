@@ -70,10 +70,76 @@ def test_native_driver_spec_rejected_everywhere(bad_spec: str) -> None:
 def test_registry_and_plugin_hook_reject_native_name() -> None:
     with pytest.raises(ValueError, match="removed"):
         DriverRegistry({"native": _CustomExternalDriver()})
-    with pytest.raises(ValueError, match="Invalid external driver name"):
-        register_external_driver("native", lambda _ctx: _CustomExternalDriver())
-    with pytest.raises(ValueError, match="Invalid external driver name"):
-        register_external_driver("auto", lambda _ctx: _CustomExternalDriver())
+    for bad_name in ("native", "auto", "pi", "opencode", "native@other", "bad name", "foo@bar"):
+        with pytest.raises(ValueError, match="Invalid external driver name"):
+            register_external_driver(bad_name, lambda _ctx: _CustomExternalDriver())
+
+
+@pytest.mark.real_driver_resolution
+def test_self_unregistering_probe_does_not_abort_auto_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import olympus.harness.opencode as opencode_mod
+    import olympus.harness.pi as pi_mod
+
+    monkeypatch.setattr(pi_mod, "pi_available", lambda: False)
+    monkeypatch.setattr(opencode_mod, "opencode_available", lambda: True)
+
+    def _self_removing_probe(_provider: Any) -> bool:
+        unregister_external_driver("ephemeral_plugin")
+        return False
+
+    register_external_driver(
+        "ephemeral_plugin",
+        lambda _ctx: _CustomExternalDriver(),
+        is_available=_self_removing_probe,
+    )
+    try:
+        resolved = resolve_driver_spec("auto", provider=_StubExternalProvider())
+        assert resolved == "opencode@demo-model"
+    finally:
+        unregister_external_driver("ephemeral_plugin")
+
+
+def test_session_runner_recovers_legacy_native_run_with_explicit_override(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.store import RunStore
+    from olympus.graph.loader import load_workflow
+    from olympus.session.runner import SessionConfig, SessionRunner
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir / "olympus.db")
+    run_id = store.create_run(
+        title="Legacy native run",
+        execution_drivers={
+            "stage_driver": "native",
+            "worker_driver": "auto",
+            "reviewer_driver": "auto",
+        },
+    )
+    definition = load_workflow("repo_fast_patch")
+
+    # Without override, legacy persisted "native" still fails validation.
+    unpatched = SessionRunner(
+        SessionConfig(workspace_root=repo, state_dir=state_dir, provider="mock")
+    )
+    with pytest.raises(ValueError, match="removed"):
+        unpatched._runtime(run_id, definition)
+
+    # With explicit override, legacy run recovers cleanly.
+    overridden = SessionRunner(
+        SessionConfig(
+            workspace_root=repo,
+            state_dir=state_dir,
+            provider="mock",
+            stage_driver="opencode",
+        )
+    )
+    runtime = overridden._runtime(run_id, definition)
+    assert runtime.execution_drivers.stage_driver == "opencode"
 
 
 @pytest.mark.real_driver_resolution

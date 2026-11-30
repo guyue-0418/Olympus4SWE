@@ -1011,11 +1011,6 @@ class SessionRunner:
     def _runtime(self, run_id: str, definition: WorkflowDefinition) -> WorkflowRuntime:
         snap = self.store.get_run(run_id)
         recorded_drivers = snap.get("execution_drivers")
-        base_drivers = (
-            ExecutionDriversConfig.model_validate(recorded_drivers)
-            if recorded_drivers
-            else self._drivers_config()
-        )
         explicit_overrides = {
             field: value
             for field, value in (
@@ -1029,13 +1024,29 @@ class SessionRunner:
             )
             if value is not None
         }
-        drivers = (
-            ExecutionDriversConfig.model_validate(
-                {**base_drivers.model_dump(mode="json"), **explicit_overrides}
+        if recorded_drivers:
+            if isinstance(recorded_drivers, dict):
+                merged_recorded = {**recorded_drivers, **explicit_overrides}
+                if self.config.role_drivers:
+                    base_roles = merged_recorded.get("role_drivers")
+                    merged_roles = (
+                        {**base_roles, **self.config.role_drivers}
+                        if isinstance(base_roles, dict)
+                        else dict(self.config.role_drivers)
+                    )
+                    merged_recorded["role_drivers"] = merged_roles
+            else:
+                merged_recorded = recorded_drivers
+            drivers = ExecutionDriversConfig.model_validate(merged_recorded)
+        else:
+            base_drivers = self._drivers_config()
+            drivers = (
+                ExecutionDriversConfig.model_validate(
+                    {**base_drivers.model_dump(mode="json"), **explicit_overrides}
+                )
+                if explicit_overrides
+                else base_drivers
             )
-            if explicit_overrides
-            else base_drivers
-        )
         policy_name = self._resolved_gate_policy(run_id)
         policy = (
             InteractiveMinimalPolicy()

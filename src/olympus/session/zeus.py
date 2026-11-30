@@ -1352,6 +1352,28 @@ class _ZeusRouterOutcome:
     total_output_tokens: int
 
 
+def _complete_with_timeout_retry(
+    provider: LLMProvider,
+    *,
+    messages: Sequence[ChatMessage],
+    tools: Sequence[ToolSpec],
+    temperature: float,
+) -> Any:
+    """Invoke ``provider.complete`` with one retry on transient ``TimeoutError``."""
+    try:
+        return provider.complete(
+            messages=messages,
+            tools=tools,
+            temperature=temperature,
+        )
+    except TimeoutError:
+        return provider.complete(
+            messages=messages,
+            tools=tools,
+            temperature=temperature,
+        )
+
+
 def _run_zeus_router_turn(
     *,
     provider: LLMProvider,
@@ -1368,16 +1390,38 @@ def _run_zeus_router_turn(
     ]
     tools = toolkit.tool_specs()
     pre_tool_hook = toolkit.as_pre_tool_hook()
+    limit = max(1, max_steps)
     total_in = 0
     total_out = 0
     steps = 0
 
-    for _ in range(max(1, max_steps)):
-        resp = provider.complete(
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-        )
+    for step in range(1, limit + 1):
+        synthesizing = step == limit and step > 1
+        if synthesizing:
+            messages.append(
+                ChatMessage(
+                    role="user",
+                    content=(
+                        "Tool step limit reached. Synthesize your final response concisely "
+                        "using the evidence gathered so far, with no further tool calls."
+                    ),
+                )
+            )
+        try:
+            resp = _complete_with_timeout_retry(
+                provider,
+                messages=messages,
+                tools=() if synthesizing else tools,
+                temperature=temperature,
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and token accounting
+            return _ZeusRouterOutcome(
+                final_content="",
+                steps_taken=steps,
+                stop_reason=f"provider_error: {exc}",
+                total_input_tokens=total_in,
+                total_output_tokens=total_out,
+            )
         steps += 1
         total_in += resp.usage.input_tokens
         total_out += resp.usage.output_tokens
@@ -1388,6 +1432,14 @@ def _run_zeus_router_turn(
                 tool_calls=resp.tool_calls,
             )
         )
+        if synthesizing:
+            return _ZeusRouterOutcome(
+                final_content=resp.content,
+                steps_taken=steps,
+                stop_reason="completed" if resp.content.strip() else "max_steps",
+                total_input_tokens=total_in,
+                total_output_tokens=total_out,
+            )
         if not resp.tool_calls:
             return _ZeusRouterOutcome(
                 final_content=resp.content,
@@ -1410,28 +1462,10 @@ def _run_zeus_router_turn(
                 )
             )
 
-    messages.append(
-        ChatMessage(
-            role="user",
-            content=(
-                "Tool step limit reached. Synthesize your final response concisely "
-                "using the evidence gathered so far, with no further tool calls."
-            ),
-        )
-    )
-    synth = provider.complete(
-        messages=messages,
-        tools=(),
-        temperature=temperature,
-    )
-    steps += 1
-    total_in += synth.usage.input_tokens
-    total_out += synth.usage.output_tokens
-    final_content = synth.content
     return _ZeusRouterOutcome(
-        final_content=final_content,
+        final_content="",
         steps_taken=steps,
-        stop_reason="completed" if final_content.strip() else "max_steps",
+        stop_reason="max_steps",
         total_input_tokens=total_in,
         total_output_tokens=total_out,
     )

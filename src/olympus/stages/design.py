@@ -227,15 +227,34 @@ def _probe_with_provider(
         "You are the Olympus4SWE intake triager. Never trust filenames or UI claims; "
         "judge only the actual content. Prefer returning null over inventing detail."
     )
-    try:
-        response = provider.complete(
-            messages=[
-                ChatMessage(role="system", content=system_prompt),
-                ChatMessage(role="user", content=user_prompt),
-            ],
-        )
-        probe = parse_model_json(response.content, ExtractionProbe)
-    except Exception:  # noqa: BLE001 - any provider/parse failure downgrades to raw intent
+    messages: list[ChatMessage] = [
+        ChatMessage(role="system", content=system_prompt),
+        ChatMessage(role="user", content=user_prompt),
+    ]
+    probe: ExtractionProbe | None = None
+    for attempt in range(2):
+        try:
+            response = provider.complete(messages=messages)
+        except Exception:  # noqa: BLE001 - any provider failure downgrades to raw intent
+            return None
+        try:
+            probe = parse_model_json(response.content, ExtractionProbe)
+            break
+        except (ValueError, json.JSONDecodeError, ValidationError) as exc:
+            if attempt == 1:
+                return None
+            messages.append(ChatMessage(role="assistant", content=response.content))
+            messages.append(
+                ChatMessage(
+                    role="user",
+                    content=(
+                        f"Your previous response was not valid JSON ({exc}). "
+                        'Return ONLY a single JSON object: {"design": <DesignSpec|null>, '
+                        '"goal": <GoalSpec|null>}.'
+                    ),
+                )
+            )
+    if probe is None:
         return None
 
     if probe.design is not None:

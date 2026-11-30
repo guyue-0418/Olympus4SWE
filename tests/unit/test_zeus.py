@@ -1221,3 +1221,99 @@ gates: {}
         },
     )
     assert "mutates the workspace" in denied
+
+
+def test_zeus_provider_error_after_dispatch_persists_receipt_and_retries_timeout(
+    tmp_path: Path,
+) -> None:
+    ws = _sample_workspace(tmp_path)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+
+    class _DispatchThenFailProvider:
+        model_name = "flaky"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(
+            self,
+            *,
+            messages: Sequence[ChatMessage],
+            tools: Sequence[ToolSpec] = (),
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            del messages, tools, temperature
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError("transient timeout")
+            if self.calls == 2:
+                return LLMResponse(
+                    content="Dispatching",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc-1",
+                            name="dispatch_run",
+                            arguments={
+                                "workflow_name": "investigate",
+                                "title": "Inspect failure",
+                                "raw_input": "Check login path",
+                            },
+                        ),
+                    ),
+                    usage=UsageStats(120, 40),
+                )
+            raise RuntimeError("upstream 503")
+
+    provider = _DispatchThenFailProvider()
+    svc = ZeusService(
+        store=store,
+        provider=provider,
+        config=ZeusConfig(workspace_root=ws, max_steps=4),
+        run_dispatcher=lambda req: ZeusDispatchedRun(
+            run_id="run-after-err", title=req.title, workflow_name=req.workflow_name
+        ),
+    )
+    result, _ = svc.send_message("Inspect login", thread_id=thread.thread_id)
+    assert provider.calls == 3
+    assert result.stop_reason.startswith("provider_error:")
+    assert len(result.dispatched_runs) == 1
+    assert result.dispatched_runs[0].run_id == "run-after-err"
+    assert "run-after-err" in result.assistant_message.content
+    assert result.input_tokens == 120 and result.output_tokens == 40
+    persisted = store.list_zeus_messages(thread.thread_id)
+    assert persisted[-1].role == "assistant"
+    assert persisted[-1].token_usage == {"input_tokens": 120, "output_tokens": 40}
+
+
+def test_zeus_max_steps_two_synthesizes_on_second_call(tmp_path: Path) -> None:
+    from olympus.providers.base import MockLLMProvider
+
+    ws = _sample_workspace(tmp_path)
+    store = RunStore(tmp_path / "state" / "olympus.db")
+    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+
+    seen_tools: list[int] = []
+
+    def responder(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> LLMResponse:
+        del messages
+        seen_tools.append(len(tools))
+        if len(seen_tools) == 1:
+            return LLMResponse(
+                content="Listing workflows",
+                tool_calls=(ToolCall(id="tc-1", name="list_workflows", arguments={}),),
+                usage=UsageStats(50, 10),
+            )
+        return LLMResponse(content="Synthesized answer", usage=UsageStats(60, 20))
+
+    svc = ZeusService(
+        store=store,
+        provider=MockLLMProvider(responder=responder),
+        config=ZeusConfig(workspace_root=ws, max_steps=2),
+    )
+    result, _ = svc.send_message("What workflows exist?", thread_id=thread.thread_id)
+    assert result.steps_taken == 2
+    assert result.stop_reason == "completed"
+    assert result.assistant_message.content == "Synthesized answer"
+    assert len(seen_tools) == 2
+    assert seen_tools[0] > 0 and seen_tools[1] == 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +56,8 @@ def _reject_native_spec(spec: str) -> str:
     return cleaned
 
 
+_RESERVED_DRIVER_NAMES: frozenset[str] = frozenset({"native", "auto", "pi", "opencode"})
+_EXTRA_DRIVERS_LOCK = threading.Lock()
 _EXTRA_EXTERNAL_DRIVERS: dict[
     str, tuple[ExternalDriverFactory, DriverAvailabilityProbe | None]
 ] = {}
@@ -68,14 +71,21 @@ def register_external_driver(
 ) -> None:
     """Register an additional external coding agent driver (e.g. future CLIs or test doubles)."""
     cleaned = name.strip().lower()
-    if not cleaned or cleaned in {"native", "auto"}:
+    if (
+        not cleaned
+        or "@" in cleaned
+        or any(ch.isspace() for ch in cleaned)
+        or cleaned in _RESERVED_DRIVER_NAMES
+    ):
         raise ValueError(f"Invalid external driver name {name!r}")
-    _EXTRA_EXTERNAL_DRIVERS[cleaned] = (factory, is_available)
+    with _EXTRA_DRIVERS_LOCK:
+        _EXTRA_EXTERNAL_DRIVERS[cleaned] = (factory, is_available)
 
 
 def unregister_external_driver(name: str) -> None:
     """Remove a previously registered external coding agent driver."""
-    _EXTRA_EXTERNAL_DRIVERS.pop(name.strip().lower(), None)
+    with _EXTRA_DRIVERS_LOCK:
+        _EXTRA_EXTERNAL_DRIVERS.pop(name.strip().lower(), None)
 
 # Pi ``--thinking`` levels per its documented thinkingLevelMap scale.
 VALID_THINKING_LEVELS = frozenset(
@@ -340,7 +350,9 @@ def resolve_driver_spec(
         return cleaned
     model = raw_model.strip() or str(getattr(provider, "model_name", "") or "").strip()
 
-    for extra_name, (_factory, probe) in _EXTRA_EXTERNAL_DRIVERS.items():
+    with _EXTRA_DRIVERS_LOCK:
+        extra_entries = list(_EXTRA_EXTERNAL_DRIVERS.items())
+    for extra_name, (_factory, probe) in extra_entries:
         if probe is None or probe(provider):
             return f"{extra_name}@{model}" if model else extra_name
 
@@ -464,6 +476,8 @@ def default_driver_factories(
     def _bind_extra(factory_fn: ExternalDriverFactory) -> DriverFactory:
         return lambda: factory_fn(ctx)
 
-    for extra_name, (extra_factory, _probe) in _EXTRA_EXTERNAL_DRIVERS.items():
+    with _EXTRA_DRIVERS_LOCK:
+        extra_entries = list(_EXTRA_EXTERNAL_DRIVERS.items())
+    for extra_name, (extra_factory, _probe) in extra_entries:
         factories[extra_name] = _bind_extra(extra_factory)
     return factories

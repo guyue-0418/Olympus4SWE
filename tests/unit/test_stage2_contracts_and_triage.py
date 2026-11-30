@@ -574,6 +574,27 @@ def test_triage_downgrades_incomplete_design_payloads() -> None:
     assert triage_input(overlapping).maturity == InputMaturity.RAW_INTENT
 
 
+def test_triage_provider_probe_repairs_invalid_json_once(tmp_path: Path) -> None:
+    from olympus.providers.base import LLMResponse, MockLLMProvider
+
+    spec = _canonical_spec()
+    structured_prose = (
+        "Architecture and module specification covering "
+        + "endpoint schema interface contract " * 20
+    )
+    provider = MockLLMProvider(
+        responses=[
+            LLMResponse(content="Not JSON at all, let me think..."),
+            LLMResponse(
+                content=json.dumps({"design": None, "goal": spec.model_dump(mode="json")})
+            ),
+        ]
+    )
+    result = triage_input(structured_prose, provider=provider, workspace_root=tmp_path)
+    assert result.maturity == InputMaturity.GOAL_SPEC_READY
+    assert len(provider.recorded_requests) == 2
+
+
 def test_design_spec_v2_invariants_cycles_contracts_and_strategy() -> None:
     from olympus.core.contracts import ExecutionStrategy, TaskKind
 
