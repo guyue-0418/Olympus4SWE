@@ -648,11 +648,14 @@ class ModelPricing:
         return round(cost, 6)
 
 
-def validate_agent_timeout(value: float, *, name: str = "agent_timeout") -> float:
+def validate_agent_timeout(value: Any, *, name: str = "agent_timeout") -> float:
     """Validate an agent timeout in seconds (``0`` means unlimited wall-clock time)."""
-    if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a finite number >= 0 (0 means unlimited), got {value!r}")
-    return 0.0 if value == 0 else float(value)
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0:
+        raise ValueError(f"{name} must be a finite number >= 0 (0 means unlimited), got {value!r}")
+    return 0.0 if numeric == 0 else numeric
 
 
 def effective_subprocess_timeout(agent_timeout: float | None) -> float | None:
@@ -733,7 +736,7 @@ class DockerBenchmarkTask:
 
         raw_agent_timeout = agent_cfg.get("timeout_sec")
         agent_timeout_sec = (
-            validate_agent_timeout(float(raw_agent_timeout), name="agent.timeout_sec")
+            validate_agent_timeout(raw_agent_timeout, name="agent.timeout_sec")
             if raw_agent_timeout is not None
             else 900.0
         )
@@ -979,7 +982,7 @@ class TrialResult:
             agent_timeout_sec=(
                 None
                 if raw_agent_timeout is None
-                else validate_agent_timeout(float(raw_agent_timeout), name="agent_timeout_sec")
+                else validate_agent_timeout(raw_agent_timeout, name="agent_timeout_sec")
             ),
         )
 
@@ -2380,12 +2383,6 @@ class DockerWorkflowContainer:
         cwd: str | None = None,
         shell: str = "/bin/bash",
     ) -> CmdResult:
-        if timeout is not None and (
-            isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0
-        ):
-            raise ValueError(
-                f"container exec timeout must be > 0 or None (unlimited), got {timeout!r}"
-            )
         args = ["exec"]
         if cwd:
             args.extend(["-w", cwd])

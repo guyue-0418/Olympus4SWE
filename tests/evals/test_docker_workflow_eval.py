@@ -2840,6 +2840,15 @@ def test_agent_timeout_zero_validation_cli_and_task_toml(
     loaded = DockerBenchmarkTask.from_dir(task_dir)
     assert loaded.agent_timeout_sec == 0.0
 
+    bad_bool_dir = _make_task(tmp_path / "bad_tasks", "bool_toml")
+    (bad_bool_dir / "task.toml").write_text(
+        '[environment]\ndocker_image = "example/bench:latest"\n\n'
+        "[agent]\ntimeout_sec = false\n\n[verifier]\ntimeout_sec = 120\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        DockerBenchmarkTask.from_dir(bad_bool_dir)
+
     parser = build_arg_parser()
     parsed = parser.parse_args(
         [
@@ -3114,15 +3123,29 @@ def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_
     assert "agent_timeout: unlimited (0)" in md
     assert json.loads(json_path.read_text(encoding="utf-8"))["agent_timeout"] == "unlimited (0)"
 
-    # Container exec rejects timeout <= 0 directly while allowing timeout=None.
+    # Container exec supports timeout=None (unlimited) and preserves legacy verifier timeout=0.
     container = DockerWorkflowContainer(
         name="cid-exec", image="example/bench:latest", cli=DockerCli(runner=fake_docker)
     )
     assert asyncio.run(container.exec("true", timeout=None)).exit_code == 0
-    with pytest.raises(ValueError):
-        asyncio.run(container.exec("true", timeout=0))
-    with pytest.raises(ValueError):
-        asyncio.run(container.exec("true", timeout=-1))
+
+    def fake_zero_timeout(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text
+        raise subprocess.TimeoutExpired(argv, timeout or 0)
+
+    zero_container = DockerWorkflowContainer(
+        name="cid-zero", image="example/bench:latest", cli=DockerCli(runner=fake_zero_timeout)
+    )
+    zero_res = asyncio.run(zero_container.exec("true", timeout=0))
+    assert zero_res.exit_code == 124
+    assert "timed out after 0s" in zero_res.stderr
 
     # Unlimited run never falsely classifies a child exit 124 as agent wall-clock timeout.
     def fake_child_exit_124(
