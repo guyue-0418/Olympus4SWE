@@ -2924,11 +2924,11 @@ def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_
         json.dumps(
             {
                 "providers": {
-                    "bailian": {
+                    "acme": {
                         "dialect": "openai_compatible",
-                        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                        "base_url": "https://api.example.test/v1",
                         "api_key": "sk-test-unlimited",
-                        "default_model": "qwen3.8-flash",
+                        "default_model": "demo-model-v1",
                     }
                 }
             }
@@ -2959,7 +2959,7 @@ def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_
                     "type": "message_end",
                     "message": {
                         "role": "assistant",
-                        "model": "qwen3.8-flash",
+                        "model": "demo-model-v1",
                         "stopReason": "stop",
                         "content": [{"type": "text", "text": "Fixed."}],
                         "usage": {
@@ -3005,7 +3005,7 @@ def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_
                 return subprocess.CompletedProcess(argv, 0, "deadbeef\n", "")
             if "session start" in cmd:
                 recorded_timeouts.append(("olympus", timeout))
-                env = {"run_id": "run-unlim-1", "status": "completed", "model": "qwen3.8-flash"}
+                env = {"run_id": "run-unlim-1", "status": "completed", "model": "demo-model-v1"}
                 return subprocess.CompletedProcess(argv, 0, json.dumps(env), "")
             if "# OLYMPUS_PURE_PI_RUN" in cmd:
                 recorded_timeouts.append(("pure_pi", timeout))
@@ -3050,20 +3050,20 @@ def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_
     olympus_arm = WorkflowArmSpec(
         label="pstack_bugfix",
         workflow="pstack_bugfix",
-        provider="bailian",
-        model="qwen3.8-flash",
+        provider="acme",
+        model="demo-model-v1",
     )
     pi_arm = WorkflowArmSpec(
         label="pure_pi",
         workflow=PURE_PI_WORKFLOW,
-        provider="bailian",
-        model="qwen3.8-flash",
+        provider="acme",
+        model="demo-model-v1",
     )
     skill_arm = WorkflowArmSpec(
         label="pi_pstack_skill",
         workflow=PI_PSTACK_SKILL_WORKFLOW,
-        provider="bailian",
-        model="qwen3.8-flash",
+        provider="acme",
+        model="demo-model-v1",
     )
 
     results = asyncio.run(evaluator.run_matrix([task], [olympus_arm, pi_arm, skill_arm]))
