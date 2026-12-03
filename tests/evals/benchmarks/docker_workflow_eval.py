@@ -648,6 +648,44 @@ class ModelPricing:
         return round(cost, 6)
 
 
+def validate_agent_timeout(value: float, *, name: str = "agent_timeout") -> float:
+    """Validate an agent timeout in seconds (``0`` means unlimited wall-clock time)."""
+    if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite number >= 0 (0 means unlimited), got {value!r}")
+    return 0.0 if value == 0 else float(value)
+
+
+def effective_subprocess_timeout(agent_timeout: float | None) -> float | None:
+    """Convert an agent timeout (``0`` or ``None`` = unlimited) for ``subprocess.run``."""
+    if agent_timeout is None:
+        return None
+    normalized = validate_agent_timeout(agent_timeout)
+    return None if normalized == 0.0 else normalized
+
+
+def format_agent_timeout(agent_timeout: float | None) -> str:
+    """Human-readable representation for scorecards and summaries."""
+    if agent_timeout is None:
+        return "per-task"
+    normalized = validate_agent_timeout(agent_timeout)
+    if normalized == 0.0:
+        return "unlimited (0)"
+    return f"{normalized:g}s"
+
+
+def _parse_agent_timeout_arg(raw: str) -> float:
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid agent timeout {raw!r}: expected float >= 0"
+        ) from exc
+    try:
+        return validate_agent_timeout(parsed, name="--agent-timeout")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 @dataclass(frozen=True)
 class DockerBenchmarkTask:
     """One Harbor-format Docker benchmark task with a deterministic test script."""
@@ -662,6 +700,13 @@ class DockerBenchmarkTask:
     agent_timeout_sec: float = 900.0
     verifier_timeout_sec: float = 600.0
     hillclimb_config_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "agent_timeout_sec",
+            validate_agent_timeout(self.agent_timeout_sec, name="agent_timeout_sec"),
+        )
 
     @classmethod
     def from_dir(cls, task_dir: Path | str) -> DockerBenchmarkTask:
@@ -686,6 +731,13 @@ class DockerBenchmarkTask:
         raw_image = env_cfg.get("docker_image")
         docker_image = raw_image.strip() or None if isinstance(raw_image, str) else None
 
+        raw_agent_timeout = agent_cfg.get("timeout_sec")
+        agent_timeout_sec = (
+            validate_agent_timeout(float(raw_agent_timeout), name="agent.timeout_sec")
+            if raw_agent_timeout is not None
+            else 900.0
+        )
+
         hillclimb_candidate = root / "hillclimb_config.json"
         return cls(
             task_id=root.name,
@@ -695,7 +747,7 @@ class DockerBenchmarkTask:
             difficulty=str(meta.get("difficulty") or "unknown"),
             language=str(meta.get("language") or "unknown"),
             docker_image=docker_image,
-            agent_timeout_sec=float(agent_cfg.get("timeout_sec") or 900.0),
+            agent_timeout_sec=agent_timeout_sec,
             verifier_timeout_sec=float(verifier_cfg.get("timeout_sec") or 600.0),
             hillclimb_config_path=hillclimb_candidate if hillclimb_candidate.is_file() else None,
         )
@@ -834,6 +886,17 @@ class EvalRunOptions:
     pricing_by_model: Mapping[str, ModelPricing] = field(default_factory=dict)
     extra_envs: Mapping[str, str] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.agent_timeout_override_sec is not None:
+            object.__setattr__(
+                self,
+                "agent_timeout_override_sec",
+                validate_agent_timeout(
+                    self.agent_timeout_override_sec,
+                    name="agent_timeout_override_sec",
+                ),
+            )
+
 
 @dataclass(frozen=True)
 class TrialResult:
@@ -867,13 +930,17 @@ class TrialResult:
     trial_fingerprint: str = ""
     patch_status: str = "ok"
     drivers_used: list[str] = field(default_factory=list)
+    agent_timeout_sec: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        payload["agent_timeout"] = format_agent_timeout(self.agent_timeout_sec)
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> TrialResult:
         raw_reward = payload.get("reward")
+        raw_agent_timeout = payload.get("agent_timeout_sec")
         return cls(
             task_id=str(payload["task_id"]),
             category=str(payload.get("category") or "unknown"),
@@ -909,6 +976,11 @@ class TrialResult:
             trial_fingerprint=str(payload.get("trial_fingerprint") or ""),
             patch_status=str(payload.get("patch_status") or "ok"),
             drivers_used=[str(item) for item in payload.get("drivers_used") or []],
+            agent_timeout_sec=(
+                None
+                if raw_agent_timeout is None
+                else validate_agent_timeout(float(raw_agent_timeout), name="agent_timeout_sec")
+            ),
         )
 
 
@@ -2304,10 +2376,16 @@ class DockerWorkflowContainer:
         self,
         cmd: str,
         *,
-        timeout: float,
+        timeout: float | None,
         cwd: str | None = None,
         shell: str = "/bin/bash",
     ) -> CmdResult:
+        if timeout is not None and (
+            isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0
+        ):
+            raise ValueError(
+                f"container exec timeout must be > 0 or None (unlimited), got {timeout!r}"
+            )
         args = ["exec"]
         if cwd:
             args.extend(["-w", cwd])
@@ -2315,9 +2393,10 @@ class DockerWorkflowContainer:
         try:
             proc = await self._cli.arun(args, timeout=timeout)
         except subprocess.TimeoutExpired:
+            timeout_label = f"{timeout:.0f}s" if timeout is not None else "unknown"
             return CmdResult(
                 stdout="",
-                stderr=f"docker exec timed out after {timeout:.0f}s",
+                stderr=f"docker exec timed out after {timeout_label}",
                 exit_code=124,
             )
         return CmdResult(
@@ -2689,11 +2768,7 @@ class DockerWorkflowEvaluator:
                 )
             ).hexdigest(),
             "arm": asdict(arm),
-            "agent_timeout": (
-                self.options.agent_timeout_override_sec
-                if self.options.agent_timeout_override_sec is not None
-                else task.agent_timeout_sec
-            ),
+            "agent_timeout": self._resolve_agent_timeout(task),
             "verifier_timeout": (
                 self.options.verifier_timeout_override_sec
                 if self.options.verifier_timeout_override_sec is not None
@@ -2704,6 +2779,14 @@ class DockerWorkflowEvaluator:
             payload["pstack_skills_digest"] = skills_digest
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def _resolve_agent_timeout(self, task: DockerBenchmarkTask) -> float:
+        raw = (
+            self.options.agent_timeout_override_sec
+            if self.options.agent_timeout_override_sec is not None
+            else task.agent_timeout_sec
+        )
+        return validate_agent_timeout(raw, name="agent_timeout")
 
     def _resolve_effective_model(
         self,
@@ -3032,7 +3115,7 @@ class DockerWorkflowEvaluator:
         arm: WorkflowArmSpec,
         hillclimb_path: str | None,
         pi_bin: str | None,
-        agent_timeout: float,
+        agent_timeout: float | None,
         secrets: Sequence[str],
     ) -> _AgentExecutionOutcome:
         session_cmd = build_session_start_command(
@@ -3045,10 +3128,11 @@ class DockerWorkflowEvaluator:
             pgid_file=DEFAULT_AGENT_PGID_FILE,
             pi_bin=pi_bin,
         )
+        exec_timeout = effective_subprocess_timeout(agent_timeout)
         agent_start = time.monotonic()
         agent_res = await container.exec(
             session_cmd,
-            timeout=agent_timeout,
+            timeout=exec_timeout,
             cwd=workspace,
             shell="/bin/bash",
         )
@@ -3063,7 +3147,11 @@ class DockerWorkflowEvaluator:
             _redact_text(agent_res.stderr, secrets),
         )
 
-        timed_out = agent_res.exit_code == 124 and "timed out" in agent_res.stderr.lower()
+        timed_out = (
+            exec_timeout is not None
+            and agent_res.exit_code == 124
+            and "timed out" in agent_res.stderr.lower()
+        )
         termination_confirmed = True
         if timed_out:
             term_res = await container.exec(
@@ -3143,7 +3231,7 @@ class DockerWorkflowEvaluator:
         pi_bin: str,
         arm: WorkflowArmSpec,
         gateway: PurePiGatewayConfig,
-        agent_timeout: float,
+        agent_timeout: float | None,
         secrets: Sequence[str],
         append_system_prompt_path: str | None = None,
     ) -> _AgentExecutionOutcome:
@@ -3157,16 +3245,21 @@ class DockerWorkflowEvaluator:
             events_path=DEFAULT_PURE_PI_EVENTS_PATH,
             pgid_file=DEFAULT_AGENT_PGID_FILE,
         )
+        exec_timeout = effective_subprocess_timeout(agent_timeout)
         agent_start = time.monotonic()
         agent_res = await container.exec(
             pi_cmd,
-            timeout=agent_timeout,
+            timeout=exec_timeout,
             cwd=workspace,
             shell="/bin/bash",
         )
         agent_duration = round(time.monotonic() - agent_start, 3)
 
-        timed_out = agent_res.exit_code == 124 and "timed out" in agent_res.stderr.lower()
+        timed_out = (
+            exec_timeout is not None
+            and agent_res.exit_code == 124
+            and "timed out" in agent_res.stderr.lower()
+        )
         termination_confirmed = True
         if timed_out:
             term_res = await container.exec(
@@ -3250,6 +3343,7 @@ class DockerWorkflowEvaluator:
         run_id = ""
         verifier_tail = ""
         effective_model = self._resolve_effective_model(arm)
+        agent_timeout = self._resolve_agent_timeout(task)
         container: DockerWorkflowContainer | None = None
         trial_secrets: tuple[str, ...] = self._known_secrets
 
@@ -3497,11 +3591,6 @@ class DockerWorkflowEvaluator:
             )
             setup_duration = round(time.monotonic() - setup_start, 3)
 
-            agent_timeout = (
-                self.options.agent_timeout_override_sec
-                if self.options.agent_timeout_override_sec is not None
-                else task.agent_timeout_sec
-            )
             if arm.is_bare_pi:
                 if pi_bin is None or pure_pi_gateway is None:
                     raise RuntimeError("pure_pi prerequisites (pi_bin/gateway) were not prepared")
@@ -3663,7 +3752,7 @@ class DockerWorkflowEvaluator:
                 parts: list[str] = []
                 if timed_out:
                     parts.append(
-                        f"agent timed out after {agent_timeout:.0f}s"
+                        f"agent timed out after {format_agent_timeout(agent_timeout)}"
                         + ("" if termination_confirmed else " (process group still alive)")
                     )
                 elif verifier_status != "ok":
@@ -3715,6 +3804,7 @@ class DockerWorkflowEvaluator:
                 trial_fingerprint=fingerprint,
                 patch_status=patch_status,
                 drivers_used=drivers_used,
+                agent_timeout_sec=agent_timeout,
             )
         except Exception as exc:
             log.error(
@@ -3761,6 +3851,7 @@ class DockerWorkflowEvaluator:
                 trial_fingerprint=fingerprint,
                 patch_status=patch_status,
                 drivers_used=drivers_used,
+                agent_timeout_sec=agent_timeout,
             )
         finally:
             if container is not None and not self.options.keep_containers:
@@ -3792,16 +3883,38 @@ class DockerWorkflowEvaluator:
         return list(await asyncio.gather(*coros))
 
 
+def _summarize_agent_timeout(
+    results: Sequence[TrialResult],
+    *,
+    override_sec: float | None = None,
+) -> tuple[float | None, str]:
+    if override_sec is not None:
+        normalized = validate_agent_timeout(override_sec, name="agent_timeout")
+        return normalized, format_agent_timeout(normalized)
+    distinct = {r.agent_timeout_sec for r in results if r.agent_timeout_sec is not None}
+    if len(distinct) == 1:
+        val = next(iter(distinct))
+        return val, format_agent_timeout(val)
+    if len(distinct) > 1:
+        labels = ", ".join(format_agent_timeout(v) for v in sorted(distinct))
+        return None, f"mixed ({labels})"
+    return None, "per-task"
+
+
 def summarize_scorecard(
     results: Sequence[TrialResult],
     *,
     arm_order: Sequence[str] | None = None,
     task_order: Sequence[str] | None = None,
+    agent_timeout_sec: float | None = None,
 ) -> dict[str, Any]:
     """Aggregate TrialResults into a structured A/B comparison scorecard."""
     arms = list(arm_order) if arm_order else list(dict.fromkeys(r.arm for r in results))
     tasks = list(task_order) if task_order else list(dict.fromkeys(r.task_id for r in results))
     by_key = {(r.task_id, r.arm): r for r in results}
+    resolved_timeout_sec, resolved_timeout_label = _summarize_agent_timeout(
+        results, override_sec=agent_timeout_sec
+    )
 
     arm_summaries: dict[str, dict[str, Any]] = {}
     for arm in arms:
@@ -3820,12 +3933,17 @@ def summarize_scorecard(
         currencies = {r.cost_currency for r in arm_rows if r.cost_currency}
         failures = dict(Counter(r.failure_category for r in arm_rows))
         drivers_used = sorted({d for r in arm_rows for d in r.drivers_used if d})
+        arm_timeout_sec, arm_timeout_label = _summarize_agent_timeout(
+            arm_rows, override_sec=agent_timeout_sec
+        )
 
         denom = input_tokens + cache_read
         arm_summaries[arm] = {
             "workflow": arm_rows[0].workflow if arm_rows else arm,
             "model": arm_rows[0].model if arm_rows else "",
             "drivers_used": drivers_used,
+            "agent_timeout_sec": arm_timeout_sec,
+            "agent_timeout": arm_timeout_label,
             "total": total,
             "valid_trials": len(valid_rows),
             "infra_or_verifier_errors": total - len(valid_rows),
@@ -3912,6 +4030,8 @@ def summarize_scorecard(
 
     return {
         "generated_at": datetime.now(UTC).isoformat(),
+        "agent_timeout_sec": resolved_timeout_sec,
+        "agent_timeout": resolved_timeout_label,
         "arms": arms,
         "tasks": tasks,
         "arm_summaries": arm_summaries,
@@ -3927,12 +4047,14 @@ def render_scorecard_markdown(scorecard: Mapping[str, Any]) -> str:
     tasks: list[str] = list(scorecard["tasks"])
     summaries: Mapping[str, Mapping[str, Any]] = scorecard["arm_summaries"]
     trials = {(t["task_id"], t["arm"]): t for t in scorecard["trials"]}
+    agent_timeout_label = str(scorecard.get("agent_timeout") or "per-task")
 
     lines = [
         "# Olympus Docker Workflow Eval Scorecard",
         "",
         f"- Generated: `{scorecard['generated_at']}`",
         f"- Tasks: `{len(tasks)}` | Arms: `{', '.join(arms)}`",
+        f"- agent_timeout: {agent_timeout_label}",
         "",
         "## Arm Summary",
         "",
@@ -4033,9 +4155,15 @@ def write_scorecard_artifacts(
     *,
     arm_order: Sequence[str] | None = None,
     task_order: Sequence[str] | None = None,
+    agent_timeout_sec: float | None = None,
 ) -> tuple[Path, Path, dict[str, Any]]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    scorecard = summarize_scorecard(results, arm_order=arm_order, task_order=task_order)
+    scorecard = summarize_scorecard(
+        results,
+        arm_order=arm_order,
+        task_order=task_order,
+        agent_timeout_sec=agent_timeout_sec,
+    )
     json_path = output_dir / "scorecard.json"
     md_path = output_dir / "scorecard.md"
     _atomic_write_text(json_path, json.dumps(scorecard, indent=2, ensure_ascii=False) + "\n")
@@ -4221,9 +4349,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--agent-timeout",
-        type=float,
+        type=_parse_agent_timeout_arg,
         default=None,
-        help="Override per-task agent timeout in seconds.",
+        help="Override per-task agent timeout in seconds (0 = unlimited).",
     )
     parser.add_argument(
         "--verifier-timeout",
@@ -4303,12 +4431,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.dry_run:
         plan = {
+            "agent_timeout": format_agent_timeout(args.agent_timeout),
             "tasks": [
                 {
                     "task_id": t.task_id,
                     "category": t.category,
                     "difficulty": t.difficulty,
                     "docker_image": t.docker_image,
+                    "agent_timeout": format_agent_timeout(
+                        args.agent_timeout
+                        if args.agent_timeout is not None
+                        else t.agent_timeout_sec
+                    ),
                 }
                 for t in tasks
             ],
@@ -4401,6 +4535,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         results,
         arm_order=[a.label for a in arms],
         task_order=[t.task_id for t in tasks],
+        agent_timeout_sec=options.agent_timeout_override_sec,
     )
     print(f"Scorecard written to:\n  {md_path}\n  {json_path}")
     return 0

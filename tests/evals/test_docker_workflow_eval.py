@@ -42,6 +42,8 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     build_terminate_pgid_command,
     classify_failure,
     discover_tasks,
+    effective_subprocess_timeout,
+    format_agent_timeout,
     load_key_ledger_pricing,
     load_pstack_skill_prompt,
     main,
@@ -52,6 +54,7 @@ from tests.evals.benchmarks.docker_workflow_eval import (
     render_scorecard_markdown,
     resolve_pure_pi_gateway,
     summarize_scorecard,
+    validate_agent_timeout,
     write_scorecard_artifacts,
 )
 from tests.evals.benchmarks.local_docker_judge import DockerCli
@@ -2804,3 +2807,356 @@ def test_pi_pstack_skill_arm_injection_pricing_and_head_to_head_scorecard(tmp_pa
     assert "Z" * 20 not in fail_env_text
     assert "ACTED>" not in fail_env_text
     assert "<<REDACTED>" not in fail_env_text
+
+
+def test_agent_timeout_zero_validation_cli_and_task_toml(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert validate_agent_timeout(0) == 0.0
+    assert validate_agent_timeout(-0.0) == 0.0
+    assert effective_subprocess_timeout(0) is None
+    assert effective_subprocess_timeout(0.0) is None
+    assert effective_subprocess_timeout(None) is None
+    assert effective_subprocess_timeout(120.0) == 120.0
+    assert format_agent_timeout(0) == "unlimited (0)"
+    assert format_agent_timeout(0.0) == "unlimited (0)"
+    assert format_agent_timeout(1200.0) == "1200s"
+    assert format_agent_timeout(None) == "per-task"
+
+    for bad in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            validate_agent_timeout(bad)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        EvalRunOptions(output_dir=tmp_path / "bad", agent_timeout_override_sec=-5.0)
+
+    tasks_root = tmp_path / "tasks"
+    task_dir = _make_task(tasks_root, "unlimited_toml")
+    (task_dir / "task.toml").write_text(
+        '[environment]\ndocker_image = "example/bench:latest"\n\n'
+        "[agent]\ntimeout_sec = 0\n\n[verifier]\ntimeout_sec = 120\n",
+        encoding="utf-8",
+    )
+    loaded = DockerBenchmarkTask.from_dir(task_dir)
+    assert loaded.agent_timeout_sec == 0.0
+
+    parser = build_arg_parser()
+    parsed = parser.parse_args(
+        [
+            "--tasks-root",
+            str(tasks_root),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--agent-timeout",
+            "0",
+        ]
+    )
+    assert parsed.agent_timeout == 0.0
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--tasks-root",
+                str(tasks_root),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--agent-timeout",
+                "-10",
+            ]
+        )
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--tasks-root",
+                str(tasks_root),
+                "--output-dir",
+                str(tmp_path / "out"),
+                "--agent-timeout",
+                "nan",
+            ]
+        )
+
+    rc = main(
+        [
+            "--tasks-root",
+            str(tasks_root),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--arm",
+            "pure_pi",
+            "--arm",
+            "pstack_bugfix",
+            "--agent-timeout",
+            "0",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr().out
+    plan = json.loads(captured)
+    assert plan["agent_timeout"] == "unlimited (0)"
+    assert plan["tasks"][0]["agent_timeout"] == "unlimited (0)"
+
+
+def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_pi(
+    tmp_path: Path,
+) -> None:
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "long_task")
+    source_root = _make_source_checkout(tmp_path)
+    (source_root / "src" / "olympus" / "skills" / "pstack").mkdir(parents=True, exist_ok=True)
+    for skill_name in PURE_PI_PSTACK_SKILL_FILES:
+        (source_root / "src" / "olympus" / "skills" / "pstack" / skill_name).write_text(
+            f"# {skill_name}\n", encoding="utf-8"
+        )
+
+    providers_file = tmp_path / "providers.json"
+    providers_file.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "bailian": {
+                        "dialect": "openai_compatible",
+                        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                        "api_key": "sk-test-unlimited",
+                        "default_model": "qwen3.8-flash",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    host_pi_bin_dir = tmp_path / "host-pi" / "bin"
+    host_pi_install_dir = tmp_path / "host-pi" / "install"
+    host_node_bin_dir = tmp_path / "host-node" / "bin"
+    host_pi_bin_dir.mkdir(parents=True)
+    host_pi_install_dir.mkdir(parents=True)
+    host_node_bin_dir.mkdir(parents=True)
+    (host_pi_bin_dir / "pi").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (host_node_bin_dir / "node").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    host_pi_layout = HostPiLayout(
+        pi_bin_dir=host_pi_bin_dir,
+        pi_exec_name="pi",
+        pi_install_dir=host_pi_install_dir,
+        node_bin_dir=host_node_bin_dir,
+    )
+
+    recorded_timeouts: list[tuple[str, float | None]] = []
+    pi_events = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "model": "qwen3.8-flash",
+                        "stopReason": "stop",
+                        "content": [{"type": "text", "text": "Fixed."}],
+                        "usage": {
+                            "input": 100,
+                            "output": 40,
+                            "cacheRead": 20,
+                            "cacheWrite": 0,
+                            "totalTokens": 160,
+                        },
+                    },
+                }
+            )
+        ]
+    )
+
+    def fake_docker(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text
+        sub = argv[1]
+        if sub == "run":
+            return subprocess.CompletedProcess(argv, 0, "cid-unlimited\n", "")
+        if sub in ("cp", "rm", "image"):
+            return subprocess.CompletedProcess(argv, 0, "sha256:img\n", "")
+        if sub == "exec":
+            cmd = argv[-1]
+            if "# OLYMPUS_PI_PROVISION" in cmd:
+                return subprocess.CompletedProcess(
+                    argv, 0, "OLYMPUS_PI_BIN=/tmp/olympus-pi/bin/pi\n", ""
+                )
+            if "tar -xzf" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "/opt/olympus/venv/bin/olympus\n", "")
+            if "--is-inside-work-tree" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "true\n", "")
+            if "OLYMPUS_REPO=" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "OLYMPUS_REPO=/workspace/repo\n", "")
+            if "rev-parse" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "deadbeef\n", "")
+            if "session start" in cmd:
+                recorded_timeouts.append(("olympus", timeout))
+                env = {"run_id": "run-unlim-1", "status": "completed", "model": "qwen3.8-flash"}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(env), "")
+            if "# OLYMPUS_PURE_PI_RUN" in cmd:
+                recorded_timeouts.append(("pure_pi", timeout))
+                return subprocess.CompletedProcess(argv, 0, pi_events + "\n", "")
+            if "cat /tmp/olympus-pure-pi-events.jsonl" in cmd:
+                return subprocess.CompletedProcess(argv, 0, pi_events + "\n", "")
+            if "# OLYMPUS_PATCH_CAPTURE" in cmd:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    json.dumps(
+                        {
+                            "patch": "",
+                            "untracked_total": 0,
+                            "untracked_truncated": False,
+                            "binary_untracked": [],
+                        }
+                    ),
+                    "",
+                )
+            if "bash /tests/test.sh" in cmd:
+                recorded_timeouts.append(("verifier", timeout))
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+            if "reward.txt" in cmd:
+                return subprocess.CompletedProcess(argv, 0, "1\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    out_dir = tmp_path / "out-unlimited"
+    evaluator = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=out_dir,
+            source_root=source_root,
+            providers_file=providers_file,
+            host_pi_layout=host_pi_layout,
+            agent_timeout_override_sec=0.0,
+            verifier_timeout_override_sec=180.0,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    task = DockerBenchmarkTask.from_dir(tasks_root / "long_task")
+    olympus_arm = WorkflowArmSpec(
+        label="pstack_bugfix",
+        workflow="pstack_bugfix",
+        provider="bailian",
+        model="qwen3.8-flash",
+    )
+    pi_arm = WorkflowArmSpec(
+        label="pure_pi",
+        workflow=PURE_PI_WORKFLOW,
+        provider="bailian",
+        model="qwen3.8-flash",
+    )
+    skill_arm = WorkflowArmSpec(
+        label="pi_pstack_skill",
+        workflow=PI_PSTACK_SKILL_WORKFLOW,
+        provider="bailian",
+        model="qwen3.8-flash",
+    )
+
+    results = asyncio.run(evaluator.run_matrix([task], [olympus_arm, pi_arm, skill_arm]))
+    assert len(results) == 3
+    assert [
+        (r.arm, r.resolved, r.failure_category, r.failure_excerpt) for r in results
+    ] == [
+        ("pstack_bugfix", True, "passed", ""),
+        ("pure_pi", True, "passed", ""),
+        ("pi_pstack_skill", True, "passed", ""),
+    ]
+    assert all(r.agent_timeout_sec == 0.0 for r in results)
+
+    # Agent commands received timeout=None (unlimited); verifier kept its finite timeout.
+    agent_calls = [entry for entry in recorded_timeouts if entry[0] in ("olympus", "pure_pi")]
+    assert len(agent_calls) == 3
+    assert all(t is None for _, t in agent_calls)
+    verifier_calls = [entry for entry in recorded_timeouts if entry[0] == "verifier"]
+    assert verifier_calls and all(t == 180.0 for _, t in verifier_calls)
+
+    # Fingerprints distinguish unlimited (0) from finite timeouts.
+    finite_evaluator = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out-finite",
+            source_root=source_root,
+            providers_file=providers_file,
+            host_pi_layout=host_pi_layout,
+            agent_timeout_override_sec=1200.0,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    fp_unlimited = evaluator._trial_fingerprint(
+        task, pi_arm, source_digest="", image="example/bench:latest"
+    )
+    fp_finite = finite_evaluator._trial_fingerprint(
+        task, pi_arm, source_digest="", image="example/bench:latest"
+    )
+    assert fp_unlimited != fp_finite
+
+    # result.json, scorecard.json, and scorecard.md all record unlimited (0).
+    trial_json = json.loads((Path(results[0].artifact_dir) / "result.json").read_text("utf-8"))
+    assert trial_json["agent_timeout_sec"] == 0.0
+    assert trial_json["agent_timeout"] == "unlimited (0)"
+
+    json_path, md_path, scorecard = write_scorecard_artifacts(
+        out_dir,
+        results,
+        arm_order=["pstack_bugfix", "pure_pi", "pi_pstack_skill"],
+        task_order=["long_task"],
+    )
+    assert scorecard["agent_timeout_sec"] == 0.0
+    assert scorecard["agent_timeout"] == "unlimited (0)"
+    for arm_name in ("pstack_bugfix", "pure_pi", "pi_pstack_skill"):
+        assert scorecard["arm_summaries"][arm_name]["agent_timeout"] == "unlimited (0)"
+        assert scorecard["arm_summaries"][arm_name]["agent_timeout_sec"] == 0.0
+    md = md_path.read_text(encoding="utf-8")
+    assert "agent_timeout: unlimited (0)" in md
+    assert json.loads(json_path.read_text(encoding="utf-8"))["agent_timeout"] == "unlimited (0)"
+
+    # Container exec rejects timeout <= 0 directly while allowing timeout=None.
+    container = DockerWorkflowContainer(
+        name="cid-exec", image="example/bench:latest", cli=DockerCli(runner=fake_docker)
+    )
+    assert asyncio.run(container.exec("true", timeout=None)).exit_code == 0
+    with pytest.raises(ValueError):
+        asyncio.run(container.exec("true", timeout=0))
+    with pytest.raises(ValueError):
+        asyncio.run(container.exec("true", timeout=-1))
+
+    # Unlimited run never falsely classifies a child exit 124 as agent wall-clock timeout.
+    def fake_child_exit_124(
+        argv: list[str],
+        *,
+        input: Any = None,
+        capture_output: bool = True,
+        text: bool = True,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del input, capture_output, text
+        if "# OLYMPUS_PURE_PI_RUN" in argv[-1]:
+            assert timeout is None
+            return subprocess.CompletedProcess(argv, 124, "", "inner command timed out")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    no_false_timeout_dir = tmp_path / "no-false-timeout"
+    no_false_timeout_dir.mkdir()
+    outcome = asyncio.run(
+        evaluator._run_pure_pi_agent(
+            container=DockerWorkflowContainer(
+                name="cid-124",
+                image="example/bench:latest",
+                cli=DockerCli(runner=fake_child_exit_124),
+            ),
+            trial_dir=no_false_timeout_dir,
+            workspace="/workspace/repo",
+            pi_bin="/tmp/olympus-pi/bin/pi",
+            arm=pi_arm,
+            gateway=resolve_pure_pi_gateway(
+                pi_arm, providers_file=providers_file, container_envs={}
+            ),
+            agent_timeout=0.0,
+            secrets=(),
+        )
+    )
+    assert outcome.timed_out is False
