@@ -35,7 +35,7 @@ import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -2768,7 +2768,11 @@ class DockerWorkflowEvaluator:
                 )
             ).hexdigest(),
             "arm": asdict(arm),
-            "agent_timeout": self._resolve_agent_timeout(task),
+            "agent_timeout": (
+                "unlimited"
+                if (resolved_timeout := self._resolve_agent_timeout(task)) == 0.0
+                else resolved_timeout
+            ),
             "verifier_timeout": (
                 self.options.verifier_timeout_override_sec
                 if self.options.verifier_timeout_override_sec is not None
@@ -3413,6 +3417,8 @@ class DockerWorkflowEvaluator:
                     if cached.trial_fingerprint == fingerprint and (
                         not retryable or not self.options.retry_infra_errors
                     ):
+                        if cached.agent_timeout_sec is None:
+                            cached = replace(cached, agent_timeout_sec=agent_timeout)
                         log.info("Reusing cached trial %s / %s", task.task_id, arm.label)
                         return cached
 
@@ -3891,14 +3897,20 @@ def _summarize_agent_timeout(
     if override_sec is not None:
         normalized = validate_agent_timeout(override_sec, name="agent_timeout")
         return normalized, format_agent_timeout(normalized)
+    if not results:
+        return None, "per-task"
+    has_unknown = any(r.agent_timeout_sec is None for r in results)
     distinct = {r.agent_timeout_sec for r in results if r.agent_timeout_sec is not None}
+    if not distinct:
+        return None, "per-task"
+    if has_unknown:
+        labels = ", ".join([*(format_agent_timeout(v) for v in sorted(distinct)), "unknown"])
+        return None, f"mixed ({labels})"
     if len(distinct) == 1:
         val = next(iter(distinct))
         return val, format_agent_timeout(val)
-    if len(distinct) > 1:
-        labels = ", ".join(format_agent_timeout(v) for v in sorted(distinct))
-        return None, f"mixed ({labels})"
-    return None, "per-task"
+    labels = ", ".join(format_agent_timeout(v) for v in sorted(distinct))
+    return None, f"mixed ({labels})"
 
 
 def summarize_scorecard(

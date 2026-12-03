@@ -3160,3 +3160,78 @@ def test_unlimited_agent_timeout_passes_none_to_subprocess_for_olympus_and_bare_
         )
     )
     assert outcome.timed_out is False
+
+    # Regression: unlimited fingerprint uses a distinct sentinel ("unlimited") rather than
+    # legacy numeric 0.0, so resuming over an old 0-second timeout cache re-executes.
+    import hashlib
+    from unittest.mock import patch
+
+    captured_payloads: list[dict[str, Any]] = []
+    real_dumps = json.dumps
+
+    def _capture_dumps(obj: Any, *args: Any, **kwargs: Any) -> str:
+        if isinstance(obj, dict) and "agent_timeout" in obj and "task_id" in obj:
+            captured_payloads.append(dict(obj))
+        return real_dumps(obj, *args, **kwargs)
+
+    with patch(
+        "tests.evals.benchmarks.docker_workflow_eval.json.dumps", side_effect=_capture_dumps
+    ):
+        fp_unlimited_live = evaluator._trial_fingerprint(
+            task, pi_arm, source_digest="", image="example/bench:latest"
+        )
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["agent_timeout"] == "unlimited"
+    legacy_zero_payload = {**captured_payloads[0], "agent_timeout": 0.0}
+    legacy_zero_fp = hashlib.sha256(
+        real_dumps(legacy_zero_payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
+    ).hexdigest()[:24]
+    assert fp_unlimited_live != legacy_zero_fp
+
+    # Regression: resuming a legacy cached finite-timeout trial (no agent_timeout_sec field)
+    # hydrates agent_timeout_sec and never lets mixed finite+unlimited runs summarize as unlimited.
+    mixed_dir = tmp_path / "out-mixed"
+    task_finite_dir = _make_task(tasks_root, "finite_legacy_task")
+    task_finite = DockerBenchmarkTask.from_dir(task_finite_dir)
+    task_unlim_dir = _make_task(tasks_root, "unlim_toml_task")
+    (task_unlim_dir / "task.toml").write_text(
+        '[environment]\ndocker_image = "example/bench:latest"\n\n'
+        "[agent]\ntimeout_sec = 0\n\n[verifier]\ntimeout_sec = 120\n",
+        encoding="utf-8",
+    )
+    task_unlim = DockerBenchmarkTask.from_dir(task_unlim_dir)
+
+    mixed_ev = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=mixed_dir,
+            source_root=source_root,
+            providers_file=providers_file,
+            host_pi_layout=host_pi_layout,
+            resume=True,
+        ),
+        cli=DockerCli(runner=fake_docker),
+    )
+    finite_res = asyncio.run(mixed_ev.run_trial(task_finite, pi_arm))
+    finite_result_path = Path(finite_res.artifact_dir) / "result.json"
+    legacy_dict = json.loads(finite_result_path.read_text(encoding="utf-8"))
+    legacy_dict.pop("agent_timeout_sec", None)
+    legacy_dict.pop("agent_timeout", None)
+    finite_result_path.write_text(json.dumps(legacy_dict), encoding="utf-8")
+
+    resumed_finite = asyncio.run(mixed_ev.run_trial(task_finite, pi_arm))
+    assert resumed_finite.agent_timeout_sec == task_finite.agent_timeout_sec
+    fresh_unlim = asyncio.run(mixed_ev.run_trial(task_unlim, pi_arm))
+    assert fresh_unlim.agent_timeout_sec == 0.0
+
+    mixed_sc = summarize_scorecard([resumed_finite, fresh_unlim])
+    assert mixed_sc["agent_timeout_sec"] is None
+    assert mixed_sc["agent_timeout"] == "mixed (unlimited (0), 300s)"
+    assert mixed_sc["arm_summaries"]["pure_pi"]["agent_timeout"] == "mixed (unlimited (0), 300s)"
+    assert "agent_timeout: mixed (unlimited (0), 300s)" in render_scorecard_markdown(mixed_sc)
+
+    # Also verify direct summarize_scorecard with an unhydrated legacy (None) + unlimited pair.
+    legacy_unhydrated = TrialResult.from_dict(legacy_dict)
+    assert legacy_unhydrated.agent_timeout_sec is None
+    unhydrated_sc = summarize_scorecard([legacy_unhydrated, fresh_unlim])
+    assert unhydrated_sc["agent_timeout_sec"] is None
+    assert unhydrated_sc["agent_timeout"] == "mixed (unlimited (0), unknown)"
