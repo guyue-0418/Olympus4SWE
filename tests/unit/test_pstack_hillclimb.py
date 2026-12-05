@@ -2978,3 +2978,125 @@ def test_high_signal_failure_diagnostic_and_last_attempt_feedback_and_protocol_p
     assert "Candidate failed is_solution during warmup 0 on seed 101" in user_p2
     assert "Reverted diff stat:" in user_p2
     assert "solver.py" in user_p2
+
+
+def test_codex_r1_regressions_dirty_retry_overflow_exact_threshold_and_untracked(
+    tmp_path: Path,
+) -> None:
+    from olympus.stages.hillclimb import (
+        _extract_metric_diagnostic,
+        _is_meaningful_improvement,
+    )
+
+    # 1. Exact 1.5% relative improvement is meaningful despite IEEE-754 rounding.
+    assert _is_meaningful_improvement(1.0, 1.015, "maximize") is True
+    assert _is_meaningful_improvement(1.0, 0.985, "minimize") is True
+    assert _is_meaningful_improvement(1.0, 1.0149, "maximize") is False
+
+    # 2. Huge integer JSON speedup (10**309) and bool speedup do not raise OverflowError.
+    huge_json = f'{{"error": "boom", "speedup": {10**309}, "valid": false}}\n'
+    diag = _extract_metric_diagnostic(huge_json)
+    assert "boom" in diag
+    assert "speedup=" in diag
+    bool_json = '{"error": "bad", "speedup": true, "valid": false}\n'
+    assert "speedup=" not in _extract_metric_diagnostic(bool_json)
+
+    # 3. verify_surface refuses to retry if attempt 1 dirtied the sandbox (even if attempt 2
+    #    would clean it up), and passing summary includes measured/best/baseline.
+    repo = tmp_path / "repo_dirty_retry"
+    _init_opt_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Dirty retry guard",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+    cfg = HillclimbConfig(
+        frozen_harness_paths=["bench.py"],
+        metric_command=f"{sys.executable} bench.py",
+        metric_regex=r"SPEEDUP=([0-9]+(?:\.[0-9]+)?)",
+        direction="maximize",
+        max_iterations=2,
+        plateau_patience=2,
+        write_scope=["solver.py", "helper.py"],
+    )
+    sandboxes: list[Path] = []
+    loop_scores = iter(
+        [
+            (0, "SPEEDUP=1.0\n"),
+            (1, huge_json),
+            (0, "SPEEDUP=46.2\n"),
+        ]
+    )
+    prompts_seen: list[str] = []
+
+    def _worker(req: DriverTurnRequest) -> str:
+        sandboxes.append(req.workspace_path)
+        prompts_seen.append(req.user_prompt)
+        it = int(req.actor.rsplit("_", 1)[-1])
+        if it == 1:
+            (req.workspace_path / "helper.py").write_text("X = 1\n", encoding="utf-8")
+            return "HYPOTHESIS: Add untracked helper"
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 46\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: Optimize solver to 46.2x"
+
+    stage = HillclimbStage(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_dirty",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+        command_runner=lambda _cmd, **_kw: next(loop_scores),
+    )
+    res = stage.hillclimb_loop(run_id=run_id, raw_input="Optimize", config=cfg)
+    assert [row["decision"] for row in res["hillclimb_report"]["rows"]] == ["error", "keep"]
+    # Untracked file from iter 1 appears in iter 2 reverted diff stat.
+    assert "helper.py | (untracked)" in prompts_seen[1]
+
+    ws = sandboxes[-1]
+    retry_calls = 0
+
+    def _mutating_first_attempt(_cmd: str, **_kw: object) -> tuple[int, str]:
+        nonlocal retry_calls
+        retry_calls += 1
+        marker = ws / "sneaky_side_effect.tmp"
+        if retry_calls == 1:
+            marker.write_text("dirty", encoding="utf-8")
+            return (0, "SPEEDUP=35.0\n")
+        marker.unlink(missing_ok=True)
+        return (0, "SPEEDUP=43.0\n")
+
+    dirty_stage = HillclimbStage(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_dirty",
+        command_runner=_mutating_first_attempt,
+    )
+    with pytest.raises(HillclimbPause, match="mutated sandbox before retry"):
+        dirty_stage.verify_surface(run_id=run_id, state=res, apply_to_workspace=True)
+    assert retry_calls == 1
+    (ws / "sneaky_side_effect.tmp").unlink()
+
+    clean_stage = HillclimbStage(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_dirty",
+        command_runner=lambda _cmd, **_kw: (0, "SPEEDUP=43.5\n"),
+    )
+    ok = clean_stage.verify_surface(run_id=run_id, state=res, apply_to_workspace=True)
+    summary = ok["surface_verification"]["summary"]
+    assert "Verified metric=43.5" in summary
+    assert "best=46.2" in summary
+    assert "baseline=1" in summary

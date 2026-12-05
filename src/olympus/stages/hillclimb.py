@@ -828,6 +828,12 @@ def _git_diff_stat(
     if proc.returncode != 0:
         return ""
     raw_lines = [line.rstrip() for line in proc.stdout.splitlines() if line.strip()]
+    untracked_proc = _run_git(cwd, "ls-files", "--others", "--exclude-standard")
+    if untracked_proc.returncode == 0:
+        for rel in untracked_proc.stdout.splitlines():
+            rel_clean = rel.strip()
+            if rel_clean:
+                raw_lines.append(f" {rel_clean} | (untracked)")
     if not raw_lines:
         return ""
     if len(raw_lines) > max_lines:
@@ -859,6 +865,12 @@ def _git_working_diff_stat(
     if proc.returncode != 0:
         return ""
     raw_lines = [line.rstrip() for line in proc.stdout.splitlines() if line.strip()]
+    untracked_proc = _run_git(cwd, "ls-files", "--others", "--exclude-standard")
+    if untracked_proc.returncode == 0:
+        for rel in untracked_proc.stdout.splitlines():
+            rel_clean = rel.strip()
+            if rel_clean:
+                raw_lines.append(f" {rel_clean} | (untracked)")
     if not raw_lines:
         return ""
     if len(raw_lines) > max_lines:
@@ -1134,7 +1146,8 @@ def _is_meaningful_improvement(
         return False
     if before == 0.0:
         return True
-    return (abs(after - before) / abs(before)) >= min_rel
+    rel_delta = abs(after - before) / abs(before)
+    return (rel_delta + 1e-12) >= min_rel
 
 
 def _is_within_verify_tolerance(
@@ -1175,8 +1188,17 @@ def _extract_metric_diagnostic(raw_output: str, max_chars: int = 320) -> str:
                 extra = []
                 if parsed.get("valid") is False:
                     extra.append("valid=false")
-                if isinstance(parsed.get("speedup"), (int, float)):
-                    extra.append(f"speedup={parsed['speedup']:g}")
+                speedup_val = parsed.get("speedup")
+                if isinstance(speedup_val, (int, float)) and not isinstance(speedup_val, bool):
+                    try:
+                        speedup_float = float(speedup_val)
+                    except OverflowError:
+                        extra.append(f"speedup={str(speedup_val)[:32]}")
+                    else:
+                        if math.isfinite(speedup_float):
+                            extra.append(f"speedup={speedup_float:g}")
+                        else:
+                            extra.append(f"speedup={speedup_float}")
                 suffix = f" ({', '.join(extra)})" if extra else ""
                 return _compact_single_line(f"{err_val.strip()}{suffix}", max_chars)
             if parsed.get("valid") is False:
@@ -3237,16 +3259,11 @@ class HillclimbStage:
                     and kept_count > 0
                     and is_strictly_better(measured, auth_baseline_metric, cfg.direction)
                 ):
-                    retry_val, retry_err, retry_out = self._measure_metric(
-                        sandbox_path=handle.workspace_path,
-                        config=cfg,
-                        timeout_s=timeout_s,
-                        node_name=node_name,
+                    pre_retry_head = _git_head_sha(handle.workspace_path)
+                    pre_retry_dirty = _git_has_changes(
+                        handle.workspace_path, include_ignored=True
                     )
-                    retry_tamper = detect_frozen_harness_tamper(
-                        handle.workspace_path, frozen_hashes
-                    )
-                    if retry_tamper:
+                    if pre_retry_head != expected_commit_sha or pre_retry_dirty:
                         short_circuit = True
                         checks.append(
                             SurfaceCheckResult(
@@ -3255,50 +3272,76 @@ class HillclimbStage:
                                 status="fail",
                                 exit_code=1,
                                 evidence=(
-                                    "Frozen harness modified during verification metric retry: "
-                                    + ", ".join(retry_tamper)
+                                    "Verification metric run mutated sandbox before retry: "
+                                    f"HEAD={pre_retry_head[:8]} "
+                                    f"(expected {expected_commit_sha[:8]}), "
+                                    f"dirty={pre_retry_dirty}."
                                 ),
-                            )
-                        )
-                    elif retry_err is not None or retry_val is None:
-                        checks.append(
-                            SurfaceCheckResult(
-                                surface="hillclimb_metric",
-                                command=cfg.metric_command,
-                                status="inconclusive",
-                                exit_code=None,
-                                evidence=retry_err
-                                or "Retry metric failed to parse; inconclusive never passes.",
                             )
                         )
                     else:
-                        attempts.append(retry_val)
-                        if is_strictly_better(retry_val, measured, cfg.direction):
-                            measured = retry_val
-                            measure_out = retry_out
-                        metric_ok = _is_within_verify_tolerance(
-                            measured,
-                            auth_baseline_metric,
-                            auth_best_metric,
-                            cfg.direction,
-                            kept_count=kept_count,
-                            tolerance_rel=verify_tolerance_rel,
+                        retry_val, retry_err, retry_out = self._measure_metric(
+                            sandbox_path=handle.workspace_path,
+                            config=cfg,
+                            timeout_s=timeout_s,
+                            node_name=node_name,
                         )
-                        checks.append(
-                            SurfaceCheckResult(
-                                surface="hillclimb_metric",
-                                command=cfg.metric_command,
-                                status="pass" if metric_ok else "fail",
-                                exit_code=0 if metric_ok else 1,
-                                evidence=(
-                                    f"Verified metric={measured:g} (attempts={attempts}) "
-                                    f"vs best={auth_best_metric:g} and "
-                                    f"baseline={auth_baseline_metric:g} ({cfg.direction}, "
-                                    f"kept={kept_count}, tol={verify_tolerance_rel:.0%}); "
-                                    f"output={measure_out[:400]}"
-                                ),
+                        retry_tamper = detect_frozen_harness_tamper(
+                            handle.workspace_path, frozen_hashes
+                        )
+                        if retry_tamper:
+                            short_circuit = True
+                            checks.append(
+                                SurfaceCheckResult(
+                                    surface="hillclimb_metric",
+                                    command=cfg.metric_command,
+                                    status="fail",
+                                    exit_code=1,
+                                    evidence=(
+                                        "Frozen harness modified during verification metric "
+                                        "retry: " + ", ".join(retry_tamper)
+                                    ),
+                                )
                             )
-                        )
+                        elif retry_err is not None or retry_val is None:
+                            checks.append(
+                                SurfaceCheckResult(
+                                    surface="hillclimb_metric",
+                                    command=cfg.metric_command,
+                                    status="inconclusive",
+                                    exit_code=None,
+                                    evidence=retry_err
+                                    or "Retry metric failed to parse; inconclusive never passes.",
+                                )
+                            )
+                        else:
+                            attempts.append(retry_val)
+                            if is_strictly_better(retry_val, measured, cfg.direction):
+                                measured = retry_val
+                                measure_out = retry_out
+                            metric_ok = _is_within_verify_tolerance(
+                                measured,
+                                auth_baseline_metric,
+                                auth_best_metric,
+                                cfg.direction,
+                                kept_count=kept_count,
+                                tolerance_rel=verify_tolerance_rel,
+                            )
+                            checks.append(
+                                SurfaceCheckResult(
+                                    surface="hillclimb_metric",
+                                    command=cfg.metric_command,
+                                    status="pass" if metric_ok else "fail",
+                                    exit_code=0 if metric_ok else 1,
+                                    evidence=(
+                                        f"Verified metric={measured:g} (attempts={attempts}) "
+                                        f"vs best={auth_best_metric:g} and "
+                                        f"baseline={auth_baseline_metric:g} ({cfg.direction}, "
+                                        f"kept={kept_count}, tol={verify_tolerance_rel:.0%}); "
+                                        f"output={measure_out[:400]}"
+                                    ),
+                                )
+                            )
                 else:
                     checks.append(
                         SurfaceCheckResult(
@@ -3396,11 +3439,19 @@ class HillclimbStage:
                     detail += f" [{_compact_single_line(check.evidence, 180)}]"
                 failing_parts.append(detail)
         failing_summary = "; ".join(failing_parts)
+        metric_pass_note = ""
+        if passed:
+            for check in checks:
+                if check.surface == "hillclimb_metric" and check.evidence:
+                    head = check.evidence.split("; output=", 1)[0]
+                    metric_pass_note = f" ({_compact_single_line(head, 160)})"
+                    break
         verification = SurfaceVerificationReport(
             passed=passed,
             checks=checks,
             summary=(
-                f"All {len(checks)} hillclimb surface verification check(s) passed."
+                f"All {len(checks)} hillclimb surface verification check(s) passed"
+                f"{metric_pass_note}."
                 if passed
                 else f"Hillclimb surface verification did not pass: {failing_summary}"
             ),
