@@ -3913,18 +3913,32 @@ def test_arena_codex_r1_fixes_pytest_s_graft_staging_and_oserror_fail_closed(
 
 
 def test_arena_parse_model_json_recovers_object_after_stray_array() -> None:
-    """Issue #297: stray JSON array tokens like `[-1]` in prose must not break ArenaRubric parse."""
+    """Issue #297: stray JSON array tokens in prose must not break ArenaRubric parse,
+    while top-level arrays wrapping objects are rejected and $schema meta-keys stay stripped.
+    """
     from pydantic import ValidationError
 
     from olympus.stages.arena import _parse_arena_model_json
 
-    rubric_json = _sample_rubric().model_dump_json()
+    rubric_payload = _sample_rubric().model_dump(mode="json")
+    rubric_with_schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$comment": "generated rubric",
+        **rubric_payload,
+    }
+    rubric_json = json.dumps(rubric_with_schema)
+    # Force extract_json_payload to pick the longer stray array first so recovery runs.
+    long_stray_array = json.dumps(list(range(250)))
     mixed_output = (
-        "Checking default axis values such as [-1] before emitting rubric.\n\n"
-        f"{rubric_json}\n"
+        f"Checking stray list {long_stray_array} before emitting rubric.\n\n{rubric_json}\n"
     )
     parsed = _parse_arena_model_json(mixed_output, ArenaRubric)
     assert [c.criterion_id for c in parsed.criteria] == ["correctness", "simplicity", "clarity"]
+
+    # Top-level JSON array wrapping a valid object must be rejected (no descending into [...]).
+    wrapped_array = json.dumps([rubric_payload])
+    with pytest.raises(ValidationError):
+        _parse_arena_model_json(wrapped_array, ArenaRubric)
 
     with pytest.raises(ValidationError):
         _parse_arena_model_json("Only a stray list [-1] with no rubric object.", ArenaRubric)
@@ -4049,13 +4063,19 @@ def test_arena_degraded_verification_non_blocking_blind_judge_graft_and_promote(
             return _w
 
         def _fake_cmd(cmd: str, cwd: Path, timeout_s: int) -> tuple[int, str]:
-            del cmd, timeout_s
+            del timeout_s
             text = (cwd / "calc.py").read_text(encoding="utf-8")
+            # Multi-command verification: cmd1 always fails with exit=1 for degraded code;
+            # cmd2 triggers fatal syntax error exit=2 on the broken graft (codex R1 P1).
+            if "test_calc.py" in cmd and "check_second" not in cmd:
+                if "return x + y\n" in text:
+                    return 0, "Ran 1 test OK"
+                return 1, "AssertionError: 6 != 5"
             if "return (" in text:
                 return 2, "SyntaxError"
             if "return x + y\n" in text:
                 return 0, "Ran 1 test OK"
-            return 1, "AssertionError: 6 != 5"
+            return 1, "AssertionError: second check failed"
 
         def _judge_graft(req: DriverTurnRequest) -> str:
             del req
@@ -4097,10 +4117,18 @@ def test_arena_degraded_verification_non_blocking_blind_judge_graft_and_promote(
             ),
             command_runner=_fake_cmd,
         )
+        multi_cmd_rubric = _sample_rubric().model_copy(
+            update={
+                "verification_plan": [
+                    "python -m unittest test_calc.py",
+                    "python -m unittest test_calc.py -k check_second",
+                ]
+            }
+        )
         out_m = stage_m.arena_race(
             run_id=run_m,
             raw_input="Fix calc.compute.",
-            state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+            state={"arena_rubric": multi_cmd_rubric.model_dump(mode="json")},
             strict_scope=False,
         )
         assert out_m["route"] == "pass"

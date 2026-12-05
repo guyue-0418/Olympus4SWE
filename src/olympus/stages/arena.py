@@ -525,30 +525,37 @@ def _is_cancelled_stop_reason(stop_reason: str) -> bool:
     return any(token in normalized for token in ("cancel", "interrupt", "abort"))
 
 
+def _is_fatal_verification_exit_code(code: int | None) -> bool:
+    """Return True for syntax/collection/usage/crash/timeout/rejection verification codes."""
+    return code is None or code < 0 or code in (2, 3, 4, 126, 127)
+
+
 def _parse_arena_model_json[T: BaseModel](raw_content: str, model_cls: type[T]) -> T:
-    """Parse ``model_cls`` from model text, recovering a JSON object if a stray array came first."""
+    """Parse ``model_cls`` from model text, recovering a top-level object after stray arrays."""
     try:
         return parse_model_json(raw_content, model_cls)
     except (json.JSONDecodeError, ValidationError) as primary_exc:
         decoder = json.JSONDecoder()
-        candidates: list[dict[str, Any]] = []
+        candidates: list[str] = []
         idx = 0
-        while idx < len(raw_content):
-            brace = raw_content.find("{", idx)
-            if brace < 0:
-                break
-            try:
-                obj, end = decoder.raw_decode(raw_content, brace)
-            except json.JSONDecodeError:
-                idx = brace + 1
+        length = len(raw_content)
+        while idx < length:
+            ch = raw_content[idx]
+            if ch in ("{", "["):
+                try:
+                    obj, end = decoder.raw_decode(raw_content, idx)
+                except json.JSONDecodeError:
+                    idx += 1
+                    continue
+                if isinstance(obj, dict):
+                    candidates.append(raw_content[idx:end])
+                idx = max(end, idx + 1)
                 continue
-            if isinstance(obj, dict):
-                candidates.append(obj)
-            idx = max(end, brace + 1)
-        for obj in reversed(candidates):
+            idx += 1
+        for candidate_json in reversed(candidates):
             try:
-                return model_cls.model_validate(obj)
-            except ValidationError:
+                return parse_model_json(candidate_json, model_cls)
+            except (json.JSONDecodeError, ValidationError):
                 continue
         raise primary_exc
 
@@ -1145,11 +1152,14 @@ class ArenaStage:
             return False, None, "No verification commands configured."
         excerpts: list[str] = []
         first_fail_code: int | None = None
+        has_fatal_failure = False
+        first_fatal_code: int | None = None
         all_passed = True
         for raw_cmd in commands:
             cmd_issue = _validate_substantive_command(raw_cmd)
             if cmd_issue is not None:
                 all_passed = False
+                has_fatal_failure = True
                 excerpts.append(f"[{raw_cmd}] rejected: {cmd_issue}")
                 continue
             argv, argv_issue = _parse_sandboxed_repro_argv(
@@ -1159,6 +1169,7 @@ class ArenaStage:
             )
             if argv_issue is not None or argv is None:
                 all_passed = False
+                has_fatal_failure = True
                 excerpts.append(f"[{raw_cmd}] rejected: {argv_issue}")
                 continue
             if self._run_command is _run_sandbox_command:
@@ -1187,8 +1198,17 @@ class ArenaStage:
                 all_passed = False
                 if first_fail_code is None:
                     first_fail_code = code
+                if _is_fatal_verification_exit_code(code):
+                    if not has_fatal_failure:
+                        first_fatal_code = code
+                    has_fatal_failure = True
             excerpts.append(f"[{raw_cmd}] exit={code}\n{output}")
-        exit_code = 0 if all_passed else first_fail_code
+        if all_passed:
+            exit_code: int | None = 0
+        elif has_fatal_failure:
+            exit_code = first_fatal_code
+        else:
+            exit_code = first_fail_code
         return all_passed, exit_code, _trim_output("\n\n".join(excerpts))
 
     # ------------------------------------------------------------------ rubric synthesis
@@ -2163,9 +2183,11 @@ class ArenaStage:
             )
         else:
             # In degraded-verification mode, reject grafts that introduce fatal collection/usage
-            # errors (e.g. syntax/import crash exit 2/4 or timeout/None) when winner did not.
-            fatal_codes = (2, 4, None)
-            if exit_code in fatal_codes and winner_exit_code not in fatal_codes:
+            # errors (e.g. syntax/import crash, signal, missing command, or timeout/rejection)
+            # across any verification command when the winner did not.
+            if _is_fatal_verification_exit_code(exit_code) and not _is_fatal_verification_exit_code(
+                winner_exit_code
+            ):
                 return _fallback_to_winner(
                     f"Arena graft regressed degraded verification (winner exit={winner_exit_code}, "
                     f"graft exit={exit_code}); winner craft sandbox preserved untouched.\n{excerpt}"
