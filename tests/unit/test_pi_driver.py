@@ -2979,10 +2979,12 @@ for raw in sys.stdin:
     finally:
         _reset_pi_availability_cache()
 
-    assert outcome_uncapped.completed is True
+    assert outcome_uncapped.completed is False
+    assert outcome_uncapped.stop_reason == "output_length_truncated"
     assert outcome_uncapped.steps_taken == 3
     assert outcome_uncapped.final_content == "partial-3"
-    assert outcome_capped.completed is True
+    assert outcome_capped.completed is False
+    assert outcome_capped.stop_reason == "output_length_truncated"
     assert outcome_capped.steps_taken == 1
     assert outcome_capped.final_content == "partial-1"
 
@@ -3121,3 +3123,30 @@ sys.exit(0)
     )
     assert len(stdin2.writes) == 1
     assert b'"abort"' in stdin2.writes[0]
+
+    # Case 4 (Codex R2): if cancel() fires while an in-flight write holds _stdin_lock,
+    # _write_command flushes the pending abort AND closes stdin before releasing.
+    handle3 = _PiTurn(
+        binary="pi",
+        request=req,
+        supports_rpc=True,
+        store=None,
+        run_id=None,
+        cancel_grace_seconds=1.0,
+        term_grace_seconds=1.0,
+        scope_guard_path=tmp_path / "missing.ts",
+        emit=None,
+    )
+
+    def _cancel_mid_write() -> None:
+        with handle3._lock:
+            handle3._cancel_requested = True
+            handle3._abort_pending = True
+        handle3._close_stdin(nonblocking=True)
+
+    stdin3 = _FakeStdin(on_flush=_cancel_mid_write)
+    handle3._process = _FakeProc(stdin3)  # type: ignore[assignment]
+    assert handle3._write_command({"id": "olympus-prompt", "type": "prompt", "message": "go"})
+    assert len(stdin3.writes) == 2
+    assert b'"abort"' in stdin3.writes[-1]
+    assert stdin3.closed is True

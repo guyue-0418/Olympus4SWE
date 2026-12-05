@@ -637,6 +637,7 @@ class _PiTurn:
         self._prompt_thread: threading.Thread | None = None
         self._continue_threads: list[threading.Thread] = []
         self._cancel_requested = False
+        self._abort_pending = False
         self._budget_exhausted_reason = ""
         self._max_steps_exceeded = False
         self._budget_steer_steps: set[int] = set()
@@ -706,8 +707,10 @@ class _PiTurn:
             if self._cancel_requested:
                 return
             self._cancel_requested = True
-            self._trace.append({"event": "agent.cancelled", "reason": reason})
             supports_rpc = self._supports_rpc
+            if supports_rpc:
+                self._abort_pending = True
+            self._trace.append({"event": "agent.cancelled", "reason": reason})
         if supports_rpc:
             with suppress(Exception):
                 self._write_command(
@@ -945,6 +948,9 @@ class _PiTurn:
                 or (not allow_after_cancel and (cancelled or budget_exhausted))
             ):
                 return False
+            if allow_after_cancel and command.get("type") == "abort":
+                with self._lock:
+                    self._abort_pending = False
             if nonblocking:
                 try:
                     _, writable, _ = select.select([], [process.stdin.fileno()], [], 0.05)
@@ -962,17 +968,45 @@ class _PiTurn:
             return True
         finally:
             try:
+                process = self._process
                 with self._lock:
+                    should_abort = self._abort_pending and not self._stdin_fd_closed
+                    if should_abort:
+                        self._abort_pending = False
                     should_close = self._stdin_closed and not self._stdin_fd_closed
+                if should_abort and process is not None and process.stdin is not None:
+                    with suppress(BrokenPipeError, OSError, ValueError):
+                        process.stdin.write(b'{"type":"abort"}\n')
+                        process.stdin.flush()
                 if should_close:
                     self._close_stdin_locked()
             finally:
                 self._stdin_lock.release()
             if not nonblocking:
                 with self._lock:
-                    close_missed = self._stdin_closed and not self._stdin_fd_closed
+                    close_missed = (
+                        self._stdin_closed or self._abort_pending
+                    ) and not self._stdin_fd_closed
                 if close_missed:
-                    self._close_stdin(nonblocking=False)
+                    self._flush_abort_and_close_stdin()
+
+    def _flush_abort_and_close_stdin(self) -> None:
+        self._stdin_lock.acquire()
+        try:
+            process = self._process
+            with self._lock:
+                should_abort = self._abort_pending and not self._stdin_fd_closed
+                if should_abort:
+                    self._abort_pending = False
+                should_close = self._stdin_closed and not self._stdin_fd_closed
+            if should_abort and process is not None and process.stdin is not None:
+                with suppress(BrokenPipeError, OSError, ValueError):
+                    process.stdin.write(b'{"type":"abort"}\n')
+                    process.stdin.flush()
+            if should_close:
+                self._close_stdin_locked()
+        finally:
+            self._stdin_lock.release()
 
     def _close_stdin(self, *, nonblocking: bool = False) -> None:
         with self._lock:
@@ -1398,6 +1432,8 @@ class _PiTurn:
             return False, self._pi_error_reason(), ""
         if self._steps == 0:
             return False, self._pi_error_reason(), ""
+        if self._last_stop_reason == "length":
+            return False, "output_length_truncated", self._final_content
         return True, "final_response", self._final_content
 
     def _persist_receipt(self, receipt: dict[str, Any]) -> None:
