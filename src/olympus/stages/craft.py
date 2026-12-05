@@ -457,6 +457,29 @@ def _host_path_fingerprint(path: Path) -> str | None:
         return None
 
 
+def _host_matches_sandbox_target(
+    src: Path,
+    dst: Path,
+    link_target: str | None,
+) -> bool:
+    """Return True when host ``dst`` already equals the desired sandbox mutation (idempotent)."""
+    if not src.exists() and not src.is_symlink():
+        return not dst.exists() and not dst.is_symlink()
+    if link_target is not None:
+        if not dst.is_symlink():
+            return False
+        try:
+            return os.readlink(dst) == link_target
+        except OSError:
+            return False
+    if dst.is_symlink() or not dst.is_file() or not src.is_file():
+        return False
+    try:
+        return dst.read_bytes() == src.read_bytes()
+    except OSError:
+        return False
+
+
 def _host_matches_baseline(
     ws_root: Path,
     dst: Path,
@@ -1329,12 +1352,14 @@ class CraftStage:
                     pause_kind="blocked",
                 )
             if not _host_matches_baseline(ws_root, dst, rel, baseline):
-                raise CraftPause(
-                    node_name,
-                    f"Refusing to overwrite host file modified since sandbox baseline: {rel}",
-                    route="blocked",
-                    pause_kind="blocked",
-                )
+                src_link = os.readlink(src) if src.is_symlink() else None
+                if not _host_matches_sandbox_target(src, dst, src_link):
+                    raise CraftPause(
+                        node_name,
+                        f"Refusing to overwrite host file modified since sandbox baseline: {rel}",
+                        route="blocked",
+                        pause_kind="blocked",
+                    )
             if not src.exists() and not src.is_symlink():
                 if dst.exists() and not dst.is_symlink() and dst.is_dir():
                     raise CraftPause(
@@ -1396,6 +1421,9 @@ class CraftStage:
         created_dirs: list[Path] = []
         try:
             for rel, target in delete_plan:
+                src_missing = handle.workspace_path / rel
+                if _host_matches_sandbox_target(src_missing, target, None):
+                    continue
                 if not _host_matches_baseline(ws_root, target, rel, baseline):
                     raise OSError(
                         f"Refusing to overwrite host file modified since sandbox baseline: {rel}"
@@ -1415,6 +1443,8 @@ class CraftStage:
                         break
                     parent = parent.parent
             for rel, src, dst, link_target in copy_plan:
+                if _host_matches_sandbox_target(src, dst, link_target):
+                    continue
                 if not _host_matches_baseline(ws_root, dst, rel, baseline):
                     raise OSError(
                         f"Refusing to overwrite host file modified since sandbox baseline: {rel}"
@@ -2331,17 +2361,23 @@ class CraftStage:
             effective_write_scope if (sketch is not None or effective_strict_scope) else None
         )
 
+        worktree_boundary = (
+            f" Active isolated git worktree: `{handle.workspace_path}`. Perform ALL file edits "
+            "and test commands inside this worktree; NEVER modify files under the host checkout "
+            f"`{self.workspace_root}` directly even if the task description mentions its path."
+        )
         if sketch is not None:
             base_sys = (
                 "You are Hephaestus (Direct Craft Builder). Implement the requested change inside "
                 "the isolated worktree strictly within the authorized write_scope."
+                f"{worktree_boundary}"
             )
         else:
             base_sys = (
                 "You are Hephaestus (Direct Bugfix Engineer). Work inside the isolated git "
                 "worktree to diagnose the root cause, add or update a targeted regression test "
                 "when appropriate, apply the minimal clean fix, and run the relevant test suite "
-                "to confirm green before finishing."
+                f"to confirm green before finishing.{worktree_boundary}"
             )
         system_prompt = _compose_system_prompt(base_sys, skill_refs)
         red_test_receipt: dict[str, Any] | None = None

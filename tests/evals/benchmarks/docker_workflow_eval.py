@@ -1628,14 +1628,14 @@ def build_stall_probe_command(
             "    h.update(b'\\0')",
             "    st = subprocess.run("
             "['git', '-c', f'safe.directory={ws}', '-c', 'core.quotepath=false', "
-            "'status', '--porcelain', '-uall', '-z'], "
+            "'status', '--porcelain', '--ignore-submodules=all', '-uall', '-z'], "
             "cwd=ws, capture_output=True, timeout=10)",
             "    raw_status = st.stdout or b''",
             "    dirty = bool(raw_status)",
             "    h.update(raw_status)",
             "    h.update(b'\\0')",
             "    df = subprocess.run("
-            "['git', '-c', f'safe.directory={ws}', 'diff', 'HEAD'], "
+            "['git', '-c', f'safe.directory={ws}', 'diff', '--ignore-submodules=all', 'HEAD'], "
             "cwd=ws, capture_output=True, timeout=10)",
             "    h.update(df.stdout or b'')",
             "    h.update(b'\\0')",
@@ -2460,7 +2460,7 @@ def build_patch_capture_command(
             "    sys.stderr.write(f'invalid base_sha {base_sha!r}: {verify.stderr.strip()}\\n')",
             "    raise SystemExit(2)",
             "tracked = subprocess.run(",
-            "    git + ['--no-pager', 'diff', base_sha, '--'],",
+            "    git + ['--no-pager', 'diff', '--ignore-submodules=all', base_sha, '--'],",
             "    capture_output=True, text=True, errors='replace',",
             ")",
             "if tracked.returncode != 0:",
@@ -3789,6 +3789,16 @@ class DockerWorkflowContainer:
                 f"{(proc.stderr or proc.stdout).strip()}"
             )
 
+    async def copy_from_container(self, container_path: str, host_path: Path) -> None:
+        proc = await self._cli.arun(
+            ["cp", f"{self.container_id}:{container_path}", str(host_path)], timeout=180
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"docker cp {container_path} -> {host_path} failed: "
+                f"{(proc.stderr or proc.stdout).strip()}"
+            )
+
     async def kill(self) -> None:
         try:
             proc = await asyncio.shield(self._cli.arun(["rm", "-f", self.container_id], timeout=60))
@@ -4907,6 +4917,8 @@ class DockerWorkflowEvaluator:
         agent_timeout = self._resolve_agent_timeout(task)
         container: DockerWorkflowContainer | None = None
         gateway_relay: LocalGatewayRelay | None = None
+        git_backup_dir: Path | None = None
+        git_dir_container_path: str | None = None
         trial_secrets: tuple[str, ...] = self._known_secrets
 
         try:
@@ -5192,6 +5204,12 @@ class DockerWorkflowEvaluator:
             base_sha = sha_lines[-1]
 
             if self.options.strip_git_history:
+                git_dir_container_path = posixpath.join(workspace, ".git")
+                git_backup_dir = Path(tempfile.mkdtemp(prefix="olympus-eval-git-bak-"))
+                await container.copy_from_container(
+                    git_dir_container_path,
+                    git_backup_dir / "gitdir",
+                )
                 sanitize_res = await container.exec(
                     build_git_sanitize_command(base_sha),
                     timeout=60,
@@ -5312,6 +5330,35 @@ class DockerWorkflowEvaluator:
                 _atomic_write_text(trial_dir / "verifier.log", verifier_tail + "\n")
             else:
                 verifier_start = time.monotonic()
+                if git_backup_dir is not None and git_dir_container_path is not None:
+                    # Restore original .git from host backup after the agent has finished so
+                    # SWE-bench /tests/test.sh can check out gold tests without leaking history
+                    # during the agent turn. Working-tree edits stay untouched via --mixed reset.
+                    rm_git = await container.exec(
+                        f"rm -rf {shlex.quote(git_dir_container_path)}",
+                        timeout=30,
+                        cwd=workspace,
+                        shell="/bin/sh",
+                    )
+                    if rm_git.exit_code != 0:
+                        raise RuntimeError(
+                            f"failed to clear sanitized .git before verifier: {rm_git.stderr}"
+                        )
+                    await container.copy_host_path(
+                        git_backup_dir / "gitdir",
+                        git_dir_container_path,
+                    )
+                    reset_git = await container.exec(
+                        'git -c safe.directory="$PWD" config --bool core.bare false && '
+                        f'git -c safe.directory="$PWD" reset --mixed -q {shlex.quote(base_sha)}',
+                        timeout=30,
+                        cwd=workspace,
+                        shell="/bin/sh",
+                    )
+                    if reset_git.exit_code != 0:
+                        raise RuntimeError(
+                            f"failed to restore .git index before verifier: {reset_git.stderr}"
+                        )
                 clean_res = await container.exec(
                     "rm -rf /tests /logs/verifier && mkdir -p /logs/verifier /logs/artifacts",
                     timeout=30,
@@ -5507,6 +5554,8 @@ class DockerWorkflowEvaluator:
             if gateway_relay is not None:
                 with suppress(OSError, RuntimeError):
                     await asyncio.shield(gateway_relay.stop())
+            if git_backup_dir is not None:
+                shutil.rmtree(git_backup_dir, ignore_errors=True)
 
         _atomic_write_text(
             result_path,

@@ -2119,3 +2119,58 @@ def test_codex_r1_security_and_resume_hardening(
     assert not _host_matches_baseline(
         repo_mode, repo_mode / "pricing.py", "pricing.py", baseline_mode
     )
+
+
+def test_build_direct_worktree_prompt_and_idempotent_host_promotion(tmp_path: Path) -> None:
+    """Issue #277: build_direct names active worktree vs host checkout, and promotion accepts
+    byte-identical host targets idempotently while still blocking real host conflicts."""
+    repo = tmp_path / "repo"
+    _init_buggy_repo(repo, with_failing_test=False)
+    store = RunStore(tmp_path / "olympus_277.sqlite")
+    run_id = store.create_run(
+        title="Worktree boundary and idempotent promotion",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_bugfix",
+        workspace_root=repo,
+    )
+    fixed_code = (
+        "def apply_discount(price: int, percent: int) -> int:\n"
+        "    return price - (price * percent // 100)\n"
+    )
+    seen_prompts: list[str] = []
+
+    def _worker(req: DriverTurnRequest) -> str:
+        seen_prompts.append(req.system_prompt)
+        (req.workspace_path / "pricing.py").write_text(fixed_code, encoding="utf-8")
+        # Simulate Pi mirroring identical fix directly into host checkout as well.
+        (repo / "pricing.py").write_text(fixed_code, encoding="utf-8")
+        return "fixed"
+
+    stage = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+    )
+    stage.build_direct(
+        run_id=run_id,
+        raw_input="Fix apply_discount",
+        state={},
+        require_sketch=False,
+        strict_scope=False,
+    )
+    assert seen_prompts and str(repo) in seen_prompts[0]
+    assert "NEVER modify files under the host checkout" in seen_prompts[0]
+
+    # Byte-identical host content is accepted idempotently by verify_surface promotion.
+    out = stage.verify_surface(
+        run_id=run_id,
+        state={},
+        apply_to_workspace=True,
+        require_commands=False,
+    )
+    assert out["surface_verification"]["passed"] is True
+    assert (repo / "pricing.py").read_text("utf-8") == fixed_code

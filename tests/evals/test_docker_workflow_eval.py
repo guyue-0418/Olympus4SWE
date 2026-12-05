@@ -4391,3 +4391,137 @@ def test_codex_r1_p1_regressions_detached_kill_workspace_db_pi_recovery_and_ipv6
                 await srv6.wait_closed()
 
         asyncio.run(_exercise_ipv6_relay())
+
+
+def test_patch_capture_and_stall_probe_survive_stripped_submodule_and_restore_git_for_verifier(
+    tmp_path: Path,
+) -> None:
+    """Issue #277: patch capture + stall probe ignore missing submodule gitdirs, and run_trial
+    backs up .git on host before sanitization and restores it before /tests/test.sh."""
+    import shutil
+
+    # 1. Real git repo with a broken/stripped submodule gitdir pointer (openlibrary post-strip).
+    sub_src = tmp_path / "sub_src"
+    sub_src.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=sub_src, check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=sub_src, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=sub_src, check=True)
+    (sub_src / "lib.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "lib.py"], cwd=sub_src, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "sub init"], cwd=sub_src, check=True)
+
+    repo = tmp_path / "repo_with_sub"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "app.py").write_text("val = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            str(sub_src),
+            "vendor/sub",
+        ],
+        cwd=repo,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-q", "-m", "base with submodule"], cwd=repo, check=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # Simulate anti-leakage sanitize removing .git/modules while leaving vendor/sub/.git pointer.
+    shutil.rmtree(repo / ".git" / "modules")
+    (repo / "app.py").write_text("val = 2\n", encoding="utf-8")
+
+    cap_proc = subprocess.run(
+        ["/bin/sh", "-c", build_patch_capture_command(str(repo), base_sha)],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cap_proc.returncode == 0, cap_proc.stderr
+    patch_text, patch_status = parse_patch_capture_stdout(cap_proc.stdout)
+    assert patch_status == "ok"
+    assert "val = 2" in patch_text
+
+    probe_proc = subprocess.run(
+        ["/bin/sh", "-c", build_stall_probe_command(str(repo))],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    probe_data = parse_stall_probe_stdout(probe_proc.stdout)
+    assert probe_data is not None
+    assert probe_data["workspace_dirty"] is True
+
+    # 2. Verify host-side .git backup before sanitize and restore before /tests/test.sh.
+    tasks_root = tmp_path / "tasks"
+    _make_task(tasks_root, "t_restore")
+    source_root = _make_source_checkout(tmp_path)
+
+    events_order: list[str] = []
+    backup_paths: list[Path] = []
+    base_runner = _FakeDockerRunner(
+        envelope_by_workflow={"pstack_bugfix": {"run_id": "r1", "status": "completed"}},
+        reward_by_workflow={"pstack_bugfix": "1"},
+    )
+
+    def _recording_runner(
+        argv: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        sub = argv[1] if len(argv) > 1 else ""
+        if sub == "cp":
+            src_arg, dst_arg = argv[2], argv[3]
+            if src_arg.endswith("/.git"):
+                events_order.append("backup_git_to_host")
+                bp = Path(dst_arg)
+                bp.mkdir(parents=True, exist_ok=True)
+                backup_paths.append(bp.parent)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if dst_arg.endswith("/.git"):
+                events_order.append("restore_git_to_container")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+        elif sub == "exec":
+            cmd = argv[-1]
+            if "# OLYMPUS_GIT_SANITIZE" in cmd:
+                events_order.append("sanitize_git")
+            elif "reset --mixed" in cmd and "core.bare false" in cmd:
+                events_order.append("reset_git_index")
+            elif "bash /tests/test.sh" in cmd:
+                events_order.append("run_verifier")
+        return base_runner(argv, **kwargs)
+
+    evaluator = DockerWorkflowEvaluator(
+        EvalRunOptions(
+            output_dir=tmp_path / "out",
+            source_root=source_root,
+            network="host",
+            strip_git_history=True,
+            stall_check_interval_sec=0,
+        ),
+        cli=DockerCli(runner=_recording_runner),
+    )
+    res = asyncio.run(
+        evaluator.run_trial(
+            DockerBenchmarkTask.from_dir(tasks_root / "t_restore"),
+            WorkflowArmSpec(label="pstack_bugfix", workflow="pstack_bugfix"),
+        )
+    )
+    assert res.resolved is True
+    assert events_order == [
+        "backup_git_to_host",
+        "sanitize_git",
+        "restore_git_to_container",
+        "reset_git_index",
+        "run_verifier",
+    ]
+    assert backup_paths and all(not bp.exists() for bp in backup_paths)
