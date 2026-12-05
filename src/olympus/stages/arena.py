@@ -112,9 +112,15 @@ _VERIFICATION_FLAG_VALUE_ARGS = frozenset(
         "--junitxml",
         "--override-ini",
         "--log-level",
+    }
+)
+_UNITTEST_DISCOVER_FLAG_VALUE_ARGS = frozenset(
+    {
         "-s",
         "-t",
+        "-p",
         "--start-directory",
+        "--top-level-directory",
         "--pattern",
     }
 )
@@ -409,13 +415,19 @@ def _missing_verification_targets(
                 return True
         return False
 
+    is_unittest_discover = "unittest" in argv[:3] and "discover" in argv[:4]
+    flag_value_args = (
+        _VERIFICATION_FLAG_VALUE_ARGS | _UNITTEST_DISCOVER_FLAG_VALUE_ARGS
+        if is_unittest_discover
+        else _VERIFICATION_FLAG_VALUE_ARGS
+    )
     missing: list[str] = []
     skip_next = False
     for tok in argv[1:]:
         if skip_next:
             skip_next = False
             continue
-        if tok in _VERIFICATION_FLAG_VALUE_ARGS:
+        if tok in flag_value_args:
             skip_next = True
             continue
         if tok.startswith("-"):
@@ -1852,6 +1864,25 @@ class ArenaStage:
             )
             return diff, changed, []
 
+        def _fallback_to_winner(reason: str) -> tuple[str, list[str], list[ArenaGraftItem]]:
+            pristine_diff = capture_sandbox_diff(craft_handle, craft_baseline)
+            pristine_changed = collect_sandbox_changes(craft_handle, craft_baseline)
+            self._append_event(
+                run_id=run_id,
+                event_type="arena.grafted",
+                actor="hephaestus:arena_graft",
+                payload={
+                    "skipped": False,
+                    "fallback_to_winner": True,
+                    "graft_error": _trim_output(reason, 1000),
+                    "winner_id": verdict.winner_id,
+                    "graft_items": [],
+                    "changed_paths": pristine_changed,
+                    "diff_bytes": len(pristine_diff.encode("utf-8")),
+                },
+            )
+            return pristine_diff, pristine_changed, []
+
         # Run graft in an isolated staging worktree initialized from the winner so any error,
         # cancellation, DiffGate violation, or verification regression leaves craft_handle intact.
         graft_label = f"{run_id}-arena-graft"
@@ -1863,34 +1894,61 @@ class ArenaStage:
         )
         created_handles.append(("graft", planned_graft))
         graft_idx = len(created_handles) - 1
-        graft_handle = self._create_arena_sandbox(
-            label=graft_label,
-            resolved_base_sha=resolved_base_sha,
-            sandbox_source_root=sandbox_source_root,
-        )
-        created_handles[graft_idx] = ("graft", graft_handle)
-        graft_baseline = snapshot_sandbox_state(graft_handle)
-        save_sandbox_baseline(graft_handle, graft_baseline)
+        try:
+            graft_handle = self._create_arena_sandbox(
+                label=graft_label,
+                resolved_base_sha=resolved_base_sha,
+                sandbox_source_root=sandbox_source_root,
+            )
+            created_handles[graft_idx] = ("graft", graft_handle)
+            graft_baseline = snapshot_sandbox_state(graft_handle)
+            save_sandbox_baseline(graft_handle, graft_baseline)
 
-        graft_promoter = CraftStage(
-            store=self.store,
-            workspace_root=graft_handle.workspace_path,
-            provider=self.provider,
-            artifacts_root=self.artifacts_root,
-            sandbox_root=self.sandbox_root,
-            execution_drivers=self.execution_drivers,
-            driver_registry=self.driver_registry,
-            model_provider=self.model_provider,
-            on_driver_handle=self.on_driver_handle,
-            command_runner=self._run_command,
-            allow_unsandboxed_repro=self._allow_unsandboxed_repro,
-        )
-        graft_promoter._promote_sandbox_to_workspace(
-            winner_handle,
-            winner_baseline,
-            sketch,
-            node_name=node_name,
-        )
+            graft_promoter = CraftStage(
+                store=self.store,
+                workspace_root=graft_handle.workspace_path,
+                provider=self.provider,
+                artifacts_root=self.artifacts_root,
+                sandbox_root=self.sandbox_root,
+                execution_drivers=self.execution_drivers,
+                driver_registry=self.driver_registry,
+                model_provider=self.model_provider,
+                on_driver_handle=self.on_driver_handle,
+                command_runner=self._run_command,
+                allow_unsandboxed_repro=self._allow_unsandboxed_repro,
+            )
+            graft_promoter._promote_sandbox_to_workspace(
+                winner_handle,
+                winner_baseline,
+                sketch,
+                node_name=node_name,
+            )
+        except (
+            TurnCancelledError,
+            concurrent.futures.CancelledError,
+            asyncio.CancelledError,
+        ) as exc:
+            raise CraftPause(
+                node_name,
+                f"Arena graft setup cancelled; winner craft sandbox preserved untouched: {exc}",
+                route="blocked",
+                pause_kind="blocked",
+            ) from exc
+        except CraftPause:
+            raise
+        except OSError as exc:
+            raise CraftPause(
+                node_name,
+                f"Arena graft staging I/O failed ({type(exc).__name__}: {exc}); "
+                "winner craft sandbox preserved untouched.",
+                route="blocked",
+                pause_kind="blocked",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - preserve winner sandbox on graft setup failure
+            return _fallback_to_winner(
+                f"Arena graft staging failed ({type(exc).__name__}: {exc}); "
+                "winner craft sandbox preserved untouched."
+            )
 
         winner_diff = capture_sandbox_diff(graft_handle, graft_baseline)
         source_blocks: list[str] = []
@@ -1907,10 +1965,14 @@ class ArenaStage:
                 f"--- Source candidate {item.source_candidate_id} diff ---\n"
                 f"```diff\n{src_patch}\n```"
             )
-        graft_plan = json.dumps(
-            [item.model_dump(mode="json") for item in active_grafts],
-            ensure_ascii=False,
-            indent=2,
+        graft_plan = _remap_host_workspace_paths(
+            json.dumps(
+                [item.model_dump(mode="json") for item in active_grafts],
+                ensure_ascii=False,
+                indent=2,
+            ),
+            self.workspace_root,
+            graft_handle.workspace_path,
         )
         remapped_input = _remap_host_workspace_paths(
             raw_input, self.workspace_root, graft_handle.workspace_path
@@ -1954,25 +2016,6 @@ class ArenaStage:
             + "\n\n".join(source_blocks)
         )
 
-        def _fallback_to_winner(reason: str) -> tuple[str, list[str], list[ArenaGraftItem]]:
-            pristine_diff = capture_sandbox_diff(craft_handle, craft_baseline)
-            pristine_changed = collect_sandbox_changes(craft_handle, craft_baseline)
-            self._append_event(
-                run_id=run_id,
-                event_type="arena.grafted",
-                actor="hephaestus:arena_graft",
-                payload={
-                    "skipped": False,
-                    "fallback_to_winner": True,
-                    "graft_error": _trim_output(reason, 1000),
-                    "winner_id": verdict.winner_id,
-                    "graft_items": [],
-                    "changed_paths": pristine_changed,
-                    "diff_bytes": len(pristine_diff.encode("utf-8")),
-                },
-            )
-            return pristine_diff, pristine_changed, []
-
         try:
             graft_outcome, _ = self._run_worker_turn(
                 run_id=run_id,
@@ -2001,6 +2044,14 @@ class ArenaStage:
             ) from exc
         except CraftPause:
             raise
+        except OSError as exc:
+            raise CraftPause(
+                node_name,
+                f"Arena graft persistence failed ({type(exc).__name__}: {exc}); "
+                "winner craft sandbox preserved untouched.",
+                route="blocked",
+                pause_kind="blocked",
+            ) from exc
         except Exception as exc:  # noqa: BLE001 - preserve winner sandbox on graft failure
             return _fallback_to_winner(
                 f"Arena graft turn failed ({type(exc).__name__}: {exc}); "

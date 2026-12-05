@@ -3532,8 +3532,8 @@ def test_arena_remaps_host_workspace_paths_in_candidate_and_graft_prompts(
             graft_items=[
                 ArenaGraftItem(
                     source_candidate_id="cand_2",
-                    idea="Coerce operands with int().",
-                    target_files=["calc.py"],
+                    idea=f"Coerce operands with int() in {repo}/calc.py.",
+                    target_files=[f"{repo}/calc.py"],
                 )
             ],
             convergence_mode="winner_plus_graft",
@@ -3760,3 +3760,153 @@ def test_pstack_arena_graph_propagates_uncapped_max_steps_to_candidates(
     assert seen_steps["hephaestus:cand_1"] is None
     assert seen_steps["hephaestus:cand_2"] is None
     assert seen_steps["athena:arena_judge"] is None
+
+
+def test_arena_codex_r1_fixes_pytest_s_graft_staging_and_oserror_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R1 P1 regressions:
+    1) `pytest -s missing.py` flags missing target (only `unittest discover` treats `-s` as value);
+    2) optional graft staging RuntimeError falls back cleanly to verified winner;
+    3) OSError (e.g. PermissionError writing graft trace) fails closed with CraftPause.
+    """
+    from olympus.stages.arena import _missing_verification_targets
+
+    repo = tmp_path / "repo"
+    _init_demo_repo(repo)
+
+    assert _missing_verification_targets(
+        ["pytest", "-s", "test_does_not_exist.py"],
+        workspace_root=repo,
+        write_scope=["calc.py"],
+    ) == ["test_does_not_exist.py"]
+    assert (
+        _missing_verification_targets(
+            ["python", "-m", "unittest", "discover", "-s", "missing_dir.py"],
+            workspace_root=repo,
+            write_scope=["calc.py"],
+        )
+        == []
+    )
+
+    store = RunStore(tmp_path / "olympus.db")
+    sandbox_root = tmp_path / "sandboxes"
+    winner_code = "def compute(x: int, y: int) -> int:\n    return x + y\n"
+
+    def judge_with_graft(req: DriverTurnRequest) -> str:
+        del req
+        return ArenaVerdict(
+            winner_id="cand_1",
+            scores={
+                "cand_1": {"correctness": 9.5, "simplicity": 9.5, "clarity": 9.0},
+                "cand_2": {"correctness": 9.0, "simplicity": 8.0, "clarity": 8.5},
+            },
+            graft_items=[
+                ArenaGraftItem(
+                    source_candidate_id="cand_2",
+                    idea="Add int() coercion.",
+                    target_files=["calc.py"],
+                )
+            ],
+            convergence_mode="winner_plus_graft",
+            rationale="cand_1 wins with optional graft.",
+        ).model_dump_json()
+
+    # Case A: optional graft worktree creation raises RuntimeError -> graceful fallback to winner.
+    run_stage_err = store.create_run(
+        title="Arena graft worktree create RuntimeError fallback",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+
+    def ok_worker(req: DriverTurnRequest) -> str:
+        (req.workspace_path / "calc.py").write_text(winner_code, encoding="utf-8")
+        return "ok"
+
+    stage_a = ArenaStage(
+        store=store,
+        workspace_root=repo,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=sandbox_root,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "worker": _ScriptedDriver("worker", ok_worker),
+                "judge": _ScriptedDriver("judge", judge_with_graft),
+            }
+        ),
+    )
+    orig_create = stage_a._create_arena_sandbox
+
+    def fail_on_graft_create(
+        *, label: str, resolved_base_sha: str | None, sandbox_source_root: Path
+    ) -> Any:
+        if label.endswith("-arena-graft"):
+            raise RuntimeError("injected graft worktree creation failure")
+        return orig_create(
+            label=label,
+            resolved_base_sha=resolved_base_sha,
+            sandbox_source_root=sandbox_source_root,
+        )
+
+    monkeypatch.setattr(stage_a, "_create_arena_sandbox", fail_on_graft_create)
+    out_a = stage_a.arena_race(
+        run_id=run_stage_err,
+        raw_input="Fix calc.compute.",
+        state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+    )
+    assert out_a["route"] == "pass"
+    assert (sandbox_root / f"{run_stage_err}-craft" / "calc.py").read_text(
+        encoding="utf-8"
+    ) == winner_code
+    ev_a = [ev for ev in store.list_events(run_stage_err) if ev.event_type == "arena.grafted"][-1]
+    assert ev_a.payload["fallback_to_winner"] is True
+    assert "injected graft worktree creation failure" in ev_a.payload["graft_error"]
+
+    # Case B: PermissionError (OSError) during graft turn fails closed with CraftPause.
+    run_io_err = store.create_run(
+        title="Arena graft trace PermissionError fail-closed",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+
+    def perm_error_worker(req: DriverTurnRequest) -> str:
+        if req.actor == "hephaestus:arena_graft":
+            raise PermissionError("cannot write graft.jsonl")
+        (req.workspace_path / "calc.py").write_text(winner_code, encoding="utf-8")
+        return "ok"
+
+    stage_b = ArenaStage(
+        store=store,
+        workspace_root=repo,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=sandbox_root,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "worker": _ScriptedDriver("worker", perm_error_worker),
+                "judge": _ScriptedDriver("judge", judge_with_graft),
+            }
+        ),
+    )
+    with pytest.raises(CraftPause, match="Arena graft persistence failed"):
+        stage_b.arena_race(
+            run_id=run_io_err,
+            raw_input="Fix calc.compute.",
+            state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+        )
+    assert (sandbox_root / f"{run_io_err}-craft" / "calc.py").read_text(
+        encoding="utf-8"
+    ) == winner_code
+    assert not (sandbox_root / f"{run_io_err}-arena-graft").exists()
