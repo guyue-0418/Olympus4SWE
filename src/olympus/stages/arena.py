@@ -29,6 +29,7 @@ import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -525,9 +526,65 @@ def _is_cancelled_stop_reason(stop_reason: str) -> bool:
     return any(token in normalized for token in ("cancel", "interrupt", "abort"))
 
 
+_FATAL_VERIFICATION_OUTPUT_RE = re.compile(
+    r"(?:^|\n)\s*(?:SyntaxError|IndentationError|TabError)(?:\s*:|\s*$)"
+    r"|Failed to import test module:"
+    r"|unittest\.loader\._FailedTest"
+    r"|ERROR collecting "
+)
+_UNITTEST_LOADER_IMPORT_ERR_RE = re.compile(
+    r"unittest[\\/](?:main|loader)\.py.*?(?:ImportError|ModuleNotFoundError)\s*:",
+    re.DOTALL,
+)
+
+
+@dataclass(frozen=True)
+class _CommandOutcome:
+    command: str
+    exit_code: int | None
+    fatal: bool
+
+
 def _is_fatal_verification_exit_code(code: int | None) -> bool:
     """Return True for syntax/collection/usage/crash/timeout/rejection verification codes."""
     return code is None or code < 0 or code in (2, 3, 4, 126, 127)
+
+
+def _is_fatal_command_outcome(code: int | None, output: str) -> bool:
+    """Return True when a command failed with a fatal exit code or syntax/import load crash."""
+    if code == 0:
+        return False
+    if _is_fatal_verification_exit_code(code):
+        return True
+    if _FATAL_VERIFICATION_OUTPUT_RE.search(output):
+        return True
+    return bool(
+        "Ran " not in output and _UNITTEST_LOADER_IMPORT_ERR_RE.search(output)
+    )
+
+
+def _degraded_graft_regressed(
+    winner_outcomes: Sequence[_CommandOutcome],
+    graft_outcomes: Sequence[_CommandOutcome],
+) -> str | None:
+    """Return a regression reason if any rubric command regressed under degraded verification."""
+    if len(winner_outcomes) != len(graft_outcomes):
+        return (
+            "verification command count mismatch "
+            f"(winner={len(winner_outcomes)}, graft={len(graft_outcomes)})"
+        )
+    for w_out, g_out in zip(winner_outcomes, graft_outcomes, strict=True):
+        if w_out.exit_code == 0 and g_out.exit_code != 0:
+            return (
+                f"command `{g_out.command}` regressed from pass (exit=0) "
+                f"to failure (exit={g_out.exit_code})"
+            )
+        if not w_out.fatal and g_out.fatal:
+            return (
+                f"command `{g_out.command}` introduced fatal error "
+                f"(winner exit={w_out.exit_code}, graft exit={g_out.exit_code})"
+            )
+    return None
 
 
 def _parse_arena_model_json[T: BaseModel](raw_content: str, model_cls: type[T]) -> T:
@@ -1146,11 +1203,12 @@ class ArenaStage:
         commands: Sequence[str],
         timeout_s: int,
         node_name: str,
-    ) -> tuple[bool, int | None, str]:
+    ) -> tuple[bool, int | None, str, list[_CommandOutcome]]:
         """Run rubric verification commands using CraftStage's sandboxed read-only primitives."""
         if not commands:
-            return False, None, "No verification commands configured."
+            return False, None, "No verification commands configured.", []
         excerpts: list[str] = []
+        outcomes: list[_CommandOutcome] = []
         first_fail_code: int | None = None
         has_fatal_failure = False
         first_fatal_code: int | None = None
@@ -1160,6 +1218,7 @@ class ArenaStage:
             if cmd_issue is not None:
                 all_passed = False
                 has_fatal_failure = True
+                outcomes.append(_CommandOutcome(command=raw_cmd, exit_code=None, fatal=True))
                 excerpts.append(f"[{raw_cmd}] rejected: {cmd_issue}")
                 continue
             argv, argv_issue = _parse_sandboxed_repro_argv(
@@ -1170,6 +1229,7 @@ class ArenaStage:
             if argv_issue is not None or argv is None:
                 all_passed = False
                 has_fatal_failure = True
+                outcomes.append(_CommandOutcome(command=raw_cmd, exit_code=None, fatal=True))
                 excerpts.append(f"[{raw_cmd}] rejected: {argv_issue}")
                 continue
             if self._run_command is _run_sandbox_command:
@@ -1180,6 +1240,7 @@ class ArenaStage:
                         timeout_s=timeout_s,
                         host_root=self.workspace_root,
                         require_fs_isolation=not self._allow_unsandboxed_repro,
+                        trim=False,
                     )
                 except _SandboxIsolationUnavailableError as exc:
                     raise CraftPause(
@@ -1194,11 +1255,13 @@ class ArenaStage:
                     cwd=handle.workspace_path,
                     timeout_s=timeout_s,
                 )
+            is_fatal = _is_fatal_command_outcome(code, output)
+            outcomes.append(_CommandOutcome(command=raw_cmd, exit_code=code, fatal=is_fatal))
             if code != 0:
                 all_passed = False
                 if first_fail_code is None:
                     first_fail_code = code
-                if _is_fatal_verification_exit_code(code):
+                if is_fatal:
                     if not has_fatal_failure:
                         first_fatal_code = code
                     has_fatal_failure = True
@@ -1209,7 +1272,7 @@ class ArenaStage:
             exit_code = first_fatal_code
         else:
             exit_code = first_fail_code
-        return all_passed, exit_code, _trim_output("\n\n".join(excerpts))
+        return all_passed, exit_code, _trim_output("\n\n".join(excerpts)), outcomes
 
     # ------------------------------------------------------------------ rubric synthesis
 
@@ -1395,7 +1458,7 @@ class ArenaStage:
         max_steps: int | None,
         verify_timeout_s: int,
         handle_group: _RaceHandleGroup | None = None,
-    ) -> tuple[ArenaCandidateResult, str]:
+    ) -> tuple[ArenaCandidateResult, str, list[_CommandOutcome]]:
         remapped_input = _remap_host_workspace_paths(
             raw_input, self.workspace_root, handle.workspace_path
         )
@@ -1456,6 +1519,7 @@ class ArenaStage:
         _, driver_spec = self._resolve_role_driver_spec(candidate_role)
         cleanup_scope: Sequence[str] | None = rubric.write_scope if strict_scope else None
         diff_text = ""
+        command_outcomes: list[_CommandOutcome] = []
         try:
             if handle_group is not None and handle_group.aborted:
                 raise TurnCancelledError("Arena race aborted before candidate turn started.")
@@ -1563,7 +1627,7 @@ class ArenaStage:
                         raise TurnCancelledError(
                             "Arena race aborted before candidate verification started."
                         )
-                    verified, exit_code, excerpt = self._verify_candidate_sandbox(
+                    verified, exit_code, excerpt, command_outcomes = self._verify_candidate_sandbox(
                         handle=handle,
                         commands=rubric.verification_plan,
                         timeout_s=verify_timeout_s,
@@ -1696,7 +1760,7 @@ class ArenaStage:
                 "error": result.error,
             },
         )
-        return result, diff_text
+        return result, diff_text, command_outcomes
 
     # ------------------------------------------------------------------ judge & graft
 
@@ -1913,7 +1977,7 @@ class ArenaStage:
         verify_timeout_s: int,
         max_graft_items: int,
         verification_degraded: bool = False,
-        winner_exit_code: int | None = None,
+        winner_outcomes: Sequence[_CommandOutcome] = (),
     ) -> tuple[str, list[str], list[ArenaGraftItem], bool]:
         if len(verdict.graft_items) > max_graft_items:
             raise CraftPause(
@@ -2167,7 +2231,7 @@ class ArenaStage:
                 route="blocked",
                 pause_kind="blocked",
             )
-        verified, exit_code, excerpt = self._verify_candidate_sandbox(
+        verified, exit_code, excerpt, graft_outcomes = self._verify_candidate_sandbox(
             handle=graft_handle,
             commands=rubric.verification_plan,
             timeout_s=verify_timeout_s,
@@ -2182,15 +2246,13 @@ class ArenaStage:
                 f"winner craft sandbox preserved untouched.\n{excerpt}"
             )
         else:
-            # In degraded-verification mode, reject grafts that introduce fatal collection/usage
-            # errors (e.g. syntax/import crash, signal, missing command, or timeout/rejection)
-            # across any verification command when the winner did not.
-            if _is_fatal_verification_exit_code(exit_code) and not _is_fatal_verification_exit_code(
-                winner_exit_code
-            ):
+            # In degraded-verification mode, compare per-command outcomes and reject grafts that
+            # regress any passing check or introduce a fatal syntax/import/collection error.
+            regression = _degraded_graft_regressed(winner_outcomes, graft_outcomes)
+            if regression is not None:
                 return _fallback_to_winner(
-                    f"Arena graft regressed degraded verification (winner exit={winner_exit_code}, "
-                    f"graft exit={exit_code}); winner craft sandbox preserved untouched.\n{excerpt}"
+                    f"Arena graft regressed degraded verification ({regression}); "
+                    f"winner craft sandbox preserved untouched.\n{excerpt}"
                 )
         clean_ephemeral_artifacts(graft_handle, graft_baseline, write_scope=cleanup_scope)
         post_gate = run_diff_gate(
@@ -2391,6 +2453,7 @@ class ArenaStage:
         cleanup_errors: list[str] = []
         candidate_results: dict[str, ArenaCandidateResult] = {}
         candidate_diffs: dict[str, str] = {}
+        candidate_outcomes: dict[str, list[_CommandOutcome]] = {}
         sandbox_source_root = self.workspace_root
 
         try:
@@ -2447,7 +2510,10 @@ class ArenaStage:
             handle_group = _RaceHandleGroup(self.on_driver_handle)
             pool = ThreadPoolExecutor(max_workers=num_candidates)
             future_to_cid: dict[
-                concurrent.futures.Future[tuple[ArenaCandidateResult, str]], str
+                concurrent.futures.Future[
+                    tuple[ArenaCandidateResult, str, list[_CommandOutcome]]
+                ],
+                str,
             ] = {}
             try:
                 try:
@@ -2474,9 +2540,10 @@ class ArenaStage:
                         future_to_cid[future] = cid
                     for future in as_completed(future_to_cid):
                         cid = future_to_cid[future]
-                        res, diff_text = future.result()
+                        res, diff_text, cmd_outcomes = future.result()
                         candidate_results[cid] = res
                         candidate_diffs[cid] = diff_text
+                        candidate_outcomes[cid] = cmd_outcomes
                 except BaseException as exc:
                     handle_group.abort(f"arena_race_aborted:{type(exc).__name__}")
                     for pending in future_to_cid:
@@ -2630,7 +2697,7 @@ class ArenaStage:
                     verify_timeout_s=verify_timeout_s,
                     max_graft_items=max_graft_items,
                     verification_degraded=verification_degraded,
-                    winner_exit_code=winner_result.verification_exit_code,
+                    winner_outcomes=candidate_outcomes.get(verdict.winner_id, ()),
                 )
             )
             if not strict_scope:

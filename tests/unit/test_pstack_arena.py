@@ -4065,14 +4065,15 @@ def test_arena_degraded_verification_non_blocking_blind_judge_graft_and_promote(
         def _fake_cmd(cmd: str, cwd: Path, timeout_s: int) -> tuple[int, str]:
             del timeout_s
             text = (cwd / "calc.py").read_text(encoding="utf-8")
-            # Multi-command verification: cmd1 always fails with exit=1 for degraded code;
-            # cmd2 triggers fatal syntax error exit=2 on the broken graft (codex R1 P1).
+            # Multi-command verification: cmd1 exits 4 (usage error) for degraded code while
+            # cmd2 moves from assertion exit=1 (winner) to fatal syntax exit=2 (broken graft),
+            # verifying per-command comparison isn't masked by cmd1's exit=4 (Codex R2 P1).
             if "test_calc.py" in cmd and "check_second" not in cmd:
                 if "return x + y\n" in text:
                     return 0, "Ran 1 test OK"
-                return 1, "AssertionError: 6 != 5"
+                return 4, "pytest usage error on cmd1"
             if "return (" in text:
-                return 2, "SyntaxError"
+                return 2, "ERROR collecting test_calc.py\nSyntaxError: '(' was never closed"
             if "return x + y\n" in text:
                 return 0, "Ran 1 test OK"
             return 1, "AssertionError: second check failed"
@@ -4142,6 +4143,78 @@ def test_arena_degraded_verification_non_blocking_blind_judge_graft_and_promote(
             assert summary_m["verification_degraded"] is False
             assert out_m["architect_sketch"] is not None
             assert "return x + y\n" in craft_code
+
+    # Sub-case B2: real `python -m unittest` returns exit=1 for both AssertionError and SyntaxError;
+    # degraded graft introducing a SyntaxError must still be rejected and winner preserved.
+    repo_ut = tmp_path / "repo_real_unittest_syntax"
+    _init_demo_repo(repo_ut)
+    run_ut = store.create_run(
+        title="Arena degraded graft real unittest syntax fallback",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    sb_ut = tmp_path / "sandboxes_real_unittest"
+    art_ut = tmp_path / "artifacts_real_unittest"
+
+    def _worker_real_unittest(req: DriverTurnRequest) -> str:
+        if req.actor == "hephaestus:arena_graft":
+            (req.workspace_path / "calc.py").write_text(
+                "def compute(x: int, y: int) -> int:\n    return (\n",
+                encoding="utf-8",
+            )
+            return "broken syntax graft"
+        (req.workspace_path / "calc.py").write_text(
+            "def compute(x: int, y: int) -> int:\n    return x + y + 1\n",
+            encoding="utf-8",
+        )
+        return "cand"
+
+    def _judge_real_unittest(req: DriverTurnRequest) -> str:
+        del req
+        return ArenaVerdict(
+            winner_id="cand_1",
+            scores={
+                "cand_1": {"correctness": 7.5, "simplicity": 9.0, "clarity": 9.0},
+                "cand_2": {"correctness": 7.0, "simplicity": 8.0, "clarity": 8.5},
+            },
+            graft_items=[
+                ArenaGraftItem(
+                    source_candidate_id="cand_2",
+                    idea="Remove off-by-one +1.",
+                    target_files=["calc.py"],
+                )
+            ],
+            convergence_mode="winner_plus_graft",
+            rationale="Graft fix from cand_2.",
+        ).model_dump_json()
+
+    stage_ut = ArenaStage(
+        store=store,
+        workspace_root=repo_ut,
+        provider=MockLLMProvider([]),
+        artifacts_root=art_ut,
+        sandbox_root=sb_ut,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "worker": _ScriptedDriver("worker", _worker_real_unittest),
+                "judge": _ScriptedDriver("judge", _judge_real_unittest),
+            }
+        ),
+    )
+    out_ut = stage_ut.arena_race(
+        run_id=run_ut,
+        raw_input="Fix calc.compute.",
+        state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+        strict_scope=False,
+    )
+    assert out_ut["route"] == "pass"
+    assert out_ut["architect_sketch"] is None
+    assert "return x + y + 1" in (sb_ut / f"{run_ut}-craft" / "calc.py").read_text(encoding="utf-8")
 
     # Sub-case C: strict_scope=True still fails closed when zero candidates pass verification.
     repo_strict = tmp_path / "repo_strict"
