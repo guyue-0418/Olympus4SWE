@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -97,6 +98,117 @@ _DEFAULT_STRATEGY_HINTS: tuple[str, ...] = (
 
 def _strategy_hint_for_index(idx: int) -> str:
     return _DEFAULT_STRATEGY_HINTS[(idx - 1) % len(_DEFAULT_STRATEGY_HINTS)]
+
+
+def _normalize_max_steps(max_steps: int | None) -> int | None:
+    """Normalize an optional step budget; ``None`` or ``<= 0`` is uncapped."""
+    if max_steps is None or max_steps <= 0:
+        return None
+    return int(max_steps)
+
+
+def _format_constraints_block(constraints: Sequence[str]) -> str:
+    cleaned = [item.strip() for item in constraints if item.strip()]
+    if not cleaned:
+        return ""
+    return "\nConstraints:\n- " + "\n- ".join(cleaned)
+
+
+def _worktree_boundary_instruction(worktree_path: Path, host_root: Path) -> str:
+    return (
+        f" Active isolated git worktree: `{worktree_path}`. Perform ALL file edits "
+        "and test commands inside this worktree; NEVER modify files under the host checkout "
+        f"`{host_root}` directly even if the task description mentions its path."
+    )
+
+
+def _blind_presentation_order(
+    candidates: Sequence[ArenaCandidateResult],
+    *,
+    run_id: str,
+    rubric_hash: str,
+) -> list[ArenaCandidateResult]:
+    """Deterministically permute candidate order per run/rubric to reduce position bias."""
+    return sorted(
+        candidates,
+        key=lambda cand: hashlib.sha256(
+            f"{run_id}:{rubric_hash}:{cand.candidate_id}".encode()
+        ).hexdigest(),
+    )
+
+
+def _has_substantive_diff(diff_text: str) -> bool:
+    """Return True when ``diff_text`` contains a real patch (not empty or worktree sentinel)."""
+    stripped = diff_text.strip()
+    return bool(stripped) and stripped != "(no changes)"
+
+
+def _detect_identical_eligible_diffs(
+    eligible_ids: Sequence[str],
+    candidate_diffs: Mapping[str, str],
+) -> bool:
+    """Return True when >=2 eligible candidates converged on the exact same non-empty diff."""
+    if len(eligible_ids) < 2:
+        return False
+    normalized = [candidate_diffs.get(cid, "").strip() for cid in eligible_ids]
+    return all(_has_substantive_diff(item) for item in normalized) and len(set(normalized)) == 1
+
+
+def _effective_promoted_write_scope(
+    base_scope: Sequence[str],
+    changed_paths: Sequence[str],
+    *,
+    strict_scope: bool,
+) -> list[str]:
+    """Expand promoted sketch scope with DiffGate-approved paths when strict_scope=False."""
+    if strict_scope:
+        return list(base_scope)
+    return list(dict.fromkeys([*base_scope, *changed_paths]))
+
+
+class _RaceHandleGroup:
+    """Thread-safe ActiveTurnHandle tracker that cleanly cancels sibling candidates on abort."""
+
+    def __init__(
+        self,
+        upstream: Callable[[ActiveTurnHandle], None] | None = None,
+    ) -> None:
+        self._upstream = upstream
+        self._lock = threading.Lock()
+        self._active: dict[int, ActiveTurnHandle] = {}
+        self._abort_reason: str | None = None
+
+    @property
+    def aborted(self) -> bool:
+        with self._lock:
+            return self._abort_reason is not None
+
+    def register(self, handle: ActiveTurnHandle) -> None:
+        cancel_reason: str | None = None
+        with self._lock:
+            if self._abort_reason is not None:
+                cancel_reason = self._abort_reason
+            else:
+                self._active[id(handle)] = handle
+        if self._upstream is not None:
+            self._upstream(handle)
+        if cancel_reason is not None:
+            with contextlib.suppress(Exception):
+                handle.cancel(reason=cancel_reason)
+
+    def unregister(self, handle: ActiveTurnHandle) -> None:
+        with self._lock:
+            self._active.pop(id(handle), None)
+
+    def abort(self, reason: str) -> None:
+        with self._lock:
+            if self._abort_reason is None:
+                self._abort_reason = reason
+            handles = tuple(self._active.values())
+            self._active.clear()
+        for handle in handles:
+            with contextlib.suppress(Exception):
+                handle.cancel(reason=reason)
 
 
 def _summarize_diff(changed_paths: Sequence[str], diff_text: str) -> str:
@@ -239,6 +351,7 @@ def _mirror_sandbox_changes(
     allowed_write_scope: Sequence[str],
     forbidden_globs: Sequence[str],
     node_name: str,
+    strict_scope: bool = True,
 ) -> list[str]:
     """Transactionally mirror ``source_handle`` changes onto ``target_handle`` with rollback.
 
@@ -259,7 +372,9 @@ def _mirror_sandbox_changes(
     copy_plan: list[tuple[Path, Path, str | None]] = []
     delete_plan: list[Path] = []
     for rel in union_paths:
-        if policy.forbidden_match(rel) is not None or not policy.allows_relative_path(rel):
+        if policy.forbidden_match(rel) is not None or (
+            strict_scope and not policy.allows_relative_path(rel)
+        ):
             raise CraftPause(
                 node_name,
                 f"Refusing to commit graft change outside write_scope: {rel}",
@@ -500,14 +615,7 @@ class ArenaStage:
             return self.model_provider(model)
         return self.provider
 
-    def _resolve_role_driver(
-        self,
-        *,
-        run_id: str,
-        node_name: str,
-        role: str,
-        cold_start: bool = True,
-    ) -> tuple[AgentDriver, str | None, str]:
+    def _resolve_role_driver_spec(self, role: str) -> tuple[str, str]:
         normalized = role.strip().lower()
         if normalized in self.execution_drivers.role_drivers:
             raw_spec = self.execution_drivers.role_drivers[normalized]
@@ -519,6 +627,17 @@ class ArenaStage:
         else:
             raw_spec = self.execution_drivers.resolve_driver_for_role(normalized)
         resolved_spec = resolve_driver_spec(raw_spec, provider=self.provider)
+        return normalized, resolved_spec
+
+    def _resolve_role_driver(
+        self,
+        *,
+        run_id: str,
+        node_name: str,
+        role: str,
+        cold_start: bool = True,
+    ) -> tuple[AgentDriver, str | None, str]:
+        normalized, resolved_spec = self._resolve_role_driver_spec(role)
         self._append_event(
             run_id=run_id,
             event_type="arena.role_dispatched",
@@ -553,8 +672,14 @@ class ArenaStage:
         system_prompt: str,
         user_prompt: str,
         model_cls: type[T],
-        max_steps: int,
+        max_steps: int | None,
         trace_name: str,
+        max_validation_retries: int = 0,
+        validation_header: str = "[VALIDATION FAILED]",
+        validation_instruction: str = "Fix all violations and return valid JSON.",
+        transform: Callable[[T], T] | None = None,
+        validator: Callable[[T], Sequence[str]] | None = None,
+        on_validation_exhausted: Callable[[T, list[str]], T] | None = None,
     ) -> tuple[T, str]:
         driver, driver_model, resolved_spec = self._resolve_role_driver(
             run_id=run_id,
@@ -574,7 +699,13 @@ class ArenaStage:
             user_prompt=user_prompt,
             model_cls=model_cls,
             trace_path=trace_path,
-            max_steps=max_steps,
+            max_steps=_normalize_max_steps(max_steps),
+            max_validation_retries=max_validation_retries,
+            validation_header=validation_header,
+            validation_instruction=validation_instruction,
+            transform=transform,
+            validator=validator,
+            on_validation_exhausted=on_validation_exhausted,
         )
         return result, resolved_spec
 
@@ -591,8 +722,9 @@ class ArenaStage:
         strict_scope: bool,
         system_prompt: str,
         user_prompt: str,
-        max_steps: int,
+        max_steps: int | None,
         trace_name: str,
+        handle_group: _RaceHandleGroup | None = None,
     ) -> tuple[TurnOutcome, str]:
         active_driver, driver_model, resolved_spec = self._resolve_role_driver(
             run_id=run_id,
@@ -611,11 +743,26 @@ class ArenaStage:
             strict_scope=strict_scope,
             write_scope=list(write_scope),
             forbidden_globs=list(forbidden_globs),
-            max_steps=max_steps,
+            max_steps=_normalize_max_steps(max_steps),
             trace_path=trace_path,
             model=driver_model,
         )
-        outcome = active_driver.run_turn(request, on_handle=self.on_driver_handle)
+        turn_handles: list[ActiveTurnHandle] = []
+        if handle_group is not None:
+
+            def _on_handle(handle: ActiveTurnHandle) -> None:
+                turn_handles.append(handle)
+                handle_group.register(handle)
+
+            on_handle_cb: Callable[[ActiveTurnHandle], None] | None = _on_handle
+        else:
+            on_handle_cb = self.on_driver_handle
+        try:
+            outcome = active_driver.run_turn(request, on_handle=on_handle_cb)
+        finally:
+            if handle_group is not None:
+                for handle in turn_handles:
+                    handle_group.unregister(handle)
         return outcome, resolved_spec
 
     # ------------------------------------------------------------------ safe verification
@@ -692,7 +839,7 @@ class ArenaStage:
         scope_paths: Sequence[str],
         node_name: str,
         skill_refs: Sequence[str],
-        max_steps: int,
+        max_steps: int | None,
     ) -> ArenaRubric:
         existing = state.get("arena_rubric")
         if existing is not None:
@@ -717,9 +864,7 @@ class ArenaStage:
             if evidence is not None
             else "(no prior EvidenceBrief)"
         )
-        constraints_block = (
-            "\nConstraints:\n- " + "\n- ".join(constraints) if constraints else ""
-        )
+        constraints_block = _format_constraints_block(constraints)
         system_prompt = _compose_system_prompt(
             "You are Athena (Arena Rubric Architect). Produce ONLY valid ArenaRubric JSON "
             "with 3 to 6 distinct weighted criteria, a tight repo-relative write_scope "
@@ -738,6 +883,38 @@ class ArenaStage:
             f"Return JSON matching schema:\n"
             f"{json.dumps(ArenaRubric.model_json_schema(), ensure_ascii=False)}"
         )
+
+        def _normalize_rubric(candidate: ArenaRubric) -> ArenaRubric:
+            updates: dict[str, Any] = {}
+            rel_scope = _normalize_write_scope(candidate.write_scope, self.workspace_root)
+            if rel_scope and rel_scope != candidate.write_scope:
+                updates["write_scope"] = rel_scope
+            filtered_plan = _filter_allowed_verification_plan(
+                candidate.verification_plan,
+                workspace_root=self.workspace_root,
+            )
+            if filtered_plan and filtered_plan != candidate.verification_plan:
+                updates["verification_plan"] = filtered_plan
+            return candidate.model_copy(update=updates) if updates else candidate
+
+        def _validate_rubric(candidate: ArenaRubric) -> list[str]:
+            if self._run_command is not _run_sandbox_command:
+                return []
+            issues: list[str] = []
+            for raw_cmd in candidate.verification_plan:
+                cmd_issue = _validate_substantive_command(raw_cmd)
+                if cmd_issue is not None:
+                    issues.append(f"verification_plan command {raw_cmd!r} rejected: {cmd_issue}")
+                    continue
+                argv, argv_issue = _parse_sandboxed_repro_argv(
+                    raw_cmd,
+                    host_root=self.workspace_root,
+                    sandbox_root=self.workspace_root,
+                )
+                if argv_issue is not None or argv is None:
+                    issues.append(f"verification_plan command {raw_cmd!r} rejected: {argv_issue}")
+            return issues
+
         rubric, _ = self._run_structured(
             run_id=run_id,
             node_name=node_name,
@@ -749,20 +926,18 @@ class ArenaStage:
             model_cls=ArenaRubric,
             max_steps=max_steps,
             trace_name="rubric",
+            max_validation_retries=1,
+            validation_header="[RUBRIC VERIFICATION PLAN INVALID]",
+            validation_instruction=(
+                "Replace rejected verification_plan commands with concrete allowlisted "
+                "test/check commands (e.g. `pytest`, `python -m unittest`, `ruff check`, "
+                "`mypy`) and return valid ArenaRubric JSON."
+            ),
+            transform=_normalize_rubric,
+            validator=_validate_rubric,
+            on_validation_exhausted=lambda candidate, _issues: candidate,
         )
-        updates: dict[str, Any] = {}
-        rel_scope = _normalize_write_scope(rubric.write_scope, self.workspace_root)
-        if rel_scope and rel_scope != rubric.write_scope:
-            updates["write_scope"] = rel_scope
-        filtered_plan = _filter_allowed_verification_plan(
-            rubric.verification_plan,
-            workspace_root=self.workspace_root,
-        )
-        if filtered_plan and filtered_plan != rubric.verification_plan:
-            updates["verification_plan"] = filtered_plan
-        if updates:
-            rubric = rubric.model_copy(update=updates)
-        return rubric
+        return _normalize_rubric(rubric)
 
     # ------------------------------------------------------------------ candidate execution
 
@@ -777,45 +952,61 @@ class ArenaStage:
         handle: SandboxHandle,
         baseline: SandboxBaseline,
         raw_input: str,
+        constraints: Sequence[str],
         evidence: EvidenceBrief | None,
         rubric: ArenaRubric,
         skill_refs: Sequence[str],
         strict_scope: bool,
-        max_steps: int,
+        max_steps: int | None,
         verify_timeout_s: int,
+        handle_group: _RaceHandleGroup | None = None,
     ) -> tuple[ArenaCandidateResult, str]:
         evidence_block = (
             json.dumps(evidence.model_dump(mode="json"), ensure_ascii=False, indent=2)
             if evidence is not None
             else "(none)"
         )
-        rubric_block = json.dumps(rubric.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        constraints_block = _format_constraints_block(constraints)
+        scope_policy_note = (
+            "strictly within write_scope"
+            if strict_scope
+            else "respecting forbidden_globs (keep edits focused; write_scope is initial guidance)"
+        )
+        worktree_boundary = _worktree_boundary_instruction(
+            handle.workspace_path, self.workspace_root
+        )
         system_prompt = _compose_system_prompt(
             f"You are Hephaestus (Arena Candidate {candidate_id}). Implement a complete, "
-            "self-contained solution inside your isolated git worktree strictly within "
-            "write_scope. Do not edit files outside write_scope or leave temporary artifacts.",
+            f"self-contained solution inside your isolated git worktree {scope_policy_note}. "
+            "Run the verification commands inside your worktree to confirm green before "
+            f"finishing, and leave zero temporary artifacts.{worktree_boundary}",
             skill_refs,
         )
+        scope_label = (
+            "Authorized write_scope (relative to worktree root)"
+            if strict_scope
+            else "Suggested write_scope (advisory; keep edits focused and respect forbidden_globs)"
+        )
+        # Keep private judge rubric criteria/weights withheld from candidates (t3-pstack arena
+        # contract: candidates see only the task, grounding, scope constraints, and checks).
         user_prompt = (
-            f"Goal:\n{raw_input}\n\n"
+            f"Goal:\n{raw_input}{constraints_block}\n\n"
             f"Candidate ID: {candidate_id}\n"
             f"Isolated Worktree Root (use this directory for all file paths): "
             f"{handle.workspace_path}\n"
             f"Architectural Strategy Focus: {strategy_hint}\n\n"
             f"EvidenceBrief:\n{evidence_block}\n\n"
-            f"ArenaRubric (your solution will be scored on these criteria):\n{rubric_block}\n\n"
-            f"Authorized write_scope (relative to worktree root): "
-            f"{json.dumps(rubric.write_scope)}\n"
+            f"{scope_label}: {json.dumps(rubric.write_scope)}\n"
             f"Forbidden globs: {json.dumps(rubric.forbidden_globs)}\n"
             f"Verification commands: {json.dumps(rubric.verification_plan)}"
         )
 
-        driver_spec = resolve_driver_spec(
-            self.execution_drivers.resolve_driver_for_role(candidate_role),
-            provider=self.provider,
-        )
+        _, driver_spec = self._resolve_role_driver_spec(candidate_role)
+        cleanup_scope: Sequence[str] | None = rubric.write_scope if strict_scope else None
         diff_text = ""
         try:
+            if handle_group is not None and handle_group.aborted:
+                raise TurnCancelledError("Arena race aborted before candidate turn started.")
             outcome, driver_spec = self._run_worker_turn(
                 run_id=run_id,
                 node_name=node_name,
@@ -829,6 +1020,7 @@ class ArenaStage:
                 user_prompt=user_prompt,
                 max_steps=max_steps,
                 trace_name=f"candidate_{candidate_id}",
+                handle_group=handle_group,
             )
             if _is_cancelled_stop_reason(outcome.stop_reason):
                 result = ArenaCandidateResult(
@@ -867,7 +1059,7 @@ class ArenaStage:
                     error=f"Candidate turn incomplete (stop_reason={outcome.stop_reason!r})",
                 )
             else:
-                clean_ephemeral_artifacts(handle, baseline, write_scope=rubric.write_scope)
+                clean_ephemeral_artifacts(handle, baseline, write_scope=cleanup_scope)
                 gate_result = run_diff_gate(
                     handle,
                     baseline,
@@ -895,33 +1087,101 @@ class ArenaStage:
                         worktree_status="active",
                         error=gate_result.rejection_message(),
                     )
+                elif not changed_paths:
+                    diff_text = ""
+                    result = ArenaCandidateResult(
+                        candidate_id=candidate_id,
+                        role=candidate_role,
+                        driver_spec=driver_spec,
+                        strategy_hint=strategy_hint,
+                        changed_paths=[],
+                        diff_summary="No files changed (empty candidate diff).",
+                        diff_bytes=0,
+                        diff_gate_passed=True,
+                        diff_gate_error="",
+                        verification_passed=False,
+                        verification_exit_code=None,
+                        verification_excerpt="",
+                        status="failed",
+                        worktree_status="active",
+                        error="Candidate produced zero workspace changes.",
+                    )
                 else:
+                    if handle_group is not None and handle_group.aborted:
+                        raise TurnCancelledError(
+                            "Arena race aborted before candidate verification started."
+                        )
                     verified, exit_code, excerpt = self._verify_candidate_sandbox(
                         handle=handle,
                         commands=rubric.verification_plan,
                         timeout_s=verify_timeout_s,
                         node_name=node_name,
                     )
-                    clean_ephemeral_artifacts(handle, baseline, write_scope=rubric.write_scope)
-                    diff_text = capture_sandbox_diff(handle, baseline)
-                    changed_paths = collect_sandbox_changes(handle, baseline)
-                    result = ArenaCandidateResult(
-                        candidate_id=candidate_id,
-                        role=candidate_role,
-                        driver_spec=driver_spec,
-                        strategy_hint=strategy_hint,
-                        changed_paths=changed_paths,
-                        diff_summary=_summarize_diff(changed_paths, diff_text),
-                        diff_bytes=len(diff_text.encode("utf-8")),
-                        diff_gate_passed=True,
-                        diff_gate_error="",
-                        verification_passed=verified,
-                        verification_exit_code=exit_code,
-                        verification_excerpt=excerpt,
-                        status="completed",
-                        worktree_status="active",
-                        error="",
+                    clean_ephemeral_artifacts(handle, baseline, write_scope=cleanup_scope)
+                    post_gate = run_diff_gate(
+                        handle,
+                        baseline,
+                        allowed_write_scope=rubric.write_scope,
+                        forbidden_globs=rubric.forbidden_globs,
+                        strict_scope=strict_scope,
                     )
+                    diff_text = capture_sandbox_diff(handle, baseline)
+                    changed_paths = list(post_gate.changed_paths)
+                    if post_gate.rejected:
+                        result = ArenaCandidateResult(
+                            candidate_id=candidate_id,
+                            role=candidate_role,
+                            driver_spec=driver_spec,
+                            strategy_hint=strategy_hint,
+                            changed_paths=changed_paths,
+                            diff_summary=_summarize_diff(changed_paths, diff_text),
+                            diff_bytes=len(diff_text.encode("utf-8")),
+                            diff_gate_passed=False,
+                            diff_gate_error=post_gate.rejection_message(),
+                            verification_passed=False,
+                            verification_exit_code=exit_code,
+                            verification_excerpt=excerpt,
+                            status="rejected",
+                            worktree_status="active",
+                            error=post_gate.rejection_message(),
+                        )
+                    elif not changed_paths:
+                        diff_text = ""
+                        result = ArenaCandidateResult(
+                            candidate_id=candidate_id,
+                            role=candidate_role,
+                            driver_spec=driver_spec,
+                            strategy_hint=strategy_hint,
+                            changed_paths=[],
+                            diff_summary="No files changed after verification.",
+                            diff_bytes=0,
+                            diff_gate_passed=True,
+                            diff_gate_error="",
+                            verification_passed=False,
+                            verification_exit_code=exit_code,
+                            verification_excerpt=excerpt,
+                            status="failed",
+                            worktree_status="active",
+                            error="Candidate left zero workspace changes after verification.",
+                        )
+                    else:
+                        result = ArenaCandidateResult(
+                            candidate_id=candidate_id,
+                            role=candidate_role,
+                            driver_spec=driver_spec,
+                            strategy_hint=strategy_hint,
+                            changed_paths=changed_paths,
+                            diff_summary=_summarize_diff(changed_paths, diff_text),
+                            diff_bytes=len(diff_text.encode("utf-8")),
+                            diff_gate_passed=True,
+                            diff_gate_error="",
+                            verification_passed=verified,
+                            verification_exit_code=exit_code,
+                            verification_excerpt=excerpt,
+                            status="completed",
+                            worktree_status="active",
+                            error="",
+                        )
         except CraftPause:
             raise
         except (
@@ -1003,36 +1263,61 @@ class ArenaStage:
         candidate_diffs: Mapping[str, str],
         eligible_ids: Sequence[str],
         skill_refs: Sequence[str],
-        max_steps: int,
+        max_steps: int | None,
         max_graft_items: int,
     ) -> ArenaVerdict:
         criteria_ids = [item.criterion_id for item in rubric.criteria]
         candidate_ids = [item.candidate_id for item in candidates]
+        presented_candidates = _blind_presentation_order(
+            candidates,
+            run_id=run_id,
+            rubric_hash=rubric.content_hash,
+        )
+        identical_eligible = _detect_identical_eligible_diffs(eligible_ids, candidate_diffs)
         dossier_parts: list[str] = []
-        for cand in candidates:
-            patch = _trim_output(
-                candidate_diffs.get(cand.candidate_id, ""),
-                _MAX_CANDIDATE_DIFF_CHARS,
+        for cand in presented_candidates:
+            raw_patch = candidate_diffs.get(cand.candidate_id, "")
+            patch = _trim_output(raw_patch, _MAX_CANDIDATE_DIFF_CHARS)
+            truncation_note = (
+                f"\n[diff truncated to {_MAX_CANDIDATE_DIFF_CHARS} of {len(raw_patch)} chars]"
+                if len(raw_patch) > _MAX_CANDIDATE_DIFF_CHARS
+                else ""
             )
+            failure_lines: list[str] = []
+            if cand.diff_gate_error:
+                failure_lines.append(f"diff_gate_error={cand.diff_gate_error}")
+            elif cand.error:
+                failure_lines.append(f"error={cand.error}")
+            failure_block = ("\n" + "\n".join(failure_lines)) if failure_lines else ""
+            # Blind judging: omit role, driver_spec, and strategy_hint to prevent author/model bias.
             dossier_parts.append(
                 f"=== Candidate {cand.candidate_id} ===\n"
-                f"role={cand.role} driver={cand.driver_spec} status={cand.status}\n"
-                f"strategy={cand.strategy_hint}\n"
+                f"status={cand.status} "
                 f"diff_gate_passed={cand.diff_gate_passed} "
                 f"verification_passed={cand.verification_passed} "
                 f"verification_exit_code={cand.verification_exit_code}\n"
                 f"changed_paths={json.dumps(cand.changed_paths)}\n"
-                f"summary={cand.diff_summary}\n"
+                f"summary={cand.diff_summary}{failure_block}\n"
                 f"verification_excerpt:\n{cand.verification_excerpt or '(none)'}\n"
-                f"diff:\n```diff\n{patch}\n```"
+                f"diff:{truncation_note}\n```diff\n{patch}\n```"
             )
+        consensus_note = (
+            "Note: All eligible candidates converged on an identical diff; prefer "
+            "convergence_mode='single_winner' with empty graft_items unless a distinct "
+            "non-winning candidate has a concrete diff worth grafting.\n\n"
+            if identical_eligible
+            else ""
+        )
         system_prompt = _compose_system_prompt(
-            "You are Athena (Independent Cold-Start Arena Judge). You have ZERO builder "
-            "conversation history. Score every candidate objectively from 0.0 to 10.0 on "
-            "every rubric criterion, select one eligible winner (must have passed DiffGate; "
-            "strongly prefer verified passing candidates), and optionally specify up to "
-            f"{max_graft_items} concrete graft_items from non-winning candidates to transplant "
-            "onto the winner. Return ONLY valid ArenaVerdict JSON.",
+            "You are Athena (Independent Cold-Start Blind Arena Judge). You have ZERO builder "
+            "conversation history, and candidate models, roles, and strategy hints are withheld "
+            "for blind evaluation. Judge strictly from the real diffs, verification results, "
+            "and DiffGate status (ignore candidate IDs and presentation order). Score every "
+            "candidate objectively from 0.0 to 10.0 on every rubric criterion, select one "
+            "eligible winner (must have passed DiffGate, produced real changes, and passed "
+            f"verification), and optionally specify up to {max_graft_items} concrete graft_items "
+            "from non-winning candidates that have a non-empty diff. Return ONLY valid "
+            "ArenaVerdict JSON.",
             skill_refs,
         )
         rubric_json = json.dumps(rubric.model_dump(mode="json"), ensure_ascii=False, indent=2)
@@ -1041,12 +1326,33 @@ class ArenaStage:
             f"ArenaRubric:\n{rubric_json}\n\n"
             f"Required candidate IDs in `scores`: {json.dumps(candidate_ids)}\n"
             f"Required criterion IDs per candidate: {json.dumps(criteria_ids)}\n"
-            f"Eligible winner_id choices (completed, DiffGate passed, verification passed): "
-            f"{json.dumps(list(eligible_ids))}\n\n"
+            f"Eligible winner_id choices (completed, non-empty diff, DiffGate passed, "
+            f"verification passed): {json.dumps(list(eligible_ids))}\n\n"
+            f"{consensus_note}"
             + "\n\n".join(dossier_parts)
             + "\n\nReturn JSON matching schema:\n"
             + json.dumps(ArenaVerdict.model_json_schema(), ensure_ascii=False)
         )
+
+        def _judge_validation_errors(candidate_verdict: ArenaVerdict) -> list[str]:
+            errors: list[str] = []
+            try:
+                candidate_verdict.validate_against(
+                    rubric,
+                    candidate_ids,
+                    eligible_winner_ids=eligible_ids,
+                    max_graft_items=max_graft_items,
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
+            for item in candidate_verdict.graft_items:
+                if not _has_substantive_diff(candidate_diffs.get(item.source_candidate_id, "")):
+                    errors.append(
+                        f"ArenaGraftItem.source_candidate_id {item.source_candidate_id!r} "
+                        "has an empty diff and cannot be grafted"
+                    )
+            return errors
+
         verdict, judge_spec = self._run_structured(
             run_id=run_id,
             node_name=node_name,
@@ -1058,24 +1364,28 @@ class ArenaStage:
             model_cls=ArenaVerdict,
             max_steps=max_steps,
             trace_name="judge",
+            max_validation_retries=1,
+            validation_header="[ARENA VERDICT INVALID]",
+            validation_instruction=(
+                "Fix all verdict validation violations (exact candidate IDs, exact rubric "
+                "criterion IDs, eligible winner_id, max_graft_items limit, and non-empty "
+                "graft source diffs) and return valid ArenaVerdict JSON."
+            ),
+            validator=_judge_validation_errors,
+            on_validation_exhausted=lambda candidate_verdict, _errs: candidate_verdict,
         )
         verdict = verdict.model_copy(
             update={"judge_driver": judge_spec, "cold_start": True}
         )
-        try:
-            verdict.validate_against(
-                rubric,
-                candidate_ids,
-                eligible_winner_ids=eligible_ids,
-                max_graft_items=max_graft_items,
-            )
-        except ValueError as exc:
+        validation_errors = _judge_validation_errors(verdict)
+        if validation_errors:
             raise CraftPause(
                 node_name,
-                f"Arena judge verdict failed deterministic validation: {exc}",
+                f"Arena judge verdict failed deterministic validation: "
+                f"{'; '.join(validation_errors)}",
                 route="blocked",
                 pause_kind="blocked",
-            ) from exc
+            )
 
         arena_dir = self._arena_dir(run_id)
         (arena_dir / "verdict.json").write_text(
@@ -1090,6 +1400,8 @@ class ArenaStage:
                 "verdict_id": verdict.verdict_id,
                 "winner_id": verdict.winner_id,
                 "convergence_mode": verdict.convergence_mode,
+                "presentation_order": [cand.candidate_id for cand in presented_candidates],
+                "identical_eligible_diffs": identical_eligible,
                 "scores": verdict.scores,
                 "weighted_totals": verdict.weighted_totals(rubric),
                 "graft_count": len(verdict.graft_items),
@@ -1106,6 +1418,7 @@ class ArenaStage:
         run_id: str,
         node_name: str,
         raw_input: str,
+        constraints: Sequence[str],
         rubric: ArenaRubric,
         sketch: ArchitectSketch,
         verdict: ArenaVerdict,
@@ -1119,7 +1432,7 @@ class ArenaStage:
         sandbox_source_root: Path,
         skill_refs: Sequence[str],
         strict_scope: bool,
-        max_steps: int,
+        max_steps: int | None,
         verify_timeout_s: int,
         max_graft_items: int,
     ) -> tuple[str, list[str], list[ArenaGraftItem]]:
@@ -1209,20 +1522,35 @@ class ArenaStage:
             ensure_ascii=False,
             indent=2,
         )
+        constraints_block = _format_constraints_block(constraints)
+        worktree_boundary = _worktree_boundary_instruction(
+            graft_handle.workspace_path, self.workspace_root
+        )
+        scope_note = (
+            "without touching files outside write_scope"
+            if strict_scope
+            else "respecting forbidden_globs and keeping edits focused on the graft items"
+        )
         system_prompt = _compose_system_prompt(
             "You are Hephaestus (Arena Graft Surgeon). The winning candidate's diff is "
             "already checked out in this sandbox. Apply ONLY the specified graft_items "
-            "from non-winning candidates cleanly without regressing the winner or "
-            "touching files outside write_scope.",
+            f"from non-winning candidates cleanly without regressing the winner and {scope_note}."
+            f"{worktree_boundary}",
             skill_refs,
         )
+        scope_label = (
+            "Authorized write_scope"
+            if strict_scope
+            else "Suggested write_scope (advisory; respect forbidden_globs)"
+        )
         user_prompt = (
-            f"Goal:\n{raw_input}\n\n"
+            f"Goal:\n{raw_input}{constraints_block}\n\n"
             f"Sandbox Root (use this directory for all file paths): "
             f"{graft_handle.workspace_path}\n"
             f"Winning candidate: {verdict.winner_id}\n"
-            f"Authorized write_scope: {json.dumps(rubric.write_scope)}\n"
-            f"Forbidden globs: {json.dumps(rubric.forbidden_globs)}\n\n"
+            f"{scope_label}: {json.dumps(sketch.write_scope)}\n"
+            f"Forbidden globs: {json.dumps(rubric.forbidden_globs)}\n"
+            f"Verification commands: {json.dumps(rubric.verification_plan)}\n\n"
             f"Graft items to apply:\n{graft_plan}\n\n"
             f"Current winning diff:\n```diff\n"
             f"{_trim_output(winner_diff, _MAX_GRAFT_DIFF_CHARS)}\n```\n\n"
@@ -1235,7 +1563,7 @@ class ArenaStage:
                 role="builder",
                 actor="hephaestus:arena_graft",
                 workspace_path=graft_handle.workspace_path,
-                write_scope=rubric.write_scope,
+                write_scope=sketch.write_scope,
                 forbidden_globs=rubric.forbidden_globs,
                 strict_scope=strict_scope,
                 system_prompt=system_prompt,
@@ -1274,11 +1602,12 @@ class ArenaStage:
                 pause_kind="blocked",
             )
 
-        clean_ephemeral_artifacts(graft_handle, graft_baseline, write_scope=rubric.write_scope)
+        cleanup_scope: Sequence[str] | None = sketch.write_scope if strict_scope else None
+        clean_ephemeral_artifacts(graft_handle, graft_baseline, write_scope=cleanup_scope)
         gate_result = run_diff_gate(
             graft_handle,
             graft_baseline,
-            allowed_write_scope=rubric.write_scope,
+            allowed_write_scope=sketch.write_scope,
             forbidden_globs=rubric.forbidden_globs,
             strict_scope=strict_scope,
         )
@@ -1303,7 +1632,29 @@ class ArenaStage:
                 route="blocked",
                 pause_kind="blocked",
             )
-        clean_ephemeral_artifacts(graft_handle, graft_baseline, write_scope=rubric.write_scope)
+        clean_ephemeral_artifacts(graft_handle, graft_baseline, write_scope=cleanup_scope)
+        post_gate = run_diff_gate(
+            graft_handle,
+            graft_baseline,
+            allowed_write_scope=sketch.write_scope,
+            forbidden_globs=rubric.forbidden_globs,
+            strict_scope=strict_scope,
+        )
+        if post_gate.rejected:
+            raise CraftPause(
+                node_name,
+                post_gate.rejection_message(),
+                route="blocked",
+                pause_kind="blocked",
+            )
+        if not post_gate.changed_paths:
+            raise CraftPause(
+                node_name,
+                "Arena graft reverted all winner changes; "
+                "winner craft sandbox preserved untouched.",
+                route="blocked",
+                pause_kind="blocked",
+            )
 
         # Persist grafted.patch BEFORE mutating craft_handle so an artifact write failure
         # never leaves uncommitted graft changes in the winning craft sandbox.
@@ -1326,9 +1677,10 @@ class ArenaStage:
                 source_handle=graft_handle,
                 target_handle=craft_handle,
                 base_baseline=craft_baseline,
-                allowed_write_scope=rubric.write_scope,
+                allowed_write_scope=sketch.write_scope,
                 forbidden_globs=rubric.forbidden_globs,
                 node_name=node_name,
+                strict_scope=strict_scope,
             )
         except BaseException:
             with contextlib.suppress(OSError):
@@ -1400,13 +1752,14 @@ class ArenaStage:
         candidate_roles: Sequence[str] | None = None,
         base_ref: str | None = None,
         strict_scope: bool = True,
-        max_steps: int = 24,
+        max_steps: int | None = None,
         verify_timeout_s: int = 120,
         max_graft_items: int = 2,
     ) -> dict[str, Any]:
         """Execute a full multi-worktree Arena competition, rubric judge, and graft."""
         if num_candidates < 2:
             raise ValueError(f"arena_race requires num_candidates >= 2, got {num_candidates}")
+        effective_max_steps = _normalize_max_steps(max_steps)
 
         resolved_roles = (
             [r.strip() for r in candidate_roles if r.strip()]
@@ -1443,7 +1796,7 @@ class ArenaStage:
             scope_paths=scope_paths,
             node_name=node_name,
             skill_refs=skill_refs,
-            max_steps=max_steps,
+            max_steps=effective_max_steps,
         )
         arena_dir = self._arena_dir(run_id)
         (arena_dir / "rubric.json").write_text(
@@ -1462,6 +1815,8 @@ class ArenaStage:
                 "base_ref": effective_base_ref or "HEAD",
                 "resolved_base_commit": resolved_base_sha,
                 "write_scope": list(rubric.write_scope),
+                "strict_scope": strict_scope,
+                "max_steps": effective_max_steps,
             },
         )
 
@@ -1523,8 +1878,11 @@ class ArenaStage:
                 save_sandbox_baseline(handle, baseline)
                 candidate_slots.append((cid, role, hint, handle, baseline))
 
-            # Execute candidate builds concurrently in their isolated worktrees.
-            with ThreadPoolExecutor(max_workers=num_candidates) as pool:
+            # Execute candidate builds concurrently in their isolated worktrees, cancelling
+            # any active siblings cleanly before teardown if a fatal error aborts the race.
+            handle_group = _RaceHandleGroup(self.on_driver_handle)
+            pool = ThreadPoolExecutor(max_workers=num_candidates)
+            try:
                 future_to_cid = {
                     pool.submit(
                         self._execute_candidate,
@@ -1536,20 +1894,30 @@ class ArenaStage:
                         handle=handle,
                         baseline=baseline,
                         raw_input=raw_input,
+                        constraints=constraints,
                         evidence=evidence,
                         rubric=rubric,
                         skill_refs=skill_refs,
                         strict_scope=strict_scope,
-                        max_steps=max_steps,
+                        max_steps=effective_max_steps,
                         verify_timeout_s=verify_timeout_s,
+                        handle_group=handle_group,
                     ): cid
                     for cid, role, hint, handle, baseline in candidate_slots
                 }
-                for future in as_completed(future_to_cid):
-                    cid = future_to_cid[future]
-                    res, diff_text = future.result()
-                    candidate_results[cid] = res
-                    candidate_diffs[cid] = diff_text
+                try:
+                    for future in as_completed(future_to_cid):
+                        cid = future_to_cid[future]
+                        res, diff_text = future.result()
+                        candidate_results[cid] = res
+                        candidate_diffs[cid] = diff_text
+                except BaseException as exc:
+                    handle_group.abort(f"arena_race_aborted:{type(exc).__name__}")
+                    for pending in future_to_cid:
+                        pending.cancel()
+                    raise
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
 
             ordered_results = [candidate_results[cid] for cid, *_ in candidate_slots]
             eligible_ids = [
@@ -1559,6 +1927,7 @@ class ArenaStage:
                 and cand.diff_gate_passed
                 and cand.verification_passed
                 and cand.verification_exit_code == 0
+                and bool(cand.changed_paths)
             ]
             if not eligible_ids:
                 details = "; ".join(
@@ -1585,7 +1954,7 @@ class ArenaStage:
                 candidate_diffs=candidate_diffs,
                 eligible_ids=eligible_ids,
                 skill_refs=skill_refs,
-                max_steps=max_steps,
+                max_steps=effective_max_steps,
                 max_graft_items=max_graft_items,
             )
 
@@ -1593,6 +1962,12 @@ class ArenaStage:
                 slot for slot in candidate_slots if slot[0] == verdict.winner_id
             )
             _w_cid, _w_role, _w_hint, winner_handle, winner_baseline = winner_slot
+            winner_result = candidate_results[verdict.winner_id]
+            promoted_scope = _effective_promoted_write_scope(
+                rubric.write_scope,
+                winner_result.changed_paths,
+                strict_scope=strict_scope,
+            )
 
             # Synthesize canonical ArchitectSketch for atomic promotion + downstream hygiene/verify.
             sketch = ArchitectSketch(
@@ -1607,7 +1982,7 @@ class ArenaStage:
                 chosen_shape=verdict.winner_id,
                 rationale=verdict.rationale,
                 state_owners={"arena_winner": verdict.winner_id},
-                write_scope=list(rubric.write_scope),
+                write_scope=promoted_scope,
                 forbidden_globs=list(rubric.forbidden_globs),
                 blast_radius=f"Arena winner {verdict.winner_id} ({verdict.convergence_mode})",
                 verification_plan=list(rubric.verification_plan),
@@ -1655,6 +2030,7 @@ class ArenaStage:
                 run_id=run_id,
                 node_name=node_name,
                 raw_input=raw_input,
+                constraints=constraints,
                 rubric=rubric,
                 sketch=sketch,
                 verdict=verdict,
@@ -1668,10 +2044,18 @@ class ArenaStage:
                 sandbox_source_root=sandbox_source_root,
                 skill_refs=skill_refs,
                 strict_scope=strict_scope,
-                max_steps=max_steps,
+                max_steps=effective_max_steps,
                 verify_timeout_s=verify_timeout_s,
                 max_graft_items=max_graft_items,
             )
+            if not strict_scope:
+                final_scope = _effective_promoted_write_scope(
+                    sketch.write_scope,
+                    final_changed,
+                    strict_scope=False,
+                )
+                if final_scope != sketch.write_scope:
+                    sketch = sketch.model_copy(update={"write_scope": final_scope})
         finally:
             # Guaranteed strict sequential cleanup of every temporary candidate & graft worktree.
             for cid, handle in created_handles:

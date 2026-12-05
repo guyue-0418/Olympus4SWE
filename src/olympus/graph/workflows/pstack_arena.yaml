@@ -2,8 +2,9 @@ name: pstack_arena
 description: >-
   Multi-worktree competitive arena workflow distilled from t3-pstack: read-only
   evidence exploration, N >= 2 isolated parallel worktree candidates scored by
-  an independent cold-start Rubric Judge (Athena) with optional cross-candidate
-  grafting, diff hygiene (Hephaestus), and real-surface verification (Argus).
+  an independent cold-start blind Rubric Judge (Athena, author/model identity
+  withheld) with optional cross-candidate grafting, diff hygiene (Hephaestus),
+  and real-surface verification (Argus).
 family: pstack
 autonomy: autonomous_hard_stops
 applicable_scenarios:
@@ -35,7 +36,8 @@ nodes:
       - pstack/arena
     params:
       num_candidates: 2
-      strict_scope: true
+      strict_scope: false
+      max_steps: null
       max_graft_items: 2
   - name: hygiene
     type: hygiene_pass
