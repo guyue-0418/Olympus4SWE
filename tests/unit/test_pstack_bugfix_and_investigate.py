@@ -2082,3 +2082,40 @@ def test_codex_r1_security_and_resume_hardening(
     assert built_on_resume is True
     assert resumed.status == "completed"
     assert "price - (price * percent // 100)" in (repo_resume / "pricing.py").read_text("utf-8")
+
+    # 6. Custom YAML named `pstack_bugfix` with a different graph must NOT inherit legacy hashes.
+    custom_yaml = tmp_path / "custom_bugfix.yaml"
+    custom_yaml.write_text(
+        load_workflow("investigate").model_dump_json()
+        .replace('"name":"investigate"', '"name":"pstack_bugfix"')
+        .replace('"name": "investigate"', '"name": "pstack_bugfix"'),
+        encoding="utf-8",
+    )
+    custom_def = load_workflow(custom_yaml)
+    assert custom_def.name == "pstack_bugfix"
+    assert legacy_bugfix_hash not in custom_def.compatible_hashes()
+
+    # 7. Host executable-mode bit drift is caught by _host_matches_baseline on git repos.
+    from olympus.stages.craft import _host_matches_baseline
+
+    repo_mode = tmp_path / "repo_mode"
+    _init_buggy_repo(repo_mode, with_failing_test=False)
+    stage_mode = CraftStage(
+        store=store,
+        workspace_root=repo_mode,
+        artifacts_root=tmp_path / "artifacts_mode",
+        sandbox_root=tmp_path / "sandboxes_mode",
+        provider=_mock_provider([]),
+    )
+    run_id_mode = store.create_run(
+        title="Mode drift check",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_bugfix",
+        workspace_root=repo_mode,
+    )
+    _, baseline_mode = stage_mode._ensure_sandbox(run_id_mode)
+    assert _host_matches_baseline(repo_mode, repo_mode / "pricing.py", "pricing.py", baseline_mode)
+    os.chmod(repo_mode / "pricing.py", 0o755)
+    assert not _host_matches_baseline(
+        repo_mode, repo_mode / "pricing.py", "pricing.py", baseline_mode
+    )

@@ -130,9 +130,6 @@ def trusted_system_bin_dirs(
         home / "miniforge3",
         home / "mambaforge",
     )
-    resolved_managed_roots: tuple[Path, ...] = tuple(
-        root.resolve(strict=False) for root in managed_toolchain_roots
-    )
 
     sys_exe = Path(sys.executable)
     standard_set = set(_STANDARD_SYSTEM_BINS) | {
@@ -156,6 +153,8 @@ def trusted_system_bin_dirs(
             return
         if require_existing and not resolved_dir.is_dir():
             return
+        if raw_dir.exists() and _has_world_writable_ancestor(raw_dir):
+            return
         if resolved_dir.is_dir() and _has_world_writable_ancestor(resolved_dir):
             return
         if raw_dir not in seen:
@@ -173,11 +172,11 @@ def trusted_system_bin_dirs(
         resolved_dir = raw_dir.resolve(strict=False)
         if raw_dir in sys_venv_set or resolved_dir in sys_venv_set:
             continue
-        # Require the RESOLVED target itself to stay inside a managed root so a symlink under
-        # /opt or ~/.local cannot escape to an untrusted directory.
+        # Match against literal managed roots (never resolving symlinks on managed roots) so a
+        # symlink at e.g. ~/.local/bin -> /tmp/attacker cannot expand the trust boundary.
         in_managed_root = any(
             resolved_dir == root or resolved_dir.is_relative_to(root)
-            for root in resolved_managed_roots
+            for root in managed_toolchain_roots
         )
         if in_managed_root:
             _try_add(raw_dir, require_existing=True)

@@ -477,31 +477,16 @@ def _host_matches_baseline(
         )
         if ls_proc.returncode != 0:
             return False
-        ls_line = ls_proc.stdout.strip()
-        if not ls_line:
+        if not ls_proc.stdout.strip():
             return not dst.exists() and not dst.is_symlink()
-        mode_token = ls_line.split(None, 1)[0]
-        cat_proc = subprocess.run(
-            ["git", "cat-file", "-p", f"{baseline.base_commit}:{rel}"],
+        # Use git diff so executable mode bits, symlinks, and core.autocrlf filters are honored.
+        diff_proc = subprocess.run(
+            ["git", "diff", "--quiet", baseline.base_commit, "--", rel],
             cwd=str(ws_root),
             capture_output=True,
             check=False,
         )
-        if cat_proc.returncode != 0:
-            return False
-        if mode_token == "120000":
-            if not dst.is_symlink():
-                return False
-            try:
-                return os.readlink(dst) == cat_proc.stdout.decode("utf-8", errors="surrogateescape")
-            except OSError:
-                return False
-        if dst.is_symlink() or not dst.is_file():
-            return False
-        try:
-            return dst.read_bytes() == cat_proc.stdout
-        except OSError:
-            return False
+        return diff_proc.returncode == 0
     return _host_path_fingerprint(dst) == baseline_map.get(rel)
 
 
@@ -1312,8 +1297,8 @@ class CraftStage:
         )
         ws_root = self.workspace_root.resolve()
         # Phase 1: validate every single mutation before writing or deleting anything on host.
-        copy_plan: list[tuple[Path, Path, str | None]] = []
-        delete_plan: list[Path] = []
+        copy_plan: list[tuple[str, Path, Path, str | None]] = []
+        delete_plan: list[tuple[str, Path]] = []
         applied: list[str] = []
         for rel in changed:
             if policy.forbidden_match(rel) is not None or not policy.allows_relative_path(rel):
@@ -1358,7 +1343,7 @@ class CraftStage:
                         route="blocked",
                         pause_kind="blocked",
                     )
-                delete_plan.append(dst)
+                delete_plan.append((rel, dst))
                 applied.append(rel)
                 continue
             link_target: str | None = None
@@ -1387,11 +1372,11 @@ class CraftStage:
                     route="blocked",
                     pause_kind="blocked",
                 )
-            copy_plan.append((src, dst, link_target))
+            copy_plan.append((rel, src, dst, link_target))
             applied.append(rel)
 
-        delete_set = set(delete_plan)
-        for _src, dst, _link_target in copy_plan:
+        delete_set = {dst for _rel, dst in delete_plan}
+        for _rel, _src, dst, _link_target in copy_plan:
             ancestor = dst.parent
             while ancestor != ws_root and ancestor.is_relative_to(ws_root):
                 if (
@@ -1410,7 +1395,11 @@ class CraftStage:
         backups: list[tuple[Path, str, tuple[bytes, int] | str | None]] = []
         created_dirs: list[Path] = []
         try:
-            for target in delete_plan:
+            for rel, target in delete_plan:
+                if not _host_matches_baseline(ws_root, target, rel, baseline):
+                    raise OSError(
+                        f"Refusing to overwrite host file modified since sandbox baseline: {rel}"
+                    )
                 if target.is_symlink():
                     backups.append((target, "symlink", os.readlink(target)))
                     target.unlink()
@@ -1425,7 +1414,11 @@ class CraftStage:
                     except OSError:
                         break
                     parent = parent.parent
-            for src, dst, link_target in copy_plan:
+            for rel, src, dst, link_target in copy_plan:
+                if not _host_matches_baseline(ws_root, dst, rel, baseline):
+                    raise OSError(
+                        f"Refusing to overwrite host file modified since sandbox baseline: {rel}"
+                    )
                 missing_parents: list[Path] = []
                 cur_parent = dst.parent
                 while cur_parent != ws_root and not cur_parent.exists():
@@ -3084,54 +3077,6 @@ class CraftStage:
                     if isinstance(raw_pc, str) and raw_pc.strip() and raw_pc not in planned:
                         planned.append(raw_pc)
         checks: list[SurfaceCheckResult] = []
-        if not require_commands:
-            clean_ephemeral_artifacts(
-                handle,
-                baseline,
-                write_scope=list(sketch.write_scope) if sketch is not None else None,
-            )
-            changed = collect_sandbox_changes(handle, baseline)
-            if not changed:
-                checks.append(
-                    SurfaceCheckResult(
-                        surface="workspace_diff",
-                        command="diff_gate",
-                        status="fail",
-                        exit_code=1,
-                        evidence="No workspace changes were produced in the sandbox.",
-                    )
-                )
-            else:
-                gate = run_diff_gate(
-                    handle,
-                    baseline,
-                    allowed_write_scope=list(sketch.write_scope) if sketch is not None else [],
-                    forbidden_globs=list(sketch.forbidden_globs) if sketch is not None else [],
-                    strict_scope=sketch is not None,
-                )
-                if gate.rejected:
-                    checks.append(
-                        SurfaceCheckResult(
-                            surface="workspace_diff",
-                            command="diff_gate",
-                            status="fail",
-                            exit_code=1,
-                            evidence=gate.rejection_message(),
-                        )
-                    )
-                else:
-                    checks.append(
-                        SurfaceCheckResult(
-                            surface="workspace_diff",
-                            command="diff_gate",
-                            status="pass",
-                            exit_code=0,
-                            evidence=(
-                                f"Verified {len(changed)} changed file(s) in isolated sandbox: "
-                                f"{', '.join(changed[:10])}"
-                            ),
-                        )
-                    )
         if not planned and require_commands:
             checks.append(
                 SurfaceCheckResult(
@@ -3229,6 +3174,55 @@ class CraftStage:
                         evidence=_trim_output(raw_output),
                     )
                 )
+
+        if not require_commands:
+            clean_ephemeral_artifacts(
+                handle,
+                baseline,
+                write_scope=list(sketch.write_scope) if sketch is not None else None,
+            )
+            changed = collect_sandbox_changes(handle, baseline)
+            if not changed:
+                checks.append(
+                    SurfaceCheckResult(
+                        surface="workspace_diff",
+                        command="diff_gate",
+                        status="fail",
+                        exit_code=1,
+                        evidence="No workspace changes were produced in the sandbox.",
+                    )
+                )
+            else:
+                gate = run_diff_gate(
+                    handle,
+                    baseline,
+                    allowed_write_scope=list(sketch.write_scope) if sketch is not None else [],
+                    forbidden_globs=list(sketch.forbidden_globs) if sketch is not None else [],
+                    strict_scope=sketch is not None,
+                )
+                if gate.rejected:
+                    checks.append(
+                        SurfaceCheckResult(
+                            surface="workspace_diff",
+                            command="diff_gate",
+                            status="fail",
+                            exit_code=1,
+                            evidence=gate.rejection_message(),
+                        )
+                    )
+                else:
+                    checks.append(
+                        SurfaceCheckResult(
+                            surface="workspace_diff",
+                            command="diff_gate",
+                            status="pass",
+                            exit_code=0,
+                            evidence=(
+                                f"Verified {len(changed)} changed file(s) in isolated sandbox: "
+                                f"{', '.join(changed[:10])}"
+                            ),
+                        )
+                    )
 
         passed = bool(checks) and all(item.status == "pass" for item in checks)
         failing_summary = "; ".join(

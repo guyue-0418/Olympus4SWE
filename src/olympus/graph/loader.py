@@ -188,9 +188,18 @@ class WorkflowDefinition(StrictModel):
         return content_hash(self.model_dump(mode="json"))
 
     def compatible_hashes(self) -> set[str]:
-        """Return current and explicitly grandfathered builtin workflow hashes for resume."""
-        hashes = {self.execution_hash(), self.content_hash}
-        hashes.update(_LEGACY_COMPATIBLE_WORKFLOW_HASHES.get(self.name, ()))
+        """Return current and explicitly grandfathered builtin workflow hashes for resume.
+
+        Grandfathered hashes apply ONLY when this definition matches the current builtin
+        executable graph of the same name (never to an unrelated custom YAML sharing the name).
+        """
+        current_exec = self.execution_hash()
+        hashes = {current_exec, self.content_hash}
+        legacy = _LEGACY_COMPATIBLE_WORKFLOW_HASHES.get(self.name)
+        if legacy and (WORKFLOW_DIR / f"{self.name}.yaml").is_file():
+            builtin_def = load_workflow(self.name)
+            if builtin_def.execution_hash() == current_exec:
+                hashes.update(legacy)
         return hashes
 
     def uses_sdlc_artifacts(self) -> bool:
