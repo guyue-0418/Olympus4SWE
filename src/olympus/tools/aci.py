@@ -64,12 +64,19 @@ def remap_sandbox_pythonpath(
     return os.pathsep.join(python_roots)
 
 
-def _is_world_writable_dir(path: Path) -> bool:
-    try:
-        mode = path.stat().st_mode
-    except OSError:
-        return True
-    return bool(mode & stat.S_IWOTH)
+def _has_world_writable_ancestor(path: Path) -> bool:
+    """Return True if path or any existing ancestor directory is world-writable (o+w)."""
+    current = path
+    while True:
+        try:
+            mode = current.stat().st_mode
+        except OSError:
+            return True
+        if mode & stat.S_IWOTH:
+            return True
+        if current.parent == current:
+            return False
+        current = current.parent
 
 
 def trusted_system_bin_dirs(
@@ -123,6 +130,9 @@ def trusted_system_bin_dirs(
         home / "miniforge3",
         home / "mambaforge",
     )
+    resolved_managed_roots: tuple[Path, ...] = tuple(
+        root.resolve(strict=False) for root in managed_toolchain_roots
+    )
 
     sys_exe = Path(sys.executable)
     standard_set = set(_STANDARD_SYSTEM_BINS) | {
@@ -146,7 +156,7 @@ def trusted_system_bin_dirs(
             return
         if require_existing and not resolved_dir.is_dir():
             return
-        if resolved_dir.is_dir() and _is_world_writable_dir(resolved_dir):
+        if resolved_dir.is_dir() and _has_world_writable_ancestor(resolved_dir):
             return
         if raw_dir not in seen:
             seen.add(raw_dir)
@@ -163,12 +173,11 @@ def trusted_system_bin_dirs(
         resolved_dir = raw_dir.resolve(strict=False)
         if raw_dir in sys_venv_set or resolved_dir in sys_venv_set:
             continue
+        # Require the RESOLVED target itself to stay inside a managed root so a symlink under
+        # /opt or ~/.local cannot escape to an untrusted directory.
         in_managed_root = any(
-            raw_dir == root
-            or raw_dir.is_relative_to(root)
-            or resolved_dir == root
-            or resolved_dir.is_relative_to(root)
-            for root in managed_toolchain_roots
+            resolved_dir == root or resolved_dir.is_relative_to(root)
+            for root in resolved_managed_roots
         )
         if in_managed_root:
             _try_add(raw_dir, require_existing=True)

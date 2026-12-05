@@ -438,6 +438,73 @@ def _file_sha256(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _host_path_fingerprint(path: Path) -> str | None:
+    """Compute a content/symlink fingerprint matching ``worktree._file_fingerprint``."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            return f"link:{os.readlink(path)}"
+        except OSError:
+            return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        return f"{info.st_mode & 0o777:o}:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+    except OSError:
+        return None
+
+
+def _host_matches_baseline(
+    ws_root: Path,
+    dst: Path,
+    rel: str,
+    baseline: SandboxBaseline,
+) -> bool:
+    """Return True when ``dst`` on host still matches the sandbox creation baseline."""
+    baseline_map = baseline.mapping()
+    if baseline.is_git and baseline.base_commit is not None:
+        if rel in baseline_map:
+            return _host_path_fingerprint(dst) == baseline_map[rel]
+        ls_proc = subprocess.run(
+            ["git", "ls-tree", baseline.base_commit, "--", rel],
+            cwd=str(ws_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ls_proc.returncode != 0:
+            return False
+        ls_line = ls_proc.stdout.strip()
+        if not ls_line:
+            return not dst.exists() and not dst.is_symlink()
+        mode_token = ls_line.split(None, 1)[0]
+        cat_proc = subprocess.run(
+            ["git", "cat-file", "-p", f"{baseline.base_commit}:{rel}"],
+            cwd=str(ws_root),
+            capture_output=True,
+            check=False,
+        )
+        if cat_proc.returncode != 0:
+            return False
+        if mode_token == "120000":
+            if not dst.is_symlink():
+                return False
+            try:
+                return os.readlink(dst) == cat_proc.stdout.decode("utf-8", errors="surrogateescape")
+            except OSError:
+                return False
+        if dst.is_symlink() or not dst.is_file():
+            return False
+        try:
+            return dst.read_bytes() == cat_proc.stdout
+        except OSError:
+            return False
+    return _host_path_fingerprint(dst) == baseline_map.get(rel)
+
+
 def _extract_test_def_names(text: str) -> set[str]:
     return set(_TEST_DEF_RE.findall(text))
 
@@ -1273,6 +1340,13 @@ class CraftStage:
                 raise CraftPause(
                     node_name,
                     f"Refusing to promote path escaping workspace root: {rel}",
+                    route="blocked",
+                    pause_kind="blocked",
+                )
+            if not _host_matches_baseline(ws_root, dst, rel, baseline):
+                raise CraftPause(
+                    node_name,
+                    f"Refusing to overwrite host file modified since sandbox baseline: {rel}",
                     route="blocked",
                     pause_kind="blocked",
                 )
@@ -3010,7 +3084,7 @@ class CraftStage:
                     if isinstance(raw_pc, str) and raw_pc.strip() and raw_pc not in planned:
                         planned.append(raw_pc)
         checks: list[SurfaceCheckResult] = []
-        if not planned and not require_commands:
+        if not require_commands:
             clean_ephemeral_artifacts(
                 handle,
                 baseline,
@@ -3058,7 +3132,7 @@ class CraftStage:
                             ),
                         )
                     )
-        elif not planned:
+        if not planned and require_commands:
             checks.append(
                 SurfaceCheckResult(
                     surface="verification_plan",
@@ -3068,7 +3142,7 @@ class CraftStage:
                     evidence="No verification commands were supplied; inconclusive never passes.",
                 )
             )
-        else:
+        elif planned:
             for idx, raw_cmd in enumerate(planned, start=1):
                 surface = f"check_{idx}"
                 cmd_issue = _validate_substantive_command(raw_cmd)

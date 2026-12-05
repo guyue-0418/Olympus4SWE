@@ -1406,14 +1406,16 @@ class SessionRunner:
             actor="human",
             payload={"hint": hint, "paused_node": paused_node},
         )
-        build_node = next(
-            (n.name for n in definition.nodes if n.type == "build_direct"), None
-        )
+        build_def = next((n for n in definition.nodes if n.type == "build_direct"), None)
+        build_node = build_def.name if build_def is not None else None
         has_architect = any(
             ev.event_type == "craft.architect_recorded"
             for ev in self.store.list_events(run_id)
         )
-        if build_node is not None and has_architect:
+        sketchless_build = build_def is not None and not bool(
+            build_def.params.get("require_sketch", True)
+        )
+        if build_node is not None and (has_architect or sketchless_build):
             entry: str | None = build_node
         elif paused_node is not None and definition.node(paused_node) is not None:
             entry = paused_node
@@ -1712,7 +1714,7 @@ class SessionRunner:
             )
         recorded_hash = self._recorded_workflow_hash(run_id)
         if recorded_hash is not None:
-            valid_hashes = {definition.execution_hash(), definition.content_hash}
+            valid_hashes = definition.compatible_hashes()
             if recorded_hash not in valid_hashes:
                 raise ValueError(
                     f"Workflow definition for '{definition.name}' does not match the "

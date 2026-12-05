@@ -577,9 +577,6 @@ def _resolve_trusted_executable(
     """Resolve an executable strictly to a trusted directory outside sandbox/tmp."""
     if not token:
         return None, "empty executable token"
-    bare = token.lower()
-    if bare in {"python", "python3"}:
-        token = sys.executable
 
     trusted_dirs = _trusted_bin_dirs(host_root=host_root, sandbox_root=sandbox_root)
     trusted_set = {path.resolve(strict=False) for path in trusted_dirs}

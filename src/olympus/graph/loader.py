@@ -71,6 +71,16 @@ WorkflowAutonomy = Literal["gated", "autonomous_hard_stops", "read_only"]
 WorkflowStopAfter = Literal["goal", "design", "plan", "execute", "verify", "report"]
 WorkflowGod = Literal["prometheus", "athena", "hephaestus", "momus", "argus"]
 
+# Grandfathered builtin workflow hashes kept resumable across deliberate topology slimming.
+_LEGACY_COMPATIBLE_WORKFLOW_HASHES: dict[str, frozenset[str]] = {
+    "pstack_bugfix": frozenset(
+        {
+            "sha256:de29f255ff0c64f35d9060e199d66a3d938d8e5cbcd4b6a33e7239ffb02c8dbe",
+            "sha256:80113e28e2fabda672bc775ff318871f7b1dae82759865fa0afcdac95837b51d",
+        }
+    ),
+}
+
 
 def _is_none(value: object) -> bool:
     return value is None
@@ -176,6 +186,12 @@ class WorkflowDefinition(StrictModel):
     def content_hash(self) -> str:
         """Return the legacy full-model SHA-256 fingerprint for backward-compatible resume."""
         return content_hash(self.model_dump(mode="json"))
+
+    def compatible_hashes(self) -> set[str]:
+        """Return current and explicitly grandfathered builtin workflow hashes for resume."""
+        hashes = {self.execution_hash(), self.content_hash}
+        hashes.update(_LEGACY_COMPATIBLE_WORKFLOW_HASHES.get(self.name, ()))
+        return hashes
 
     def uses_sdlc_artifacts(self) -> bool:
         """Return whether this workflow executes legacy SDLC artifact nodes."""

@@ -1897,3 +1897,188 @@ def test_lean_pstack_bugfix_blocks_empty_diff_and_skips_interrogate_llm(tmp_path
     assert result["_paused_node"] == "verify_surface"
     assert result["pause_kind"] == "blocked"
     assert "workspace_diff" in result["_pause_reason"]
+
+
+def test_codex_r1_security_and_resume_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all 6 Codex R1 P1 fixes: world-writable ancestors + symlink escape, hillclimb
+    python3 resolution, empty-diff check with historical commands, host drift guard on promotion,
+    sketchless verify_surface recovery to build, and legacy pstack_bugfix hash resume."""
+    from olympus.stages import hillclimb as hillclimb_mod
+    from olympus.tools import aci as aci_mod
+
+    # 1a. World-writable ancestor rejected even when leaf dir is 0o755.
+    ww_root = tmp_path / "ww_root"
+    ww_leaf = ww_root / "nested" / "bin"
+    ww_leaf.mkdir(parents=True)
+    os.chmod(ww_root, 0o777)
+    os.chmod(ww_leaf, 0o755)
+    assert aci_mod._has_world_writable_ancestor(ww_leaf) is True
+
+    # 1b. Symlink inside a managed root escaping outside managed roots is rejected.
+    fake_home = tmp_path / "fake_home"
+    managed_base = fake_home / ".local" / "bin"
+    managed_base.parent.mkdir(parents=True)
+    outside_target = tmp_path / "attacker_bin"
+    outside_target.mkdir()
+    os.symlink(outside_target, managed_base)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setenv("PATH", str(managed_base))
+    dirs = aci_mod.trusted_system_bin_dirs(include_sys_executable=False)
+    assert managed_base not in dirs
+    assert outside_target not in dirs
+    monkeypatch.undo()
+
+    # 2. hillclimb._resolve_trusted_executable does not hard-rewrite bare python3 to sys.executable.
+    fake_venv = Path("/opt/olympus-fake-hc-venv/bin")
+    monkeypatch.setattr(sys, "executable", str(fake_venv / "python"))
+    monkeypatch.setenv("PATH", f"/usr/local/bin:/usr/bin:{fake_venv}")
+    resolved_py, py_err = hillclimb_mod._resolve_trusted_executable(
+        "python3", host_root=tmp_path / "repo", sandbox_root=tmp_path / "sb"
+    )
+    assert py_err is None and resolved_py is not None
+    assert str(fake_venv) not in resolved_py
+    monkeypatch.undo()
+
+    # 3. verify_surface(require_commands=False) still fails closed on zero diff even when
+    #    proven_interrogate_commands contains a passing command.
+    repo = tmp_path / "repo_empty_with_cmd"
+    _init_buggy_repo(repo, with_failing_test=False)
+    store = RunStore(tmp_path / "olympus_r1.sqlite")
+    run_id_empty = store.create_run(
+        title="Empty diff with passing command",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_bugfix",
+        workspace_root=repo,
+    )
+    stage_empty = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+    )
+    handle_e, _ = stage_empty._ensure_sandbox(run_id_empty)
+    stage_empty._save_persisted(
+        run_id_empty,
+        {"proven_interrogate_commands": [f"{sys.executable} -m unittest test_pricing.py"]},
+    )
+    with pytest.raises(CraftPause, match="workspace_diff"):
+        stage_empty.verify_surface(
+            run_id=run_id_empty,
+            state={},
+            apply_to_workspace=True,
+            require_commands=False,
+        )
+    assert handle_e.workspace_path.exists()
+
+    # 4. _promote_sandbox_to_workspace(sketch=None) refuses to clobber host files modified after
+    #    sandbox baseline was captured.
+    run_id_drift = store.create_run(
+        title="Host drift protection",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_bugfix",
+        workspace_root=repo,
+    )
+    stage_drift = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+    )
+    handle_d, baseline_d = stage_drift._ensure_sandbox(run_id_drift)
+    (handle_d.workspace_path / "pricing.py").write_text(
+        "def apply_discount(price: int, percent: int) -> int:\n"
+        "    return price - (price * percent // 100)\n",
+        "utf-8",
+    )
+    # Concurrent uncommitted user edit on host workspace:
+    (repo / "pricing.py").write_text("# user uncommitted work\n", "utf-8")
+    with pytest.raises(CraftPause, match="modified since sandbox baseline"):
+        stage_drift._promote_sandbox_to_workspace(handle_d, baseline_d, None)
+    assert (repo / "pricing.py").read_text("utf-8") == "# user uncommitted work\n"
+
+    # 5. Sketchless pstack_bugfix paused in verify_surface recovers by routing back to build,
+    #    AND pre-upgrade pstack_bugfix workflow hash resumes cleanly without hash mismatch.
+    repo_resume = tmp_path / "repo_resume"
+    _init_buggy_repo(repo_resume, with_failing_test=False)
+    built_on_resume = False
+
+    def _resume_worker(req: DriverTurnRequest) -> str:
+        nonlocal built_on_resume
+        built_on_resume = True
+        (req.workspace_path / "pricing.py").write_text(
+            "def apply_discount(price: int, percent: int) -> int:\n"
+            "    return price - (price * percent // 100)\n",
+            "utf-8",
+        )
+        return "Applied fix on resume."
+
+    from olympus.harness.driver import register_external_driver, unregister_external_driver
+
+    revise_intent = '{"action": "revise", "feedback": "Fix apply_discount in pricing.py"}'
+    clean_rev = InterrogateReport(
+        verdict="pass", findings=[], summary="Clean fix."
+    ).model_dump_json()
+    shared_provider = _mock_provider([revise_intent, clean_rev])
+    register_external_driver(
+        "scripted_r1_test",
+        lambda _ctx: _ScriptedDriver(_resume_worker),
+        is_available=lambda: True,
+    )
+    try:
+        runner = SessionRunner(
+            SessionConfig(
+                workspace_root=repo_resume,
+                state_dir=tmp_path / "state_resume",
+                workflow="pstack_bugfix",
+                workflow_explicit=False,
+                worker_driver="scripted_r1_test",
+                provider_builder=lambda **_kwargs: shared_provider,
+            )
+        )
+        store_r = runner.store
+        run_id_r = store_r.create_run(
+            title="Resume sketchless and legacy hash",
+            mode=RunMode.EXECUTION,
+            workflow_name="pstack_bugfix",
+            workspace_root=repo_resume,
+        )
+        legacy_bugfix_hash = (
+            "sha256:de29f255ff0c64f35d9060e199d66a3d938d8e5cbcd4b6a33e7239ffb02c8dbe"
+        )
+        store_r.append_event(
+            run_id=run_id_r,
+            stage="session",
+            event_type="session.started",
+            actor="session",
+            payload={"workflow": "pstack_bugfix", "workflow_hash": legacy_bugfix_hash},
+        )
+        store_r.append_event(
+            run_id=run_id_r,
+            stage="session",
+            event_type="session.paused",
+            actor="session",
+            payload={
+                "pause_kind": "blocked",
+                "node": "verify_surface",
+                "reason": "No workspace changes were produced",
+            },
+        )
+        snap_r = store_r.get_run(run_id_r)
+        store_r.set_run_status(
+            run_id_r,
+            RunStatus.AWAITING_HUMAN,
+            expected_revision=int(snap_r["state_revision"]),
+            actor="session",
+            stage="session",
+        )
+        resumed = runner.reply(run_id=run_id_r, message="Fix apply_discount in pricing.py")
+    finally:
+        unregister_external_driver("scripted_r1_test")
+    assert built_on_resume is True
+    assert resumed.status == "completed"
+    assert "price - (price * percent // 100)" in (repo_resume / "pricing.py").read_text("utf-8")
