@@ -2652,5 +2652,3 @@ def test_resume_rebuilds_deleted_worktree_from_sqlite_base_commit_ignoring_host_
     assert report.stopped_reason == "target_reached"
     assert report.best_metric == 15.0
     assert [row.decision for row in report.rows] == ["keep", "keep"]
-
-
