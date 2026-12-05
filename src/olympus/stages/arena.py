@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import glob
 import hashlib
 import json
 import os
@@ -28,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from olympus.core.contracts import (
     ArchitectSketch,
@@ -36,6 +37,8 @@ from olympus.core.contracts import (
     ArenaGraftItem,
     ArenaRubric,
     ArenaVerdict,
+    BudgetLedger,
+    BudgetPolicy,
     CandidateShape,
     EvidenceBrief,
 )
@@ -51,8 +54,13 @@ from olympus.harness.driver import (
     default_driver_factories,
     resolve_driver_spec,
 )
-from olympus.harness.parsing import TurnCancelledError
-from olympus.harness.structured import run_structured_turn
+from olympus.harness.parsing import TurnCancelledError, parse_model_json
+from olympus.harness.structured import (
+    StructuredTurnError,
+    _is_non_retryable_stop_reason,
+    _settle_turn_usage,
+    _validation_prompt,
+)
 from olympus.harness.worktree import (
     SandboxBaseline,
     SandboxHandle,
@@ -160,10 +168,11 @@ def _effective_promoted_write_scope(
     *,
     strict_scope: bool,
 ) -> list[str]:
-    """Expand promoted sketch scope with DiffGate-approved paths when strict_scope=False."""
+    """Expand promoted sketch scope with literal DiffGate-approved paths when strict_scope=False."""
     if strict_scope:
         return list(base_scope)
-    return list(dict.fromkeys([*base_scope, *changed_paths]))
+    escaped_paths = [glob.escape(path) for path in changed_paths]
+    return list(dict.fromkeys([*base_scope, *escaped_paths]))
 
 
 class _RaceHandleGroup:
@@ -674,7 +683,8 @@ class ArenaStage:
         model_cls: type[T],
         max_steps: int | None,
         trace_name: str,
-        max_validation_retries: int = 0,
+        disable_tools: bool = False,
+        max_retries: int = 1,
         validation_header: str = "[VALIDATION FAILED]",
         validation_instruction: str = "Fix all violations and return valid JSON.",
         transform: Callable[[T], T] | None = None,
@@ -688,26 +698,126 @@ class ArenaStage:
             cold_start=True,
         )
         trace_path = self._arena_dir(run_id) / f"{trace_name}.jsonl"
-        result = run_structured_turn(
-            driver=driver,
-            driver_model=driver_model,
-            store=self.store,
-            run_id=run_id,
-            workspace_root=workspace_path,
-            actor=actor,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            model_cls=model_cls,
-            trace_path=trace_path,
-            max_steps=_normalize_max_steps(max_steps),
-            max_validation_retries=max_validation_retries,
-            validation_header=validation_header,
-            validation_instruction=validation_instruction,
-            transform=transform,
-            validator=validator,
-            on_validation_exhausted=on_validation_exhausted,
-        )
-        return result, resolved_spec
+        prompt = user_prompt
+        turn_max_steps = _normalize_max_steps(max_steps)
+        turn_disable_tools = disable_tools
+        disable_tools_supported = True
+        synthesized_after_cap = False
+        retries_used = 0
+        attempt = 0
+        while True:
+            attempt += 1
+            snap = self.store.get_run(run_id)
+            ledger = snap.get("budget_ledger")
+            policy = snap.get("budget_policy")
+            if (
+                isinstance(ledger, BudgetLedger)
+                and isinstance(policy, BudgetPolicy)
+                and not ledger.can_reserve(policy)
+            ):
+                raise StructuredTurnError(
+                    f"{driver.name} driver stopped before attempt {attempt} for "
+                    f"{model_cls.__name__}: budget_exhausted"
+                )
+            outcome = driver.run_turn(
+                DriverTurnRequest(
+                    workspace_path=workspace_path,
+                    env_root=workspace_path,
+                    system_prompt=system_prompt,
+                    user_prompt=prompt,
+                    actor=actor,
+                    read_only=True,
+                    disable_tools=turn_disable_tools,
+                    max_steps=turn_max_steps,
+                    trace_path=trace_path,
+                    model=driver_model,
+                )
+            )
+            _settle_turn_usage(
+                driver=driver,
+                outcome=outcome,
+                store=self.store,
+                run_id=run_id,
+                actor=actor,
+                attempt=attempt,
+            )
+            if not outcome.completed:
+                if (
+                    not disable_tools
+                    and turn_disable_tools
+                    and disable_tools_supported
+                    and outcome.steps_taken == 0
+                    and outcome.total_output_tokens == 0
+                    and not _is_non_retryable_stop_reason(outcome.stop_reason)
+                ):
+                    disable_tools_supported = False
+                    turn_disable_tools = False
+                    continue
+                if outcome.stop_reason == "max_steps_exceeded" and not synthesized_after_cap:
+                    synthesized_after_cap = True
+                    prompt = _validation_prompt(
+                        user_prompt,
+                        "[STEP LIMIT REACHED]",
+                        ["exploration reached the step budget before returning JSON"],
+                        "Tools are disabled. Synthesize and return ONLY a single raw JSON object "
+                        f"conforming to {model_cls.__name__} from the observed workspace context.",
+                        previous_output=outcome.final_content,
+                    )
+                    turn_disable_tools = True if disable_tools else disable_tools_supported
+                    turn_max_steps = 2
+                    continue
+                raise StructuredTurnError(
+                    f"{driver.name} driver stopped before returning {model_cls.__name__}: "
+                    f"{outcome.stop_reason}"
+                )
+            try:
+                candidate = parse_model_json(outcome.final_content, model_cls)
+            except (json.JSONDecodeError, ValidationError) as exc:
+                if retries_used < max_retries:
+                    retries_used += 1
+                    prompt = _validation_prompt(
+                        user_prompt,
+                        validation_header,
+                        [f"output is not valid {model_cls.__name__} JSON: {exc}"],
+                        "Do NOT call any tools. Fix ONLY the JSON/schema errors in the previous "
+                        "draft and output a single raw JSON object.",
+                        previous_output=outcome.final_content,
+                    )
+                    turn_disable_tools = True if disable_tools else disable_tools_supported
+                    turn_max_steps = 2
+                    continue
+                raise CraftPause(
+                    node_name,
+                    f"{model_cls.__name__} failed structured JSON parsing from {driver.name}: "
+                    f"{exc}",
+                    route="blocked",
+                    pause_kind="blocked",
+                ) from exc
+            if transform is not None:
+                candidate = transform(candidate)
+            violations = list(validator(candidate)) if validator is not None else []
+            if not violations:
+                return candidate, resolved_spec
+            if retries_used < max_retries:
+                retries_used += 1
+                prompt = _validation_prompt(
+                    user_prompt,
+                    validation_header,
+                    violations,
+                    validation_instruction,
+                    previous_output=candidate.model_dump_json(indent=2),
+                )
+                turn_disable_tools = True if disable_tools else disable_tools_supported
+                turn_max_steps = 2
+                continue
+            if on_validation_exhausted is not None:
+                return on_validation_exhausted(candidate, violations), resolved_spec
+            raise CraftPause(
+                node_name,
+                f"{model_cls.__name__} failed deterministic validation: {'; '.join(violations)}",
+                route="blocked",
+                pause_kind="blocked",
+            )
 
     def _run_worker_turn(
         self,
@@ -926,7 +1036,8 @@ class ArenaStage:
             model_cls=ArenaRubric,
             max_steps=max_steps,
             trace_name="rubric",
-            max_validation_retries=1,
+            disable_tools=False,
+            max_retries=1,
             validation_header="[RUBRIC VERIFICATION PLAN INVALID]",
             validation_instruction=(
                 "Replace rejected verification_plan commands with concrete allowlisted "
@@ -1227,10 +1338,6 @@ class ArenaStage:
 
         arena_dir = self._arena_dir(run_id)
         (arena_dir / f"{candidate_id}.patch").write_text(diff_text, encoding="utf-8")
-        (arena_dir / f"{candidate_id}.json").write_text(
-            json.dumps(result.model_dump(mode="json"), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
         self._append_event(
             run_id=run_id,
             event_type="arena.candidate_completed",
@@ -1364,7 +1471,8 @@ class ArenaStage:
             model_cls=ArenaVerdict,
             max_steps=max_steps,
             trace_name="judge",
-            max_validation_retries=1,
+            disable_tools=True,
+            max_retries=1,
             validation_header="[ARENA VERDICT INVALID]",
             validation_instruction=(
                 "Fix all verdict validation violations (exact candidate IDs, exact rubric "
@@ -1882,30 +1990,32 @@ class ArenaStage:
             # any active siblings cleanly before teardown if a fatal error aborts the race.
             handle_group = _RaceHandleGroup(self.on_driver_handle)
             pool = ThreadPoolExecutor(max_workers=num_candidates)
+            future_to_cid: dict[
+                concurrent.futures.Future[tuple[ArenaCandidateResult, str]], str
+            ] = {}
             try:
-                future_to_cid = {
-                    pool.submit(
-                        self._execute_candidate,
-                        run_id=run_id,
-                        node_name=node_name,
-                        candidate_id=cid,
-                        candidate_role=role,
-                        strategy_hint=hint,
-                        handle=handle,
-                        baseline=baseline,
-                        raw_input=raw_input,
-                        constraints=constraints,
-                        evidence=evidence,
-                        rubric=rubric,
-                        skill_refs=skill_refs,
-                        strict_scope=strict_scope,
-                        max_steps=effective_max_steps,
-                        verify_timeout_s=verify_timeout_s,
-                        handle_group=handle_group,
-                    ): cid
-                    for cid, role, hint, handle, baseline in candidate_slots
-                }
                 try:
+                    for cid, role, hint, handle, baseline in candidate_slots:
+                        future = pool.submit(
+                            self._execute_candidate,
+                            run_id=run_id,
+                            node_name=node_name,
+                            candidate_id=cid,
+                            candidate_role=role,
+                            strategy_hint=hint,
+                            handle=handle,
+                            baseline=baseline,
+                            raw_input=raw_input,
+                            constraints=constraints,
+                            evidence=evidence,
+                            rubric=rubric,
+                            skill_refs=skill_refs,
+                            strict_scope=strict_scope,
+                            max_steps=effective_max_steps,
+                            verify_timeout_s=verify_timeout_s,
+                            handle_group=handle_group,
+                        )
+                        future_to_cid[future] = cid
                     for future in as_completed(future_to_cid):
                         cid = future_to_cid[future]
                         res, diff_text = future.result()
@@ -2057,6 +2167,13 @@ class ArenaStage:
                 if final_scope != sketch.write_scope:
                     sketch = sketch.model_copy(update={"write_scope": final_scope})
         finally:
+            # Persist candidate identity metadata only after blind judging finishes (or on abort).
+            for cid, res in candidate_results.items():
+                with contextlib.suppress(OSError):
+                    (arena_dir / f"{cid}.json").write_text(
+                        json.dumps(res.model_dump(mode="json"), ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
             # Guaranteed strict sequential cleanup of every temporary candidate & graft worktree.
             for cid, handle in created_handles:
                 try:
