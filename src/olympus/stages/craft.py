@@ -1229,7 +1229,7 @@ class CraftStage:
         strict_scope: bool,
         system_prompt: str,
         user_prompt: str,
-        max_steps: int,
+        max_steps: int | None,
         trace_name: str,
     ) -> tuple[TurnOutcome, str]:
         active_driver, driver_model, resolved_spec = self._resolve_role_driver(
@@ -2069,7 +2069,7 @@ class CraftStage:
         role: str,
         system_prompt: str,
         strict_scope: bool,
-        max_steps: int,
+        max_steps: int | None,
     ) -> dict[str, Any]:
         """Establish deterministic pre-fix failing-test evidence on the target surface."""
         persisted = self._load_persisted(run_id)
@@ -2227,7 +2227,7 @@ class CraftStage:
             strict_scope=True,
             system_prompt=system_prompt,
             user_prompt=red_prompt,
-            max_steps=max(4, min(max_steps, 16)),
+            max_steps=16 if max_steps is None else max(4, min(max_steps, 16)),
             trace_name="build_red_test",
         )
         clean_ephemeral_artifacts(handle, baseline, write_scope=test_write_scope)
@@ -2330,7 +2330,7 @@ class CraftStage:
         failing_test_first: bool = False,
         require_sketch: bool = True,
         max_diff_gate_retries: int = 2,
-        max_steps: int = 24,
+        max_steps: int | None = 24,
     ) -> dict[str, Any]:
         sketch = self._hydrate_model(run_id, state, "architect_sketch", ArchitectSketch)
         if sketch is None and require_sketch:

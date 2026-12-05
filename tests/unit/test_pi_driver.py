@@ -2837,3 +2837,151 @@ def test_pi_env_injects_node_keepalive_preload_preserving_existing_node_options(
         )
     )
     assert env2["NODE_OPTIONS"].count(str(_NET_KEEPALIVE_PATH.resolve())) == 1
+
+
+def test_pi_rpc_length_truncation_auto_continues_and_recovers(tmp_path: Path) -> None:
+    """Issue #279: RPC Pi turns truncated with stopReason='length' send a bounded
+    continuation prompt on the same session and complete normally once recovered."""
+    fake = tmp_path / "fake_pi_length_recover.py"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+
+if "--help" in sys.argv:
+    print("Usage: pi --mode json|rpc --print")
+    sys.exit(0)
+
+prompts = []
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    if cmd.get("type") != "prompt":
+        continue
+    prompts.append(cmd)
+    if len(prompts) == 1:
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "length",
+                "content": [{"type": "thinking", "thinking": "cut off mid thought"}],
+                "usage": {"input": 100, "output": 16384, "reasoning": 16384},
+            },
+        }), flush=True)
+        print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+    else:
+        print(json.dumps({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": "recovered after length"}],
+                "usage": {"input": 120, "output": 50},
+            },
+        }), flush=True)
+        print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    trace = tmp_path / "trace_recover.jsonl"
+    _reset_pi_availability_cache()
+    try:
+        outcome = PiDriver(binary=str(fake)).run_turn(
+            DriverTurnRequest(
+                workspace_path=tmp_path,
+                env_root=tmp_path,
+                actor="hephaestus:build",
+                system_prompt="",
+                user_prompt="fix the bug",
+                read_only=False,
+                trace_path=trace,
+            )
+        )
+    finally:
+        _reset_pi_availability_cache()
+
+    assert outcome.completed is True
+    assert outcome.stop_reason == "final_response"
+    assert outcome.final_content == "recovered after length"
+    assert outcome.steps_taken == 2
+    trace_text = trace.read_text(encoding="utf-8")
+    assert '"pi.length_continue"' in trace_text
+
+
+def test_pi_rpc_length_truncation_caps_continuations_and_respects_max_steps(
+    tmp_path: Path,
+) -> None:
+    """Issue #279: length-truncation continuation is bounded to _MAX_LENGTH_CONTINUATIONS
+    and never exceeds an explicit max_steps cap."""
+    fake = tmp_path / "fake_pi_length_loop.py"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+
+if "--help" in sys.argv:
+    print("Usage: pi --mode json|rpc --print")
+    sys.exit(0)
+
+count = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    if cmd.get("type") != "prompt":
+        continue
+    count += 1
+    print(json.dumps({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "length",
+            "content": [{"type": "text", "text": f"partial-{count}"}],
+            "usage": {"input": 100, "output": 16384},
+        },
+    }), flush=True)
+    print(json.dumps({"type": "agent_settled", "aborted": False}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    _reset_pi_availability_cache()
+    try:
+        # Uncapped max_steps -> 1 initial prompt + 2 bounded continuations = 3 steps total.
+        outcome_uncapped = PiDriver(binary=str(fake)).run_turn(
+            DriverTurnRequest(
+                workspace_path=tmp_path,
+                env_root=tmp_path,
+                actor="hephaestus:build",
+                system_prompt="",
+                user_prompt="fix the bug",
+                read_only=False,
+                max_steps=None,
+                trace_path=tmp_path / "trace_cap.jsonl",
+            )
+        )
+        # Explicit max_steps=1 -> no continuation beyond step 1.
+        outcome_capped = PiDriver(binary=str(fake)).run_turn(
+            DriverTurnRequest(
+                workspace_path=tmp_path,
+                env_root=tmp_path,
+                actor="hephaestus:build",
+                system_prompt="",
+                user_prompt="fix the bug",
+                read_only=False,
+                max_steps=1,
+                trace_path=tmp_path / "trace_max1.jsonl",
+            )
+        )
+    finally:
+        _reset_pi_availability_cache()
+
+    assert outcome_uncapped.completed is True
+    assert outcome_uncapped.steps_taken == 3
+    assert outcome_uncapped.final_content == "partial-3"
+    assert outcome_capped.completed is True
+    assert outcome_capped.steps_taken == 1
+    assert outcome_capped.final_content == "partial-1"

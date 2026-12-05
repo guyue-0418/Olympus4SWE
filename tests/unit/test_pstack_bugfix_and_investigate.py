@@ -2174,3 +2174,73 @@ def test_build_direct_worktree_prompt_and_idempotent_host_promotion(tmp_path: Pa
     )
     assert out["surface_verification"]["passed"] is True
     assert (repo / "pricing.py").read_text("utf-8") == fixed_code
+
+
+def test_pstack_bugfix_uncapped_max_steps_and_legacy_hash_compat(tmp_path: Path) -> None:
+    """Issue #279: pstack_bugfix build node runs uncapped (max_steps=None) so complex fixes
+    are not cut off at step 45/48, while preserving legacy workflow hash compatibility."""
+    from olympus.graph.loader import _optional_craft_step_budget
+
+    wf = load_workflow("pstack_bugfix")
+    build_node = wf.node("build")
+    assert build_node is not None
+    assert "max_steps" in build_node.params
+    assert build_node.params["max_steps"] is None
+    assert (
+        "sha256:494f1d38eca1f8869d771c0beb3c269b840a369f62590ecd4b2955c0cf7c0f40"
+        in wf.compatible_hashes()
+    )
+
+    repo = tmp_path / "repo"
+    _init_buggy_repo(repo, with_failing_test=False)
+    store = RunStore(tmp_path / "olympus_279.sqlite")
+    runtime = WorkflowRuntime(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        provider=_mock_provider([]),
+        worker_max_steps=40,
+    )
+    assert (
+        _optional_craft_step_budget({"max_steps": None}, runtime, 24, use_worker_steps=True)
+        is None
+    )
+    assert _optional_craft_step_budget({"max_steps": 0}, runtime, 24, use_worker_steps=True) is None
+    assert _optional_craft_step_budget({"max_steps": 60}, runtime, 24, use_worker_steps=True) == 60
+    assert _optional_craft_step_budget({}, runtime, 24, use_worker_steps=True) == 24
+
+    seen_max_steps: list[int | None] = []
+
+    def _worker(req: DriverTurnRequest) -> str:
+        seen_max_steps.append(req.max_steps)
+        (req.workspace_path / "pricing.py").write_text(
+            "def apply_discount(price: int, percent: int) -> int:\n"
+            "    return price - (price * percent // 100)\n",
+            encoding="utf-8",
+        )
+        return "fixed"
+
+    run_id = store.create_run(
+        title="Uncapped build_direct",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_bugfix",
+        workspace_root=repo,
+    )
+    stage = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+    )
+    stage.build_direct(
+        run_id=run_id,
+        raw_input="Fix apply_discount",
+        state={},
+        require_sketch=False,
+        strict_scope=False,
+        max_steps=None,
+    )
+    assert seen_max_steps == [None]

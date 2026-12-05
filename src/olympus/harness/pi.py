@@ -48,6 +48,16 @@ _READ_ONLY_TOOLS = "read,grep,find,ls"
 _WRITABLE_TOOLS = "read,bash,edit,write,grep,find,ls"
 _FORBIDDEN_WRITE_TOOLS = "bash,write,edit,powershell"
 _HELP_PROBE_TIMEOUT_SECONDS = 10.0
+_MAX_LENGTH_CONTINUATIONS = 2
+_LENGTH_CONTINUE_PROMPT = (
+    "Your previous response hit the output token limit before finishing. "
+    "Do not repeat prior analysis; proceed concisely with the next concrete tool call "
+    "or final response."
+)
+_LENGTH_CONTINUE_NO_TOOLS_PROMPT = (
+    "Your previous response hit the output token limit before finishing. "
+    "Do not repeat prior analysis; emit the concise final response now."
+)
 _SCOPE_GUARD_PATH = Path(__file__).with_name("pi_scope_guard.ts")
 _NET_KEEPALIVE_PATH = Path(__file__).with_name("pi_net_keepalive.cjs")
 _TRACE_MILESTONE_TYPES = frozenset(
@@ -625,12 +635,15 @@ class _PiTurn:
         self._process: subprocess.Popen[bytes] | None = None
         self._reader: threading.Thread | None = None
         self._prompt_thread: threading.Thread | None = None
+        self._continue_threads: list[threading.Thread] = []
         self._cancel_requested = False
         self._budget_exhausted_reason = ""
         self._max_steps_exceeded = False
         self._budget_steer_steps: set[int] = set()
         self._stdin_closed = False
         self._steps = 0
+        self._last_stop_reason = ""
+        self._length_continuations = 0
         self._tool_started_at: dict[str, float] = {}
         self._step_by_tool: dict[str, int] = {}
         self._total_input_tokens = 0
@@ -874,6 +887,10 @@ class _PiTurn:
                 self._reader.join(timeout=5.0)
             if self._prompt_thread is not None:
                 self._prompt_thread.join(timeout=2.0)
+            with self._lock:
+                continue_threads = list(self._continue_threads)
+            for thread in continue_threads:
+                thread.join(timeout=2.0)
             self._close_stdin(nonblocking=True)
             for stream in (process.stdout, process.stderr):
                 if stream is not None:
@@ -1009,15 +1026,74 @@ class _PiTurn:
         elif record_type in ("compaction_start", "compaction_end"):
             self._on_compaction(record_type)
         elif record_type == "agent_settled":
+            aborted = bool(record.get("aborted"))
             with self._lock:
-                self._aborted = bool(record.get("aborted"))
-            self._close_stdin(nonblocking=True)
+                self._aborted = aborted
+                can_continue_length = (
+                    self._supports_rpc
+                    and not aborted
+                    and self._last_stop_reason == "length"
+                    and not self._cancel_requested
+                    and not self._stdin_closed
+                    and not self._budget_exhausted_reason
+                    and not self._max_steps_exceeded
+                    and not self._saw_error_message
+                    and not self._prompt_error
+                    and (self._request.max_steps is None or self._steps < self._request.max_steps)
+                    and self._length_continuations < _MAX_LENGTH_CONTINUATIONS
+                )
+                if can_continue_length:
+                    self._length_continuations += 1
+                    attempt = self._length_continuations
+                    step = self._steps
+                    self._last_stop_reason = ""
+                else:
+                    attempt = 0
+                    step = self._steps
+            if attempt > 0:
+                self._trace.append(
+                    {"event": "pi.length_continue", "attempt": attempt, "step": step}
+                )
+                cont_thread = threading.Thread(
+                    target=self._send_length_continuation,
+                    args=(attempt,),
+                    daemon=True,
+                )
+                with self._lock:
+                    self._continue_threads.append(cont_thread)
+                cont_thread.start()
+            else:
+                self._close_stdin(nonblocking=True)
         elif record_type == "response":
             self._on_response(record)
         elif record_type == "extension_error":
             self._trace.append(
                 {"event": "pi.extension_error", "error": str(record.get("error") or "")[:300]}
             )
+
+    def _send_length_continuation(self, attempt: int) -> None:
+        with self._lock:
+            if (
+                not self._supports_rpc
+                or self._cancel_requested
+                or self._stdin_closed
+                or self._budget_exhausted_reason
+            ):
+                return
+        prompt_text = (
+            _LENGTH_CONTINUE_NO_TOOLS_PROMPT
+            if self._request.disable_tools
+            else _LENGTH_CONTINUE_PROMPT
+        )
+        delivered = self._write_command(
+            {
+                "id": f"olympus-length-continue-{attempt}",
+                "type": "prompt",
+                "message": prompt_text,
+            }
+        )
+        if not delivered:
+            self._close_stdin(nonblocking=True)
 
     def _on_tool_start(self, record: dict[str, Any]) -> None:
         call_id = str(record.get("toolCallId") or "")
@@ -1114,9 +1190,11 @@ class _PiTurn:
         cache_read_tokens = _non_negative_int(usage.get("cacheRead"))
         cache_write_tokens = _non_negative_int(usage.get("cacheWrite"))
         reasoning_tokens = _non_negative_int(usage.get("reasoning"))
+        stop_reason = str(message.get("stopReason") or "")
         with self._lock:
             self._steps += 1
             step = self._steps
+            self._last_stop_reason = stop_reason
             self._total_input_tokens += input_tokens
             self._total_output_tokens += output_tokens
             self._total_cache_read_tokens += cache_read_tokens
@@ -1183,7 +1261,6 @@ class _PiTurn:
                 "reasoning_tokens": reasoning_tokens,
             },
         )
-        stop_reason = str(message.get("stopReason") or "")
         if over_budget:
             with self._lock:
                 self._budget_exhausted_reason = "budget_exhausted: Pi exceeded configured budget"
@@ -1192,7 +1269,7 @@ class _PiTurn:
             warn_steps = {
                 s for s in (self._request.max_steps - 3, self._request.max_steps - 1) if s >= 1
             }
-            if step in warn_steps and stop_reason != "stop":
+            if step in warn_steps and stop_reason not in ("stop", "length"):
                 with self._lock:
                     should_steer = step not in self._budget_steer_steps
                     self._budget_steer_steps.add(step)

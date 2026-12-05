@@ -30,7 +30,7 @@ nodes:
       require_sketch: false
       strict_scope: false
       failing_test_first: false
-      max_steps: 48
+      max_steps: null
   - name: interrogate
     type: interrogate_review
     god: momus
