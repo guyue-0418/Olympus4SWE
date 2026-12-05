@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -2378,4 +2379,226 @@ def test_frozen_harness_rejects_hardlink_alias_and_ignores_dirty_submodules(
     (parent / "ext" / "sub" / "lib.txt").write_text("dirty\n", encoding="utf-8")
     assert _git_has_changes(parent) is False
     assert _git_has_changes(parent, include_ignored=True) is False
+
+
+def test_regression_command_mutating_write_scope_candidate_is_reverted(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_mutating_reg"
+    _init_opt_repo(repo)
+    (repo / "mutating_check.py").write_text(
+        "from pathlib import Path\n"
+        "Path('solver.py').write_text(\n"
+        "    'def score_value() -> int:\\n    return 200\\n'\n"
+        "    'def has_duplicate(nums: list[int]) -> bool:\\n'\n"
+        "    '    return len(set(nums)) < len(nums)\\n',\n"
+        "    encoding='utf-8',\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "mutating_check.py")
+    _git(repo, "commit", "-m", "add mutating regression check")
+
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Mutating regression check",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+
+    def _worker(req: DriverTurnRequest) -> str:
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 20\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: Improve score to 20"
+
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Minimize score",
+        config=_base_config(
+            direction="minimize", target_value=25.0, max_iterations=1, plateau_patience=2
+        ),
+        regression_commands=[f"{sys.executable} mutating_check.py"],
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+    )
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert report.best_metric == 100.0
+    assert report.kept_iterations == 0
+    assert [row.decision for row in report.rows] == ["error"]
+    assert "mutated candidate files inside write_scope" in report.rows[0].reason
+
+
+def test_resume_persists_regression_commands_and_rejects_conflicting_override(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo_reg_resume"
+    _init_opt_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Resume regression_commands",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+    cfg = _base_config(
+        direction="minimize", target_value=10.0, max_iterations=2, plateau_patience=3
+    )
+    reg_cmd = f"{sys.executable} -m unittest test_solver.py"
+
+    def _worker_part1(req: DriverTurnRequest) -> str:
+        it = int(req.actor.rsplit("_", 1)[-1])
+        if it == 1:
+            (req.workspace_path / "solver.py").write_text(
+                "def score_value() -> int:\n    return 50\n"
+                "def has_duplicate(nums: list[int]) -> bool:\n"
+                "    return len(set(nums)) < len(nums)\n",
+                encoding="utf-8",
+            )
+            return "HYPOTHESIS: Valid improvement to 50"
+        raise RuntimeError("interrupted on iter 2")
+
+    with pytest.raises(RuntimeError, match="interrupted on iter 2"):
+        hillclimb_loop(
+            store=store,
+            workspace_root=repo,
+            provider=_mock_provider([]),
+            run_id=run_id,
+            raw_input="Minimize score",
+            config=cfg,
+            regression_commands=[reg_cmd],
+            artifacts_root=tmp_path / "artifacts",
+            sandbox_root=tmp_path / "sandboxes",
+            execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker_part1)}),
+        )
+
+    # Explicit conflicting regression_commands=[] must fail closed.
+    with pytest.raises(HillclimbPause, match="regression_commands disagree"):
+        hillclimb_loop(
+            store=store,
+            workspace_root=repo,
+            provider=_mock_provider([]),
+            run_id=run_id,
+            raw_input="Minimize score",
+            config=cfg,
+            regression_commands=[],
+            artifacts_root=tmp_path / "artifacts",
+            sandbox_root=tmp_path / "sandboxes",
+            execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(lambda _r: "")}),
+        )
+
+    # Resuming without passing regression_commands inherits the SQLite baseline gate.
+    def _worker_part2(req: DriverTurnRequest) -> str:
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 5\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return nums == [1, 2, 3, 2]\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: Overfit bench input to score 5"
+
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Minimize score",
+        config=cfg,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker_part2)}),
+    )
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert report.best_metric == 50.0
+    assert [row.decision for row in report.rows] == ["keep", "revert"]
+    assert "regression check" in report.rows[1].reason
+
+
+def test_resume_rebuilds_deleted_worktree_from_sqlite_base_commit_ignoring_host_commits(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo_rebuild_wt"
+    _init_opt_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Rebuild deleted worktree on resume",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+    cfg = _base_config(
+        direction="minimize", target_value=15.0, max_iterations=2, plateau_patience=3
+    )
+    sandbox_root = tmp_path / "sandboxes"
+
+    def _worker_part1(req: DriverTurnRequest) -> str:
+        it = int(req.actor.rsplit("_", 1)[-1])
+        if it == 1:
+            (req.workspace_path / "solver.py").write_text(
+                "def score_value() -> int:\n    return 50\n"
+                "def has_duplicate(nums: list[int]) -> bool:\n"
+                "    return len(set(nums)) < len(nums)\n",
+                encoding="utf-8",
+            )
+            return "HYPOTHESIS: First keep to 50"
+        raise RuntimeError("interrupted before iter 2")
+
+    with pytest.raises(RuntimeError, match="interrupted before iter 2"):
+        hillclimb_loop(
+            store=store,
+            workspace_root=repo,
+            provider=_mock_provider([]),
+            run_id=run_id,
+            raw_input="Minimize score",
+            config=cfg,
+            artifacts_root=tmp_path / "artifacts",
+            sandbox_root=sandbox_root,
+            execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker_part1)}),
+        )
+
+    # Remove the retained worktree + baseline and advance host HEAD with an unrelated README.md.
+    shutil.rmtree(sandbox_root)
+    _git(repo, "worktree", "prune")
+    (repo / "README.md").write_text("unrelated host commit\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "unrelated host README")
+
+    def _worker_part2(req: DriverTurnRequest) -> str:
+        assert not (req.workspace_path / "README.md").exists()
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 15\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: Reach target 15 after worktree rebuild"
+
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Minimize score",
+        config=cfg,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=sandbox_root,
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker_part2)}),
+    )
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert report.stopped_reason == "target_reached"
+    assert report.best_metric == 15.0
+    assert [row.decision for row in report.rows] == ["keep", "keep"]
+
 

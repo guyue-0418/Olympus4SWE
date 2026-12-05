@@ -1527,19 +1527,27 @@ class HillclimbStage:
         run_id: str,
         *,
         expected_base_commit: str | None = None,
+        reconcile_to_base: bool = False,
     ) -> tuple[SandboxHandle, SandboxBaseline]:
         handle = create_sandbox(
             self.workspace_root,
             label=f"{run_id}-craft",
             reuse=True,
             sandbox_root=self.sandbox_root,
+            base_ref=expected_base_commit,
         )
         baseline = load_sandbox_baseline(handle) if handle.reused else None
         if handle.is_git_worktree:
             if expected_base_commit is not None:
                 if handle.base_commit != expected_base_commit:
                     handle = replace(handle, base_commit=expected_base_commit)
-                if baseline is not None and baseline.base_commit != expected_base_commit:
+                if baseline is None and reconcile_to_base:
+                    if (
+                        _git_head_sha(handle.workspace_path) != expected_base_commit
+                        or _git_has_changes(handle.workspace_path, include_ignored=True)
+                    ):
+                        _git_revert_to_commit(handle.workspace_path, expected_base_commit)
+                elif baseline is not None and baseline.base_commit != expected_base_commit:
                     baseline = replace(baseline, base_commit=expected_base_commit)
             else:
                 head_proc = _run_git(handle.workspace_path, "rev-parse", "HEAD")
@@ -2240,6 +2248,12 @@ class HillclimbStage:
             if isinstance(raw_host_fps, Mapping)
             else None
         )
+        raw_reg_cmds = baseline_payload.get("regression_commands")
+        recorded_regression_commands: list[str] = (
+            [str(item).strip() for item in raw_reg_cmds if str(item).strip()]
+            if isinstance(raw_reg_cmds, list)
+            else []
+        )
         return {
             "baseline_payload": baseline_payload,
             "rows": sqlite_rows,
@@ -2251,6 +2265,7 @@ class HillclimbStage:
             "consecutive_non_improving": consecutive_non_improving,
             "consecutive_errors": consecutive_errors,
             "host_baseline_fingerprints": host_baseline_fingerprints,
+            "regression_commands": recorded_regression_commands,
         }
 
     # ------------------------------------------------------------------ composite primitive
@@ -2283,12 +2298,46 @@ class HillclimbStage:
         rows: list[HillclimbIterationRow] = list(prior_rows)
         consecutive_non_improving = 0
         consecutive_errors = 0
+        caller_regression_commands: list[str] | None = None
+        if regression_commands is not None:
+            caller_regression_commands = [
+                str(item).strip() for item in regression_commands if str(item).strip()
+            ]
+        elif "regression_commands" in state_map:
+            raw_reg_cmds = state_map.get("regression_commands")
+            if isinstance(raw_reg_cmds, list):
+                caller_regression_commands = [
+                    str(item).strip() for item in raw_reg_cmds if str(item).strip()
+                ]
+            elif raw_reg_cmds is not None:
+                raise HillclimbPause(
+                    node_name,
+                    "Invalid state.regression_commands: expected a list of command strings",
+                    route="blocked",
+                    pause_kind="blocked",
+                )
 
         if prior_baseline is not None:
             # Resume/retry on an existing run_id: enforce config_hash parity and preserve rows.
             auth = self._load_authoritative_sqlite_state(run_id, cfg, node_name=node_name)
+            recorded_reg_cmds: list[str] = auth["regression_commands"]
+            if (
+                caller_regression_commands is not None
+                and caller_regression_commands != recorded_reg_cmds
+            ):
+                raise HillclimbPause(
+                    node_name,
+                    "Hillclimb regression_commands disagree with SQLite recorded baseline",
+                    route="blocked",
+                    pause_kind="blocked",
+                )
+            resolved_regression_commands = list(recorded_reg_cmds)
             base_commit: str = auth["base_commit"]
-            handle, baseline = self._ensure_sandbox(run_id, expected_base_commit=base_commit)
+            handle, baseline = self._ensure_sandbox(
+                run_id,
+                expected_base_commit=base_commit,
+                reconcile_to_base=True,
+            )
             if not handle.is_git_worktree:
                 raise HillclimbPause(
                     node_name,
@@ -2371,6 +2420,7 @@ class HillclimbStage:
                     pause_kind="blocked",
                 )
             baseline_metric = measured_base
+            resolved_regression_commands = list(caller_regression_commands or [])
 
             self.store.append_event(
                 run_id=run_id,
@@ -2391,6 +2441,7 @@ class HillclimbStage:
                     "frozen_hashes": dict(frozen_hashes),
                     "frozen_harness_hashes": dict(frozen_hashes),
                     "host_baseline_fingerprints": host_baseline_fingerprints,
+                    "regression_commands": list(resolved_regression_commands),
                 },
             )
             best_metric = baseline_metric
@@ -2401,17 +2452,6 @@ class HillclimbStage:
 
         brief = self._hydrate_model(run_id, state_map, "evidence_brief", EvidenceBrief)
         evidence_block = _format_evidence_block(brief)
-        if regression_commands is not None:
-            resolved_regression_commands = [
-                str(item) for item in regression_commands if str(item).strip()
-            ]
-        else:
-            raw_reg_cmds = state_map.get("regression_commands")
-            resolved_regression_commands = (
-                [str(item) for item in raw_reg_cmds if str(item).strip()]
-                if isinstance(raw_reg_cmds, list)
-                else []
-            )
         sandbox_path_str = str(handle.workspace_path.resolve())
         host_path_str = str(self.workspace_root.resolve())
         worktree_boundary = (
@@ -2602,6 +2642,12 @@ class HillclimbStage:
                             consecutive_non_improving += 1
                             consecutive_errors = 0
                         else:
+                            pre_eval_head = _git_head_sha(handle.workspace_path)
+                            pre_eval_scope_fps = snapshot_host_write_scope(
+                                handle.workspace_path,
+                                cfg.write_scope,
+                                cfg.frozen_harness_paths,
+                            )
                             # Step C: Measure candidate metric safely and re-check anti-tamper.
                             measured, measure_err, _measure_out = self._measure_metric(
                                 sandbox_path=handle.workspace_path,
@@ -2664,6 +2710,12 @@ class HillclimbStage:
                                         forbidden_globs=cfg.frozen_harness_paths,
                                         strict_scope=True,
                                     )
+                                    post_eval_head = _git_head_sha(handle.workspace_path)
+                                    post_eval_scope_fps = snapshot_host_write_scope(
+                                        handle.workspace_path,
+                                        cfg.write_scope,
+                                        cfg.frozen_harness_paths,
+                                    )
                                     if post_gate.rejected:
                                         _git_revert_to_commit(
                                             handle.workspace_path, last_kept_sha
@@ -2673,6 +2725,20 @@ class HillclimbStage:
                                             "Reverted: metric/regression run produced "
                                             "out-of-scope mutations "
                                             f"({post_gate.rejection_message()})"
+                                        )
+                                        consecutive_non_improving += 1
+                                        consecutive_errors += 1
+                                    elif (
+                                        post_eval_head != pre_eval_head
+                                        or post_eval_scope_fps != pre_eval_scope_fps
+                                    ):
+                                        _git_revert_to_commit(
+                                            handle.workspace_path, last_kept_sha
+                                        )
+                                        decision = "error"
+                                        reason = (
+                                            "Reverted: metric/regression run mutated candidate "
+                                            "files inside write_scope"
                                         )
                                         consecutive_non_improving += 1
                                         consecutive_errors += 1
