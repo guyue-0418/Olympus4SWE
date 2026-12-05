@@ -607,7 +607,7 @@ def test_opencode_pstack_craft_e2e_repair_diff_gate_and_budget_guard(
 
 
 # ---------------------------------------------------------------------------
-# 2. pstack_bugfix: require_repro + failing_test_first SHA-256 freeze -> green
+# 2. pstack_bugfix: lean single-session build -> run-proven interrogate -> verify
 # ---------------------------------------------------------------------------
 
 
@@ -633,47 +633,33 @@ def test_opencode_pstack_bugfix_red_test_freeze_to_green_fix(
         },
     )
     orig_test_hash = _sha256(repo / "test_pricing.py")
+    repro_cmd = f"{sys.executable} -m unittest test_pricing.py"
 
-    evidence = EvidenceBrief(
-        summary="pricing.apply_discount adds instead of subtracts discount amount",
-        facts=[EvidenceFact(path="pricing.py", line=2, observation="uses + instead of -")],
-        repro_command=f"{sys.executable} -m unittest test_pricing.py",
-        candidate_files=["pricing.py", "test_pricing.py"],
-    ).model_dump_json()
-    sketch = ArchitectSketch(
-        candidate_shapes=[
-            CandidateShape(
-                name="root_cause_fix",
-                data_flow="apply_discount(price, percent) -> price - (price * percent // 100)",
-                tradeoffs="Minimal direct sign correction",
-            ),
-            CandidateShape(
-                name="float_factor",
-                data_flow="apply_discount(price, percent) -> int(price * (100 - percent) / 100)",
-                tradeoffs="Introduces float rounding divergence",
-            ),
+    finding_review = InterrogateReport(
+        verdict="findings",
+        findings=[
+            InterrogateFinding(
+                severity="important",
+                file_path="pricing.py",
+                claim="apply_discount still fails unit test after incomplete edit",
+                repro_command=repro_cmd,
+            )
         ],
-        chosen_shape="root_cause_fix",
-        rationale="Exact integer subtraction fixes the sign bug at the root cause.",
-        state_owners={"apply_discount": "pricing.py"},
-        write_scope=["pricing.py", "test_pricing.py"],
-        verification_plan=[f"{sys.executable} -m unittest test_pricing.py"],
+        summary="Run-proven failure on test_pricing.py.",
     ).model_dump_json()
     clean_review = InterrogateReport(
         verdict="pass",
         findings=[],
-        summary="Root-cause fix verified with frozen red test turned green.",
+        summary="Root-cause fix verified green.",
     ).model_dump_json()
 
     log_path = _install_fake_opencode(
         tmp_path,
         monkeypatch,
         {
-            "fake/bf_explorer": [{"text": evidence}],
-            "fake/bf_architect": [{"text": sketch}],
             "fake/bf_builder": [
                 {
-                    "text": "Attempt 1 still fails red test.",
+                    "text": "Attempt 1 still fails test.",
                     "writes": {
                         "pricing.py": (
                             "def apply_discount(price: int, percent: int) -> int:\n"
@@ -685,25 +671,13 @@ def test_opencode_pstack_bugfix_red_test_freeze_to_green_fix(
                     "text": "Attempt 2 fixes sign bug.",
                     "writes": {
                         "pricing.py": (
-                            "# cleanup comment\n"
                             "def apply_discount(price: int, percent: int) -> int:\n"
                             "    return price - (price * percent // 100)\n"
                         )
                     },
                 },
             ],
-            "fake/bf_hygiene": [
-                {
-                    "text": "Removed redundant comment.",
-                    "writes": {
-                        "pricing.py": (
-                            "def apply_discount(price: int, percent: int) -> int:\n"
-                            "    return price - (price * percent // 100)\n"
-                        )
-                    },
-                }
-            ],
-            "fake/bf_interrogator": [{"text": clean_review}],
+            "fake/bf_interrogator": [{"text": finding_review}, {"text": clean_review}],
         },
         tag="bugfix",
     )
@@ -724,10 +698,7 @@ def test_opencode_pstack_bugfix_red_test_freeze_to_green_fix(
         apply_to_workspace=True,
         execution_drivers=ExecutionDriversConfig(
             role_drivers={
-                "explorer": "opencode@fake/bf_explorer",
-                "architect": "opencode@fake/bf_architect",
                 "builder": "opencode@fake/bf_builder",
-                "hygiene": "opencode@fake/bf_hygiene",
                 "interrogator": "opencode@fake/bf_interrogator",
             }
         ),
@@ -740,28 +711,19 @@ def test_opencode_pstack_bugfix_red_test_freeze_to_green_fix(
     )
 
     assert result.get("_paused_node") is None
-    assert result["evidence_brief"]["repro_verified"] is True
-    assert result["failing_test_receipt"]["same_surface"] is True
-    assert result["failing_test_receipt"]["red"]["verified"] is True
-    assert result["failing_test_receipt"]["red"]["exit_code"] != 0
-    assert result["failing_test_receipt"]["green"]["verified"] is True
-    assert result["failing_test_receipt"]["green"]["exit_code"] == 0
     assert result["surface_verification"]["passed"] is True
+    assert any(
+        c["command"] == repro_cmd and c["status"] == "pass"
+        for c in result["surface_verification"]["checks"]
+    )
     assert result["applied_paths"] == ["pricing.py"]
     assert _sha256(repo / "test_pricing.py") == orig_test_hash
 
-    events = [ev.event_type for ev in store.list_events(run_id)]
-    assert "craft.red_test_recorded" in events
-    assert "craft.failing_test_still_red" in events
-    assert "craft.failing_test_verified" in events
-
     models_called = [row["model"] for row in _read_invocations(log_path)]
     assert models_called == [
-        "fake/bf_explorer",
-        "fake/bf_architect",
         "fake/bf_builder",
+        "fake/bf_interrogator",
         "fake/bf_builder",
-        "fake/bf_hygiene",
         "fake/bf_interrogator",
     ]
     proc = subprocess.run(

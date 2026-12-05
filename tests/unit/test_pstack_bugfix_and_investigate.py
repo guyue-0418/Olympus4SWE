@@ -17,6 +17,7 @@ from olympus.core.contracts import (
     CandidateShape,
     EvidenceBrief,
     EvidenceFact,
+    InterrogateFinding,
     InterrogateReport,
     RunMode,
     RunStatus,
@@ -179,18 +180,19 @@ def test_pstack_bugfix_and_investigate_manifests_and_skills_validate() -> None:
     assert bugfix_summary.anti_patterns
 
     by_name = {node.name: node for node in bugfix_summary.graph.nodes}
-    assert by_name["explore"].god == "prometheus"
-    assert by_name["architect"].god == "athena"
+    assert list(by_name) == ["build", "interrogate", "verify_surface"]
     assert by_name["build"].god == "hephaestus"
-    assert by_name["hygiene"].god == "hephaestus"
     assert by_name["interrogate"].god == "momus"
     assert by_name["verify_surface"].god == "argus"
-    assert bugfix_def.node("explore") is not None
-    assert bugfix_def.node("explore").params["require_repro"] is True  # type: ignore[union-attr]
     assert bugfix_def.node("build") is not None
-    assert bugfix_def.node("build").params["failing_test_first"] is True  # type: ignore[union-attr]
+    assert bugfix_def.node("build").params["require_sketch"] is False  # type: ignore[union-attr]
+    assert bugfix_def.node("build").params["strict_scope"] is False  # type: ignore[union-attr]
+    assert bugfix_def.node("build").params["failing_test_first"] is False  # type: ignore[union-attr]
     assert bugfix_def.node("interrogate") is not None
-    assert bugfix_def.node("interrogate").max_visits == 3  # type: ignore[union-attr]
+    assert bugfix_def.node("interrogate").max_visits == 2  # type: ignore[union-attr]
+    assert bugfix_def.node("interrogate").params["max_cycles"] == 2  # type: ignore[union-attr]
+    assert bugfix_def.node("verify_surface") is not None
+    assert bugfix_def.node("verify_surface").params["require_commands"] is False  # type: ignore[union-attr]
     for node in bugfix_def.nodes:
         assert load_skill_pack(node.skill_refs).strip()
 
@@ -246,7 +248,7 @@ def test_all_six_builtin_workflows_have_complete_non_overlapping_manifests() -> 
     assert any("known-cause" in s.lower() for s in bugfix.anti_patterns)
 
 
-def test_pstack_bugfix_blocks_when_repro_does_not_fail_on_base_ref(tmp_path: Path) -> None:
+def test_explore_require_repro_blocks_when_repro_does_not_fail_on_base_ref(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     # Base repo test passes (exit 0), so repro_command does not prove a failure on base_ref.
     _init_buggy_repo(repo, with_failing_test=False)
@@ -258,13 +260,6 @@ def test_pstack_bugfix_blocks_when_repro_does_not_fail_on_base_ref(tmp_path: Pat
         workspace_root=repo,
     )
 
-    builder_called = False
-
-    def _never_called(_req: DriverTurnRequest) -> str:
-        nonlocal builder_called
-        builder_called = True
-        return "should not run"
-
     passing_brief = EvidenceBrief(
         summary="Claimed bug without failing reproduction",
         facts=[EvidenceFact(path="pricing.py", line=3, observation="adds discount")],
@@ -273,41 +268,32 @@ def test_pstack_bugfix_blocks_when_repro_does_not_fail_on_base_ref(tmp_path: Pat
         candidate_files=["pricing.py"],
     ).model_dump_json()
 
-    runtime = WorkflowRuntime(
+    stage = CraftStage(
         store=store,
         workspace_root=repo,
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=tmp_path / "sandboxes",
         provider=_mock_provider([passing_brief]),
-        execution_drivers=ExecutionDriversConfig.resolve(
-            stage_driver="auto",
-            worker_driver="scripted",
-            reviewer_driver="auto",
-        ),
-        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_never_called)}),
     )
 
-    result = run_graph(
-        build_graph(load_workflow("pstack_bugfix")),
-        {
-            "run_id": run_id,
-            "raw_input": "Fix pricing discount bug",
-            "base_ref": "HEAD",
-            "_runtime": runtime,
-        },
-    )
+    with pytest.raises(CraftPause, match="did not prove failure") as exc_info:
+        stage.explore_reproduce(
+            run_id=run_id,
+            raw_input="Fix pricing discount bug",
+            base_ref="HEAD",
+            require_repro=True,
+        )
 
-    assert result["_paused_node"] == "explore"
-    assert result["pause_kind"] == "blocked"
-    assert "did not prove failure" in result["_pause_reason"]
-    assert result["evidence_brief"]["repro_verified"] is False
-    assert result["evidence_brief"]["repro_exit_code"] == 0
-    assert result["repro_receipt"]["verified"] is False
-    assert not builder_called
-    assert "architect_sketch" not in result
+    assert exc_info.value.node_name == "explore"
+    assert exc_info.value.state_updates["pause_kind"] == "blocked"
+    assert exc_info.value.state_updates["evidence_brief"]["repro_verified"] is False
+    assert exc_info.value.state_updates["evidence_brief"]["repro_exit_code"] == 0
+    assert exc_info.value.state_updates["repro_receipt"]["verified"] is False
 
 
-def test_pstack_bugfix_blocks_unsafe_repro_command_preserving_allowlist(tmp_path: Path) -> None:
+def test_explore_require_repro_blocks_unsafe_repro_command_preserving_allowlist(
+    tmp_path: Path,
+) -> None:
     repo = tmp_path / "repo"
     _init_buggy_repo(repo, with_failing_test=True)
     store = RunStore(tmp_path / "olympus.sqlite")
@@ -325,7 +311,7 @@ def test_pstack_bugfix_blocks_unsafe_repro_command_preserving_allowlist(tmp_path
         candidate_files=["pricing.py"],
     ).model_dump_json()
 
-    runtime = WorkflowRuntime(
+    stage = CraftStage(
         store=store,
         workspace_root=repo,
         artifacts_root=tmp_path / "artifacts",
@@ -333,14 +319,15 @@ def test_pstack_bugfix_blocks_unsafe_repro_command_preserving_allowlist(tmp_path
         provider=_mock_provider([unsafe_brief]),
     )
 
-    result = run_graph(
-        build_graph(load_workflow("pstack_bugfix")),
-        {"run_id": run_id, "raw_input": "Fix pricing bug", "_runtime": runtime},
-    )
+    with pytest.raises(CraftPause, match="Unsafe repro_command rejected") as exc_info:
+        stage.explore_reproduce(
+            run_id=run_id,
+            raw_input="Fix pricing bug",
+            require_repro=True,
+        )
 
-    assert result["_paused_node"] == "explore"
-    assert result["pause_kind"] == "blocked"
-    assert "Unsafe repro_command rejected" in result["_pause_reason"]
+    assert exc_info.value.node_name == "explore"
+    assert exc_info.value.state_updates["pause_kind"] == "blocked"
     assert not (repo / "pwned.txt").exists()
 
 
@@ -390,12 +377,17 @@ def test_pstack_bugfix_repro_checks_explicit_base_ref(tmp_path: Path) -> None:
     assert out["repro_receipt"]["base_ref"] == buggy_sha
 
 
-def test_pstack_bugfix_e2e_red_test_first_to_green_fix_and_promotion(tmp_path: Path) -> None:
+def test_pstack_bugfix_e2e_lean_single_session_interrogate_fix_and_promotion(
+    tmp_path: Path,
+) -> None:
+    """Lean pstack_bugfix runs single-session build without upfront sketch, fixes run-proven
+    Momus findings, re-verifies those proven commands green, and promotes atomically."""
     repo = tmp_path / "repo"
-    _init_buggy_repo(repo, with_failing_test=True)
+    # Base tests pass initially: lean pstack_bugfix must NOT hard-pause before build.
+    _init_buggy_repo(repo, with_failing_test=False)
     store = RunStore(tmp_path / "olympus.sqlite")
     run_id = store.create_run(
-        title="Fix pricing discount sign",
+        title="Fix pricing discount sign (lean)",
         mode=RunMode.EXECUTION,
         workflow_name="pstack_bugfix",
         workspace_root=repo,
@@ -408,35 +400,44 @@ def test_pstack_bugfix_e2e_red_test_first_to_green_fix_and_promotion(tmp_path: P
         if req.actor == "hephaestus:build":
             build_attempts += 1
             if build_attempts == 1:
-                # First attempt still fails -> build_direct(failing_test_first=True) must retry!
+                # Cycle 1: adds regression test + incomplete fix so Momus catches real failure.
+                (req.workspace_path / "test_pricing.py").write_text(
+                    "import unittest\n"
+                    "import pricing\n\n"
+                    "class TestPricing(unittest.TestCase):\n"
+                    "    def test_zero_discount(self) -> None:\n"
+                    "        self.assertEqual(pricing.apply_discount(100, 0), 100)\n\n"
+                    "    def test_discount_reduces_price(self) -> None:\n"
+                    "        self.assertEqual(pricing.apply_discount(100, 20), 80)\n",
+                    "utf-8",
+                )
                 (req.workspace_path / "pricing.py").write_text(
                     "def apply_discount(price: int, percent: int) -> int:\n"
-                    "    return price + 1\n",
+                    "    return price + 1 if percent else price\n",
                     "utf-8",
                 )
                 return "Attempt 1 (incomplete fix)"
             (req.workspace_path / "pricing.py").write_text(
-                "# obvious comment\n"
                 "def apply_discount(price: int, percent: int) -> int:\n"
                 "    return price - (price * percent // 100)\n",
                 "utf-8",
             )
             return "Fixed sign error at root cause."
-        if req.actor == "hephaestus:hygiene":
-            (req.workspace_path / "pricing.py").write_text(
-                "def apply_discount(price: int, percent: int) -> int:\n"
-                "    return price - (price * percent // 100)\n",
-                "utf-8",
-            )
-            return "Stripped redundant comment."
         raise AssertionError(f"Unexpected actor: {req.actor}")
 
     driver = _ScriptedDriver(_builder_action)
-    evidence_json = EvidenceBrief(
-        summary="pricing.apply_discount adds instead of subtracts discount amount",
-        facts=[EvidenceFact(path="pricing.py", line=3, observation="uses + instead of -")],
-        repro_command=f"{sys.executable} -m unittest test_pricing.py",
-        candidate_files=["pricing.py", "test_pricing.py"],
+    repro_cmd = f"{sys.executable} -m unittest test_pricing.py"
+    finding_review = InterrogateReport(
+        verdict="findings",
+        findings=[
+            InterrogateFinding(
+                severity="important",
+                file_path="pricing.py",
+                claim="apply_discount adds 1 instead of subtracting discount",
+                repro_command=repro_cmd,
+            )
+        ],
+        summary="Run-proven regression in apply_discount.",
     ).model_dump_json()
     clean_review = InterrogateReport(
         verdict="pass",
@@ -449,7 +450,7 @@ def test_pstack_bugfix_e2e_red_test_first_to_green_fix_and_promotion(tmp_path: P
         workspace_root=repo,
         artifacts_root=tmp_path / "artifacts",
         sandbox_root=tmp_path / "sandboxes",
-        provider=_mock_provider([evidence_json, _sample_bug_sketch(), clean_review]),
+        provider=_mock_provider([finding_review, clean_review]),
         apply_to_workspace=True,
         execution_drivers=ExecutionDriversConfig.resolve(
             stage_driver="auto",
@@ -466,19 +467,12 @@ def test_pstack_bugfix_e2e_red_test_first_to_green_fix_and_promotion(tmp_path: P
 
     assert result.get("_paused_node") is None
     assert build_attempts == 2
-    assert result["evidence_brief"]["repro_verified"] is True
-    assert result["failing_test_receipt"]["same_surface"] is True
-    assert result["failing_test_receipt"]["red"]["verified"] is True
-    assert result["failing_test_receipt"]["red"]["exit_code"] != 0
-    assert result["failing_test_receipt"]["green"]["verified"] is True
-    assert result["failing_test_receipt"]["green"]["exit_code"] == 0
     assert result["surface_verification"]["passed"] is True
-    assert result["applied_paths"] == ["pricing.py"]
-
-    events = [ev.event_type for ev in store.list_events(run_id)]
-    assert "craft.red_test_recorded" in events
-    assert "craft.failing_test_still_red" in events
-    assert "craft.failing_test_verified" in events
+    assert any(
+        c["command"] == repro_cmd and c["status"] == "pass"
+        for c in result["surface_verification"]["checks"]
+    )
+    assert set(result["applied_paths"]) == {"pricing.py", "test_pricing.py"}
 
     proc = subprocess.run(
         [sys.executable, "-m", "unittest", "test_pricing.py"],
@@ -1709,3 +1703,197 @@ def test_retained_sandbox_empty_commit_and_same_sha_rebuild_invalidate_red_recei
     assert handle3.reused is False
     assert baseline3.base_commit == baseline1.base_commit
     assert stage._load_persisted(run_id).get("red_test_receipt") is None
+
+
+def test_trusted_bin_dirs_prioritizes_target_env_over_olympus_venv_and_blocks_untrusted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #274: target bins precede Olympus venv; /tmp and workspace stay blocked."""
+    from olympus.stages import craft as craft_mod
+    from olympus.stages import hillclimb as hillclimb_mod
+
+    repo = tmp_path / "repo"
+    sandbox = tmp_path / "sandbox"
+    evil_dir = tmp_path / "evil_bin"
+    repo.mkdir()
+    sandbox.mkdir()
+    evil_dir.mkdir()
+
+    fake_olympus_venv_bin = Path("/opt/olympus-fake-test-venv/bin")
+    monkeypatch.setattr(sys, "executable", str(fake_olympus_venv_bin / "python"))
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join(
+            [
+                str(evil_dir),
+                str(repo),
+                "/usr/local/bin",
+                "/usr/bin",
+                str(fake_olympus_venv_bin),
+            ]
+        ),
+    )
+
+    craft_dirs = craft_mod._trusted_bin_dirs(host_root=repo, sandbox_root=sandbox)
+    hillclimb_dirs = hillclimb_mod._trusted_bin_dirs(host_root=repo, sandbox_root=sandbox)
+
+    for dirs in (craft_dirs, hillclimb_dirs):
+        assert evil_dir not in dirs
+        assert repo not in dirs
+        assert sandbox not in dirs
+        assert Path("/usr/bin") in dirs
+        assert fake_olympus_venv_bin in dirs
+        assert dirs.index(Path("/usr/bin")) < dirs.index(fake_olympus_venv_bin)
+        if Path("/usr/local/bin").is_dir():
+            assert dirs.index(Path("/usr/local/bin")) < dirs.index(fake_olympus_venv_bin)
+
+
+def test_remap_sandbox_pythonpath_replaces_host_root_entries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #274: PYTHONPATH entries under host_root remap to the worktree sandbox."""
+    from olympus.stages import hillclimb as hillclimb_mod
+    from olympus.tools.aci import build_sandbox_env, remap_sandbox_pythonpath
+
+    host = tmp_path / "app"
+    (host / "lib").mkdir(parents=True)
+    sandbox = tmp_path / "sandbox"
+    (sandbox / "lib").mkdir(parents=True)
+    external = tmp_path / "shared_libs"
+    external.mkdir()
+
+    raw_pp = os.pathsep.join([str(host / "lib"), str(host), str(external)])
+    remapped = remap_sandbox_pythonpath(raw_pp, sandbox, host_root=host)
+    parts = remapped.split(os.pathsep)
+
+    assert str(sandbox.resolve()) in parts
+    assert str((sandbox / "lib").resolve()) in parts
+    assert str(external) in parts
+    assert str(host.resolve()) not in parts
+    assert str((host / "lib").resolve()) not in parts
+
+    monkeypatch.setenv("PYTHONPATH", raw_pp)
+    sandbox_env = build_sandbox_env(sandbox, host_root=host, tmp_dir=tmp_path / "stmp")
+    env_parts = sandbox_env["PYTHONPATH"].split(os.pathsep)
+    assert str((sandbox / "lib").resolve()) in env_parts
+    assert str((host / "lib").resolve()) not in env_parts
+
+    hc_env = hillclimb_mod._minimal_sandbox_env(
+        safe_path="/usr/bin",
+        metric_tmp=tmp_path / "htmp",
+        metric_home=tmp_path / "hhome",
+        cwd=sandbox,
+        host_root=host,
+    )
+    hc_parts = hc_env["PYTHONPATH"].split(os.pathsep)
+    assert str((sandbox / "lib").resolve()) in hc_parts
+    assert str((host / "lib").resolve()) not in hc_parts
+
+
+def test_missing_runner_module_rejected_as_proven_failure_and_fails_fast_in_build(
+    tmp_path: Path,
+) -> None:
+    """Issue #274: `No module named pytest` (exit=1) is an env error, not a proven test failure."""
+    for mod in ("pytest", "unittest", "mypy", "ruff"):
+        ok, detail = _is_proven_failure_exit(
+            ["/opt/olympus/venv/bin/python", "-m", mod, "tests/test_x.py"],
+            1,
+            output=f"/opt/olympus/venv/bin/python: No module named {mod}",
+        )
+        assert ok is False
+        assert "runner module unavailable" in detail
+
+    # In build_direct(failing_test_first=True), a runner env error on post-fix check must fail
+    # fast after attempt 1 instead of wasting max_diff_gate_retries worker turns.
+    repo = tmp_path / "repo"
+    _init_buggy_repo(repo, with_failing_test=True)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Fail fast on runner env error",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+    calls = 0
+
+    def _runner(_cmd: str, *, cwd: Path, timeout_s: int = 60) -> tuple[int, str]:
+        nonlocal calls
+        del cwd, timeout_s
+        calls += 1
+        if calls == 1:
+            return 1, "FAILED test_pricing.py::test_discount_reduces_price"
+        return 1, "/opt/olympus/venv/bin/python: No module named pytest"
+
+    worker_turns = 0
+
+    def _worker(req: DriverTurnRequest) -> str:
+        nonlocal worker_turns
+        worker_turns += 1
+        (req.workspace_path / "pricing.py").write_text(
+            "def apply_discount(price: int, percent: int) -> int:\n"
+            "    return price - (price * percent // 100)\n",
+            "utf-8",
+        )
+        return "fixed"
+
+    sketch = ArchitectSketch.model_validate_json(
+        _sample_bug_sketch(verification_plan=[f"{sys.executable} -m pytest -q test_pricing.py"])
+    )
+    stage = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+        command_runner=_runner,
+    )
+    with pytest.raises(CraftPause, match="No module named pytest"):
+        stage.build_direct(
+            run_id=run_id,
+            raw_input="Fix pricing bug",
+            state={"architect_sketch": sketch.model_dump(mode="json")},
+            failing_test_first=True,
+            max_diff_gate_retries=3,
+        )
+    assert worker_turns == 1
+
+
+def test_lean_pstack_bugfix_blocks_empty_diff_and_skips_interrogate_llm(tmp_path: Path) -> None:
+    """Lean pstack_bugfix skips interrogate LLM on empty diff and fails closed in verify."""
+    repo = tmp_path / "repo"
+    _init_buggy_repo(repo, with_failing_test=False)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Empty diff guard",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_bugfix",
+        workspace_root=repo,
+    )
+
+    def _noop_worker(_req: DriverTurnRequest) -> str:
+        return "Made no changes."
+
+    runtime = WorkflowRuntime(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        # Empty provider queue proves interrogate_review did not invoke an LLM turn on empty diff.
+        provider=_mock_provider([]),
+        apply_to_workspace=True,
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_noop_worker)}),
+    )
+
+    result = run_graph(
+        build_graph(load_workflow("pstack_bugfix")),
+        {"run_id": run_id, "raw_input": "Fix discount bug", "_runtime": runtime},
+    )
+
+    assert result["_paused_node"] == "verify_surface"
+    assert result["pause_kind"] == "blocked"
+    assert "workspace_diff" in result["_pause_reason"]

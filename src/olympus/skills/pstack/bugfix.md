@@ -1,5 +1,6 @@
 # pstack: Root-Cause Bugfix Discipline
 
-- Reproduce the defect deterministically on `base_ref` before proposing or writing any fix. Never patch speculatively.
-- Trace the causal chain to the invariant violation and fix the root cause—never mask symptoms with defensive null-guards, broad try/except blocks, or weakened assertions.
-- Lock the defect with a failing test before the fix and confirm the exact same test surface turns green post-fix.
+- Inspect the relevant code and tests first to trace the exact causal chain and invariant violation—never patch speculatively.
+- Reproduce the defect with a minimal failing test or targeted repro inside the worktree before or alongside the fix; if existing tests do not cover the edge case, add a focused regression test.
+- Fix the root cause cleanly and minimally—never mask symptoms with broad try/except blocks, defensive null-guards, or weakened assertions.
+- Run the relevant targeted test suite to verify green and keep the final diff minimal and free of unrelated edits or stray files.

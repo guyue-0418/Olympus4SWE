@@ -71,7 +71,11 @@ from olympus.harness.worktree import (
 from olympus.providers.base import LLMProvider
 from olympus.stages.common import default_artifacts_root
 from olympus.stages.craft import load_skill_pack
-from olympus.tools.aci import WorkspacePolicy
+from olympus.tools.aci import (
+    WorkspacePolicy,
+    remap_sandbox_pythonpath,
+    trusted_system_bin_dirs,
+)
 
 _MAX_EXCERPT_CHARS = 2400
 _TRIVIAL_NOOP_CMD_RE = re.compile(
@@ -520,6 +524,8 @@ def _minimal_sandbox_env(
     safe_path: str,
     metric_tmp: Path,
     metric_home: Path,
+    cwd: Path | None = None,
+    host_root: Path | None = None,
 ) -> dict[str, str]:
     """Build a minimal sanitized subprocess env without leaking host secrets."""
     env: dict[str, str] = {}
@@ -538,6 +544,10 @@ def _minimal_sandbox_env(
     env["RUFF_CACHE_DIR"] = str(metric_tmp / "ruff_cache")
     env["MYPY_CACHE_DIR"] = str(metric_tmp / "mypy_cache")
     env["PYTEST_ADDOPTS"] = f"-o cache_dir={metric_tmp / 'pytest_cache'} -p no:cacheprovider"
+    if cwd is not None:
+        raw_pp = os.environ.get("PYTHONPATH", "")
+        if raw_pp:
+            env["PYTHONPATH"] = remap_sandbox_pythonpath(raw_pp, cwd, host_root=host_root)
     return env
 
 
@@ -545,32 +555,11 @@ def _trusted_bin_dirs(
     *, host_root: Path | None = None, sandbox_root: Path | None = None
 ) -> list[Path]:
     """Return trusted executable directories excluding repo/sandbox/tmp paths."""
-    untrusted: list[Path] = list(_UNTRUSTED_PATH_PREFIXES)
-    for root in (host_root, sandbox_root):
-        if root is not None:
-            untrusted.append(root.resolve())
-    candidates: list[Path] = [
-        Path(sys.executable).parent,
-        Path(sys.executable).resolve().parent,
-        Path("/usr/local/bin"),
-        Path("/usr/bin"),
-        Path("/bin"),
-        Path("/opt/homebrew/bin"),
-        Path.home() / ".local" / "bin",
-        Path.home() / ".cargo" / "bin",
-    ]
-    seen: set[Path] = set()
-    trusted: list[Path] = []
-    for raw_dir in candidates:
-        resolved = raw_dir.resolve(strict=False)
-        if not resolved.is_dir():
-            continue
-        if any(resolved == bad or resolved.is_relative_to(bad) for bad in untrusted):
-            continue
-        if resolved not in seen:
-            seen.add(resolved)
-            trusted.append(resolved)
-    return trusted
+    return trusted_system_bin_dirs(
+        host_root=host_root,
+        sandbox_root=sandbox_root,
+        extra_untrusted=_UNTRUSTED_PATH_PREFIXES,
+    )
 
 
 def _sanitized_path(*, host_root: Path | None = None, sandbox_root: Path | None = None) -> str:
@@ -697,6 +686,8 @@ def _run_argv_command(
         safe_path=safe_path,
         metric_tmp=metric_tmp,
         metric_home=metric_home,
+        cwd=cwd_resolved,
+        host_root=host_root,
     )
 
     cmd: list[str] = list(argv)

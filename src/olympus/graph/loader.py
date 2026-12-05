@@ -834,6 +834,7 @@ def _node_build_direct(state: dict[str, Any], params: Mapping[str, Any]) -> dict
             skill_refs=tuple(params.get("_node_skill_refs") or ()),
             strict_scope=bool(params.get("strict_scope", True)),
             failing_test_first=bool(params.get("failing_test_first", False)),
+            require_sketch=bool(params.get("require_sketch", True)),
             max_diff_gate_retries=int(params.get("max_diff_gate_retries", 2)),
             max_steps=_craft_step_budget(params, runtime, 24, use_worker_steps=True),
         )
@@ -877,6 +878,7 @@ def _node_interrogate_review(
             enable_thermo=bool(params.get("enable_thermo", False)),
             max_cycles=max_cycles,
             max_steps=_craft_step_budget(params, runtime, 6),
+            skip_if_empty_diff=bool(params.get("skip_if_empty_diff", False)),
         )
     except CraftPause as paused:
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
@@ -971,6 +973,7 @@ def _node_verify_surface(state: dict[str, Any], params: Mapping[str, Any]) -> di
             role=str(params.get("_node_role") or "verifier"),
             commands=commands,
             apply_to_workspace=runtime.apply_to_workspace,
+            require_commands=bool(params.get("require_commands", True)),
             timeout_s=int(params.get("timeout_s", 120)),
         )
     except CraftPause as paused:

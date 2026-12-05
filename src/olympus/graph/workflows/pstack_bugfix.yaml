@@ -1,14 +1,15 @@
 name: pstack_bugfix
 description: >-
-  Reproduce-first, failing-test-before-fix bugfix workflow distilled from t3-pstack:
-  deterministically proves failure on base_ref before planning, enforces a red-test-to-green-fix
-  receipt on the same surface inside an isolated worktree, runs diff hygiene and cold-start
-  adversarial interrogation (Momus), and verifies on the real surface (Argus).
+  Lean bugfix workflow distilled from t3-pstack: runs continuous root-cause
+  diagnosis, targeted regression testing, minimal repair, and self-verification
+  inside an isolated git worktree, follows with cold-start run-proven adversarial
+  interrogation (Momus), and finishes with deterministic verification and atomic
+  workspace promotion (Argus).
 family: pstack
 autonomy: autonomous_hard_stops
 applicable_scenarios:
-  - unknown-cause bugs and production regressions requiring deterministic reproduction before editing
-  - non-obvious defects needing failing-test-first proof and post-fix verification on the same surface
+  - unknown-cause bugs and production regressions requiring root-cause repair and regression testing
+  - non-obvious defects needing isolated worktree repair and cold-start run-proven verification
   - bug fixes where speculative patching or defensive-guard masking must be prevented
 anti_patterns:
   - known-cause trivial typo or config patch with an already-identified single-file edit
@@ -17,43 +18,19 @@ anti_patterns:
 stop_after: verify
 topology: evidence_first
 nodes:
-  - name: explore
-    type: explore_reproduce
-    god: prometheus
-    phase: align
-    role: explorer
-    skill_refs:
-      - pstack/explore
-      - pstack/bugfix
-    params:
-      require_repro: true
-  - name: architect
-    type: architect_sketch
-    god: athena
-    phase: design
-    role: architect
-    skill_refs:
-      - pstack/architect
-      - pstack/bugfix
   - name: build
     type: build_direct
     god: hephaestus
     phase: execute
     role: builder
     skill_refs:
-      - pstack/build
       - pstack/bugfix
-    max_visits: 3
+    max_visits: 2
     params:
-      failing_test_first: true
-  - name: hygiene
-    type: hygiene_pass
-    god: hephaestus
-    phase: execute
-    role: hygiene
-    skill_refs:
-      - pstack/hygiene
-    max_visits: 3
+      require_sketch: false
+      strict_scope: false
+      failing_test_first: false
+      max_steps: 48
   - name: interrogate
     type: interrogate_review
     god: momus
@@ -61,11 +38,11 @@ nodes:
     role: interrogator
     skill_refs:
       - pstack/interrogate
-      - pstack/thermo-review
-    max_visits: 3
+    max_visits: 2
     params:
       enable_thermo: false
-      max_cycles: 3
+      max_cycles: 2
+      skip_if_empty_diff: true
   - name: verify_surface
     type: verify_surface
     god: argus
@@ -73,16 +50,12 @@ nodes:
     role: verifier
     skill_refs:
       - pstack/verify
+    params:
+      require_commands: false
 edges:
   - source: START
-    target: explore
-  - source: explore
-    target: architect
-  - source: architect
     target: build
   - source: build
-    target: hygiene
-  - source: hygiene
     target: interrogate
   - source: verify_surface
     target: END

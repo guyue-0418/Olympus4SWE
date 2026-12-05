@@ -5,8 +5,10 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -21,6 +23,169 @@ IGNORED_DIR_NAMES = frozenset(
 SANDBOX_TMP_ENV_VARS = ("TMPDIR", "TEMP", "TMP", "SQLITE_TMPDIR")
 
 _GLOB_CHARS = ("*", "?", "[")
+_UNTRUSTED_BIN_PREFIXES: tuple[Path, ...] = (Path("/tmp"), Path("/var/tmp"))
+_STANDARD_SYSTEM_BINS: tuple[Path, ...] = (
+    Path("/usr/local/bin"),
+    Path("/usr/bin"),
+    Path("/bin"),
+    Path("/opt/homebrew/bin"),
+)
+
+
+def remap_sandbox_pythonpath(
+    existing_pythonpath: str,
+    workspace_root: Path | str,
+    host_root: Path | str | None = None,
+) -> str:
+    """Build a sandbox-bound PYTHONPATH, remapping host_root entries into workspace_root."""
+    ws = Path(workspace_root).resolve()
+    host = Path(host_root).resolve() if host_root is not None else None
+    python_roots: list[str] = []
+    src_dir = ws / "src"
+    if src_dir.is_dir():
+        python_roots.append(str(src_dir))
+    python_roots.append(str(ws))
+    if existing_pythonpath:
+        for raw_entry in existing_pythonpath.split(os.pathsep):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            mapped = entry
+            if host is not None and host != ws:
+                entry_path = Path(entry)
+                if entry_path.is_absolute():
+                    resolved_entry = entry_path.resolve(strict=False)
+                    if resolved_entry == host:
+                        mapped = str(ws)
+                    elif resolved_entry.is_relative_to(host):
+                        mapped = str(ws / resolved_entry.relative_to(host))
+            if mapped and mapped not in python_roots:
+                python_roots.append(mapped)
+    return os.pathsep.join(python_roots)
+
+
+def _is_world_writable_dir(path: Path) -> bool:
+    try:
+        mode = path.stat().st_mode
+    except OSError:
+        return True
+    return bool(mode & stat.S_IWOTH)
+
+
+def trusted_system_bin_dirs(
+    *,
+    host_root: Path | None = None,
+    sandbox_root: Path | None = None,
+    extra_untrusted: Sequence[Path] = (),
+    include_sys_executable: bool = True,
+) -> list[Path]:
+    """Return ordered trusted executable directories, prioritizing target env over Olympus's venv.
+
+    Excludes host workspace, sandbox, temp directories, relative paths, and world-writable dirs.
+    Olympus's own virtualenv (``sys.executable.parent`` when not a standard system bin) is placed
+    LAST so bare ``python`` resolves to the target repository/container interpreter rather than
+    Olympus's runtime venv, while explicit ``sys.executable`` paths remain trusted.
+    """
+    untrusted: list[Path] = [
+        *_UNTRUSTED_BIN_PREFIXES,
+        Path(tempfile.gettempdir()).resolve(),
+        *(p.resolve() for p in extra_untrusted),
+    ]
+    if host_root is not None:
+        untrusted.append(host_root.resolve())
+    if sandbox_root is not None:
+        untrusted.append(sandbox_root.resolve())
+
+    def _is_blocked(raw_dir: Path, resolved_dir: Path) -> bool:
+        return any(
+            raw_dir == bad
+            or raw_dir.is_relative_to(bad)
+            or resolved_dir == bad
+            or resolved_dir.is_relative_to(bad)
+            for bad in untrusted
+        )
+
+    home = Path.home()
+    managed_toolchain_roots: tuple[Path, ...] = (
+        Path("/usr"),
+        Path("/opt"),
+        Path("/nix"),
+        Path("/srv"),
+        Path("/conda"),
+        Path("/pyenv"),
+        home / ".local" / "bin",
+        home / ".cargo" / "bin",
+        home / ".pyenv",
+        home / ".virtualenvs",
+        home / ".conda",
+        home / "miniconda3",
+        home / "anaconda3",
+        home / "miniforge3",
+        home / "mambaforge",
+    )
+
+    sys_exe = Path(sys.executable)
+    standard_set = set(_STANDARD_SYSTEM_BINS) | {
+        d.resolve(strict=False) for d in _STANDARD_SYSTEM_BINS
+    }
+    sys_venv_dirs: list[Path] = []
+    if include_sys_executable:
+        for cand in (sys_exe.parent, sys_exe.resolve().parent):
+            if cand.is_absolute() and cand not in standard_set and cand not in sys_venv_dirs:
+                sys_venv_dirs.append(cand)
+    sys_venv_set = set(sys_venv_dirs) | {d.resolve(strict=False) for d in sys_venv_dirs}
+
+    seen: set[Path] = set()
+    trusted: list[Path] = []
+
+    def _try_add(raw_dir: Path, *, require_existing: bool = True) -> None:
+        if not raw_dir.is_absolute():
+            return
+        resolved_dir = raw_dir.resolve(strict=False)
+        if _is_blocked(raw_dir, resolved_dir):
+            return
+        if require_existing and not resolved_dir.is_dir():
+            return
+        if resolved_dir.is_dir() and _is_world_writable_dir(resolved_dir):
+            return
+        if raw_dir not in seen:
+            seen.add(raw_dir)
+            trusted.append(raw_dir)
+
+    # 1. Target env PATH entries under managed toolchain roots (excluding Olympus venv).
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        raw_dir = Path(entry)
+        if not raw_dir.is_absolute():
+            continue
+        resolved_dir = raw_dir.resolve(strict=False)
+        if raw_dir in sys_venv_set or resolved_dir in sys_venv_set:
+            continue
+        in_managed_root = any(
+            raw_dir == root
+            or raw_dir.is_relative_to(root)
+            or resolved_dir == root
+            or resolved_dir.is_relative_to(root)
+            for root in managed_toolchain_roots
+        )
+        if in_managed_root:
+            _try_add(raw_dir, require_existing=True)
+
+    # 2. Standard system and user toolchain directories.
+    for std_dir in (
+        *_STANDARD_SYSTEM_BINS,
+        home / ".local" / "bin",
+        home / ".cargo" / "bin",
+    ):
+        _try_add(std_dir, require_existing=False)
+
+    # 3. Lowest-priority fallback: Olympus's own runtime venv (keeps explicit sys.executable valid).
+    for venv_dir in sys_venv_dirs:
+        _try_add(venv_dir, require_existing=False)
+
+    return trusted
 
 
 def sandbox_tmp_path(
@@ -73,17 +238,11 @@ def build_sandbox_env(
             env["PATH"] = f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else str(bin_dir)
             break
 
-    python_roots: list[str] = []
-    src_dir = ws / "src"
-    if src_dir.is_dir():
-        python_roots.append(str(src_dir))
-    python_roots.append(str(ws))
-    existing_pp = env.get("PYTHONPATH", "")
-    if existing_pp:
-        for entry in existing_pp.split(os.pathsep):
-            if entry and entry not in python_roots:
-                python_roots.append(entry)
-    env["PYTHONPATH"] = os.pathsep.join(python_roots)
+    env["PYTHONPATH"] = remap_sandbox_pythonpath(
+        env.get("PYTHONPATH", ""),
+        ws,
+        host_root=host,
+    )
     resolved_tmp = Path(tmp_dir).resolve() if tmp_dir is not None else sandbox_tmp_path(ws, host)
     resolved_tmp.mkdir(parents=True, exist_ok=True)
     for name in SANDBOX_TMP_ENV_VARS:
