@@ -641,6 +641,7 @@ class _PiTurn:
         self._max_steps_exceeded = False
         self._budget_steer_steps: set[int] = set()
         self._stdin_closed = False
+        self._stdin_fd_closed = False
         self._steps = 0
         self._last_stop_reason = ""
         self._length_continuations = 0
@@ -709,7 +710,9 @@ class _PiTurn:
             supports_rpc = self._supports_rpc
         if supports_rpc:
             with suppress(Exception):
-                self._write_command({"type": "abort"}, nonblocking=True)
+                self._write_command(
+                    {"type": "abort"}, nonblocking=True, allow_after_cancel=True
+                )
         self._close_stdin(nonblocking=True)
         if threading.current_thread() is self._reader:
             # Never block the stdout pump on its own pipe closing.
@@ -920,14 +923,27 @@ class _PiTurn:
             with suppress(ProcessLookupError, PermissionError):
                 process.send_signal(sig)
 
-    def _write_command(self, command: dict[str, Any], *, nonblocking: bool = False) -> bool:
+    def _write_command(
+        self,
+        command: dict[str, Any],
+        *,
+        nonblocking: bool = False,
+        allow_after_cancel: bool = False,
+    ) -> bool:
         if not self._stdin_lock.acquire(blocking=not nonblocking):
             return False
         try:
             process = self._process
             with self._lock:
                 closed = self._stdin_closed
-            if process is None or process.stdin is None or closed:
+                cancelled = self._cancel_requested
+                budget_exhausted = bool(self._budget_exhausted_reason)
+            if (
+                process is None
+                or process.stdin is None
+                or closed
+                or (not allow_after_cancel and (cancelled or budget_exhausted))
+            ):
                 return False
             if nonblocking:
                 try:
@@ -945,11 +961,25 @@ class _PiTurn:
                 return False
             return True
         finally:
-            self._stdin_lock.release()
+            try:
+                with self._lock:
+                    should_close = self._stdin_closed and not self._stdin_fd_closed
+                if should_close:
+                    self._close_stdin_locked()
+            finally:
+                self._stdin_lock.release()
+            if not nonblocking:
+                with self._lock:
+                    close_missed = self._stdin_closed and not self._stdin_fd_closed
+                if close_missed:
+                    self._close_stdin(nonblocking=False)
 
     def _close_stdin(self, *, nonblocking: bool = False) -> None:
         with self._lock:
             self._stdin_closed = True
+            already_closed = self._stdin_fd_closed
+        if already_closed:
+            return
         if not self._stdin_lock.acquire(blocking=not nonblocking):
             return
         try:
@@ -961,6 +991,9 @@ class _PiTurn:
         process = self._process
         with self._lock:
             self._stdin_closed = True
+            if self._stdin_fd_closed:
+                return
+            self._stdin_fd_closed = True
         if process is not None and process.stdin is not None:
             with suppress(Exception):
                 process.stdin.close()
@@ -1093,6 +1126,13 @@ class _PiTurn:
             }
         )
         if not delivered:
+            with self._lock:
+                if (
+                    not self._cancel_requested
+                    and not self._budget_exhausted_reason
+                    and not self._prompt_error
+                ):
+                    self._prompt_error = "failed to deliver length-continuation prompt to pi"
             self._close_stdin(nonblocking=True)
 
     def _on_tool_start(self, record: dict[str, Any]) -> None:
