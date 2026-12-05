@@ -54,6 +54,8 @@ nodes:
     role: verifier
     skill_refs:
       - pstack/verify
+    params:
+      require_commands: false
 edges:
   - source: START
     target: explore

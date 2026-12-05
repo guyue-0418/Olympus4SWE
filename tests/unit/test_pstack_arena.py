@@ -3910,3 +3910,241 @@ def test_arena_codex_r1_fixes_pytest_s_graft_staging_and_oserror_fail_closed(
         encoding="utf-8"
     ) == winner_code
     assert not (sandbox_root / f"{run_io_err}-arena-graft").exists()
+
+
+def test_arena_parse_model_json_recovers_object_after_stray_array() -> None:
+    """Issue #297: stray JSON array tokens like `[-1]` in prose must not break ArenaRubric parse."""
+    from pydantic import ValidationError
+
+    from olympus.stages.arena import _parse_arena_model_json
+
+    rubric_json = _sample_rubric().model_dump_json()
+    mixed_output = (
+        "Checking default axis values such as [-1] before emitting rubric.\n\n"
+        f"{rubric_json}\n"
+    )
+    parsed = _parse_arena_model_json(mixed_output, ArenaRubric)
+    assert [c.criterion_id for c in parsed.criteria] == ["correctness", "simplicity", "clarity"]
+
+    with pytest.raises(ValidationError):
+        _parse_arena_model_json("Only a stray list [-1] with no rubric object.", ArenaRubric)
+
+
+def test_arena_degraded_verification_non_blocking_blind_judge_graft_and_promote(
+    tmp_path: Path,
+) -> None:
+    """Issue #297: under strict_scope=False, when all candidates pass DiffGate with real diffs
+    but none exits 0 on rubric.verification_plan, Blind Judge still runs and verify_surface
+    promotes the best candidate; graft can upgrade to verified or fall back on fatal crash;
+    strict_scope=True remains fail-closed.
+    """
+    # Sub-case A: full graph E2E with both candidates failing rubric verification -> Blind Judge
+    # selects cand_1 and verify_surface(require_commands=False) promotes cand_1 to workspace.
+    repo_a = tmp_path / "repo_a"
+    _init_demo_repo(repo_a)
+    store = RunStore(tmp_path / "olympus.db")
+    run_a = store.create_run(
+        title="Arena degraded verification graph promote",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    judge_prompts: list[str] = []
+
+    def worker_both_fail_verif(req: DriverTurnRequest) -> str:
+        if req.actor == "hephaestus:cand_1":
+            (req.workspace_path / "calc.py").write_text(
+                "def compute(x: int, y: int) -> int:\n    return x + y + 1\n",
+                encoding="utf-8",
+            )
+        elif req.actor == "hephaestus:cand_2":
+            (req.workspace_path / "calc.py").write_text(
+                "def compute(x: int, y: int) -> int:\n    return x - y\n",
+                encoding="utf-8",
+            )
+        return "ok"
+
+    def judge_degraded(req: DriverTurnRequest) -> str:
+        judge_prompts.append(req.user_prompt)
+        return ArenaVerdict(
+            winner_id="cand_1",
+            scores={
+                "cand_1": {"correctness": 7.5, "simplicity": 9.0, "clarity": 9.0},
+                "cand_2": {"correctness": 3.0, "simplicity": 8.0, "clarity": 8.0},
+            },
+            convergence_mode="single_winner",
+            rationale="cand_1 is closest to spec under degraded verification.",
+        ).model_dump_json()
+
+    artifacts_a = tmp_path / "artifacts_a"
+    runtime_a = WorkflowRuntime(
+        store=store,
+        workspace_root=repo_a,
+        artifacts_root=artifacts_a,
+        sandbox_root=tmp_path / "sandboxes_a",
+        provider=MockLLMProvider([]),
+        apply_to_workspace=True,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"explorer": "explorer", "architect": "architect"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "explorer": _ScriptedDriver(
+                    "explorer", lambda _r: _sample_evidence().model_dump_json()
+                ),
+                "architect": _ScriptedDriver(
+                    "architect", lambda _r: _sample_rubric().model_dump_json()
+                ),
+                "worker": _ScriptedDriver("worker", worker_both_fail_verif),
+                "judge": _ScriptedDriver("judge", judge_degraded),
+            }
+        ),
+    )
+    final_a = run_graph(
+        build_graph(load_workflow("pstack_arena")),
+        {"run_id": run_a, "raw_input": "Fix calc.compute.", "_runtime": runtime_a},
+    )
+    assert final_a["route"] == "pass"
+    assert final_a["arena_verdict"]["winner_id"] == "cand_1"
+    assert final_a["architect_sketch"] is None
+    assert final_a["applied_paths"] == ["calc.py"]
+    assert "return x + y + 1" in (repo_a / "calc.py").read_text(encoding="utf-8")
+    assert judge_prompts and "rubric verification_plan degraded" in judge_prompts[0]
+    summary_a = json.loads((artifacts_a / run_a / "arena" / "summary.json").read_text("utf-8"))
+    assert summary_a["verification_degraded"] is True
+
+    # Sub-case B: degraded graft causing fatal syntax/collection crash (exit=2) falls back to
+    # winner, while degraded graft fixing verification (exit=0) clears verification_degraded.
+    for mode in ("fatal_crash", "fixes_tests"):
+        repo_m = tmp_path / f"repo_{mode}"
+        _init_demo_repo(repo_m)
+        run_m = store.create_run(
+            title=f"Arena degraded graft {mode}",
+            mode=RunMode.EXECUTION,
+            workflow_name="pstack_arena",
+        )
+
+        def _make_worker(m: str) -> Any:
+            def _w(req: DriverTurnRequest) -> str:
+                if req.actor == "hephaestus:arena_graft":
+                    if m == "fatal_crash":
+                        (req.workspace_path / "calc.py").write_text(
+                            "def compute(x: int, y: int) -> int:\n    return (\n",
+                            encoding="utf-8",
+                        )
+                    else:
+                        (req.workspace_path / "calc.py").write_text(
+                            "def compute(x: int, y: int) -> int:\n    return x + y\n",
+                            encoding="utf-8",
+                        )
+                    return "grafted"
+                (req.workspace_path / "calc.py").write_text(
+                    "def compute(x: int, y: int) -> int:\n    return x + y + 1\n",
+                    encoding="utf-8",
+                )
+                return "cand"
+
+            return _w
+
+        def _fake_cmd(cmd: str, cwd: Path, timeout_s: int) -> tuple[int, str]:
+            del cmd, timeout_s
+            text = (cwd / "calc.py").read_text(encoding="utf-8")
+            if "return (" in text:
+                return 2, "SyntaxError"
+            if "return x + y\n" in text:
+                return 0, "Ran 1 test OK"
+            return 1, "AssertionError: 6 != 5"
+
+        def _judge_graft(req: DriverTurnRequest) -> str:
+            del req
+            return ArenaVerdict(
+                winner_id="cand_1",
+                scores={
+                    "cand_1": {"correctness": 7.5, "simplicity": 9.0, "clarity": 9.0},
+                    "cand_2": {"correctness": 7.0, "simplicity": 8.0, "clarity": 8.5},
+                },
+                graft_items=[
+                    ArenaGraftItem(
+                        source_candidate_id="cand_2",
+                        idea="Remove off-by-one +1.",
+                        target_files=["calc.py"],
+                    )
+                ],
+                convergence_mode="winner_plus_graft",
+                rationale="Graft fix from cand_2.",
+            ).model_dump_json()
+
+        sb_m = tmp_path / f"sandboxes_{mode}"
+        art_m = tmp_path / f"artifacts_{mode}"
+        stage_m = ArenaStage(
+            store=store,
+            workspace_root=repo_m,
+            provider=MockLLMProvider([]),
+            artifacts_root=art_m,
+            sandbox_root=sb_m,
+            execution_drivers=ExecutionDriversConfig.resolve(
+                stage_driver="auto",
+                worker_driver="worker",
+                reviewer_driver="judge",
+            ),
+            driver_registry=DriverRegistry(
+                {
+                    "worker": _ScriptedDriver("worker", _make_worker(mode)),
+                    "judge": _ScriptedDriver("judge", _judge_graft),
+                }
+            ),
+            command_runner=_fake_cmd,
+        )
+        out_m = stage_m.arena_race(
+            run_id=run_m,
+            raw_input="Fix calc.compute.",
+            state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+            strict_scope=False,
+        )
+        assert out_m["route"] == "pass"
+        summary_m = json.loads((art_m / run_m / "arena" / "summary.json").read_text("utf-8"))
+        craft_code = (sb_m / f"{run_m}-craft" / "calc.py").read_text(encoding="utf-8")
+        if mode == "fatal_crash":
+            assert summary_m["verification_degraded"] is True
+            assert out_m["architect_sketch"] is None
+            assert "return x + y + 1" in craft_code
+        else:
+            assert summary_m["verification_degraded"] is False
+            assert out_m["architect_sketch"] is not None
+            assert "return x + y\n" in craft_code
+
+    # Sub-case C: strict_scope=True still fails closed when zero candidates pass verification.
+    repo_strict = tmp_path / "repo_strict"
+    _init_demo_repo(repo_strict)
+    run_strict = store.create_run(
+        title="Arena strict verification fail-closed",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    stage_strict = ArenaStage(
+        store=store,
+        workspace_root=repo_strict,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "artifacts_strict",
+        sandbox_root=tmp_path / "sandboxes_strict",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "worker": _ScriptedDriver("worker", worker_both_fail_verif),
+                "judge": _ScriptedDriver("judge", judge_degraded),
+            }
+        ),
+    )
+    with pytest.raises(CraftPause, match="No eligible arena candidates passed DiffGate"):
+        stage_strict.arena_race(
+            run_id=run_strict,
+            raw_input="Fix calc.compute.",
+            state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+            strict_scope=True,
+        )
