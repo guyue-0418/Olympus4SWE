@@ -31,6 +31,7 @@ import tempfile
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -38,6 +39,8 @@ from uuid import uuid4
 from pydantic import BaseModel, ValidationError
 
 from olympus.core.contracts import (
+    BudgetLedger,
+    BudgetPolicy,
     EvidenceBrief,
     HillclimbConfig,
     HillclimbIterationRow,
@@ -543,11 +546,15 @@ def _minimal_sandbox_env(
     env["RUFF_NO_CACHE"] = "1"
     env["RUFF_CACHE_DIR"] = str(metric_tmp / "ruff_cache")
     env["MYPY_CACHE_DIR"] = str(metric_tmp / "mypy_cache")
+    env["UV_CACHE_DIR"] = str(metric_tmp / "uv_cache")
+    env["PIP_CACHE_DIR"] = str(metric_tmp / "pip_cache")
     env["PYTEST_ADDOPTS"] = f"-o cache_dir={metric_tmp / 'pytest_cache'} -p no:cacheprovider"
     if cwd is not None:
-        raw_pp = os.environ.get("PYTHONPATH", "")
-        if raw_pp:
-            env["PYTHONPATH"] = remap_sandbox_pythonpath(raw_pp, cwd, host_root=host_root)
+        env["PYTHONPATH"] = remap_sandbox_pythonpath(
+            os.environ.get("PYTHONPATH", ""),
+            cwd,
+            host_root=host_root,
+        )
     return env
 
 
@@ -782,13 +789,50 @@ def _git_head_sha(cwd: Path) -> str:
 
 
 def _git_has_changes(cwd: Path, *, include_ignored: bool = False) -> bool:
-    args = ["status", "--porcelain", "--untracked-files=all"]
+    args = [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+        "--ignore-submodules=dirty",
+    ]
     if include_ignored:
         args.append("--ignored")
     proc = _run_git(cwd, *args)
     if proc.returncode != 0:
         raise RuntimeError(f"git status failed: {proc.stderr.strip()}")
     return bool(proc.stdout.strip())
+
+
+def _git_diff_stat(
+    cwd: Path,
+    base_commit: str,
+    head_sha: str,
+    *,
+    max_lines: int = 20,
+    max_chars: int = 1200,
+) -> str:
+    """Return a bounded ``git diff --stat`` summary from ``base_commit`` to ``head_sha``."""
+    if not base_commit or not head_sha or base_commit == head_sha:
+        return ""
+    proc = _run_git(
+        cwd,
+        "diff",
+        "--stat",
+        "--ignore-submodules=dirty",
+        f"{base_commit}..{head_sha}",
+    )
+    if proc.returncode != 0:
+        return ""
+    raw_lines = [line.rstrip() for line in proc.stdout.splitlines() if line.strip()]
+    if not raw_lines:
+        return ""
+    if len(raw_lines) > max_lines:
+        omitted = len(raw_lines) - max_lines
+        raw_lines = [*raw_lines[: max_lines - 1], f"... ({omitted} more files)", raw_lines[-1]]
+    rendered = "\n".join(raw_lines)
+    if len(rendered) > max_chars:
+        return rendered[: max_chars - 3].rstrip() + "..."
+    return rendered
 
 
 def _host_path_fingerprint(path: Path) -> str | None:
@@ -952,8 +996,19 @@ def _sha256_file_checked(workspace_root: Path, rel: str) -> str:
         cur = cur / part
         if cur.is_symlink():
             raise ValueError(f"Frozen harness path must not traverse or be a symlink: {rel!r}")
-    if not candidate.is_file():
+    try:
+        info = os.lstat(candidate)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Frozen harness path missing or not a regular file: {rel!r}"
+        ) from exc
+    if not stat.S_ISREG(info.st_mode):
         raise FileNotFoundError(f"Frozen harness path missing or not a regular file: {rel!r}")
+    if info.st_nlink > 1:
+        raise ValueError(
+            f"Frozen harness path must not have hardlink aliases (st_nlink={info.st_nlink}): "
+            f"{rel!r}"
+        )
     resolved = candidate.resolve()
     if resolved == ws_resolved or not resolved.is_relative_to(ws_resolved):
         raise ValueError(f"Frozen harness path escapes workspace root: {rel!r}")
@@ -1043,6 +1098,173 @@ def _extract_hypothesis(final_text: str, iteration: int) -> str:
         if cleaned:
             return cleaned[:240]
     return f"Iteration {iteration} optimization hypothesis"
+
+
+def _normalize_max_steps(max_steps: int | None) -> int | None:
+    if max_steps is None:
+        return None
+    parsed = int(max_steps)
+    return None if parsed <= 0 else parsed
+
+
+def _compact_single_line(text: str, max_chars: int = 160) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 3)].rstrip() + "..."
+
+
+def _format_evidence_block(brief: EvidenceBrief | None) -> str:
+    """Format a bounded high-signal exploration handoff block from ``EvidenceBrief``."""
+    if brief is None:
+        return ""
+    lines: list[str] = [
+        "Exploration evidence:",
+        f"- Summary: {_compact_single_line(brief.summary, 600)}",
+    ]
+    if brief.candidate_files:
+        shown_files = list(brief.candidate_files[:10])
+        suffix = (
+            f" (+{len(brief.candidate_files) - 10} more)"
+            if len(brief.candidate_files) > 10
+            else ""
+        )
+        lines.append(f"- Candidate files: {', '.join(shown_files)}{suffix}")
+    if brief.repro_command:
+        verified_tag = "verified" if brief.repro_verified else "unverified"
+        lines.append(
+            f"- Repro command ({verified_tag}): {_compact_single_line(brief.repro_command, 200)}"
+        )
+    if brief.facts:
+        lines.append("- Key facts:")
+        for fact in brief.facts[:6]:
+            loc = f"{fact.path}:{fact.line}" if fact.line is not None else fact.path
+            lines.append(f"  * {loc}: {_compact_single_line(fact.observation, 180)}")
+    if brief.assumptions:
+        lines.append("- Assumptions / open risks:")
+        for assumption in brief.assumptions[:4]:
+            lines.append(f"  * {_compact_single_line(assumption, 180)}")
+    return "\n" + "\n".join(lines) + "\n"
+
+
+def _format_iteration_history(
+    rows: Sequence[HillclimbIterationRow],
+    *,
+    baseline_metric: float,
+    best_metric: float,
+    direction: Literal["minimize", "maximize"],
+    recent_window: int = 8,
+    max_kept_listed: int = 10,
+    max_reason_chars: int = 160,
+) -> str:
+    """Format a bounded anti-snowball history summary for fresh-context iterations."""
+    if not rows:
+        return "(none yet)"
+
+    kept_rows = [row for row in rows if row.decision == "keep"]
+    reverted_count = sum(1 for row in rows if row.decision == "revert")
+    error_count = sum(1 for row in rows if row.decision == "error")
+    tamper_count = sum(1 for row in rows if row.decision == "rejected_tamper")
+
+    delta = best_metric - baseline_metric
+    if baseline_metric != 0:
+        pct = (delta / abs(baseline_metric)) * 100.0
+        delta_str = f"delta={delta:+g}, {pct:+.1f}%"
+    else:
+        delta_str = f"delta={delta:+g}"
+
+    sections: list[str] = [
+        f"Scoreboard ({direction}): {len(rows)} attempt(s) | "
+        f"kept={len(kept_rows)}, reverted={reverted_count}, "
+        f"error={error_count}, tamper={tamper_count} | "
+        f"metric {baseline_metric:g} -> {best_metric:g} ({delta_str})"
+    ]
+
+    if kept_rows:
+        kept_lines: list[str] = ["Kept milestones already in HEAD:"]
+        if len(kept_rows) > max_kept_listed:
+            omitted_kept = len(kept_rows) - max_kept_listed
+            kept_lines.append(f"  ({omitted_kept} earlier kept milestone(s) folded)")
+        for row in kept_rows[-max_kept_listed:]:
+            kept_lines.append(
+                f"  - iter {row.iteration}: {row.metric_before:g} -> {row.metric_after:g} | "
+                f"{_compact_single_line(row.hypothesis, 140)}"
+            )
+        sections.append("\n".join(kept_lines))
+
+    earlier_rows = list(rows[:-recent_window]) if len(rows) > recent_window else []
+    recent_rows = list(rows[-recent_window:])
+
+    earlier_non_kept = [row for row in earlier_rows if row.decision != "keep"]
+    if earlier_non_kept:
+        sample_hyps: list[str] = []
+        seen_hyps: set[str] = set()
+        for row in earlier_non_kept:
+            short = _compact_single_line(row.hypothesis, 80)
+            if short not in seen_hyps:
+                seen_hyps.add(short)
+                sample_hyps.append(short)
+            if len(sample_hyps) >= 5:
+                break
+        rollup = (
+            f"Earlier non-kept attempts folded (iters {earlier_rows[0].iteration}.."
+            f"{earlier_rows[-1].iteration}, {len(earlier_non_kept)} non-kept): "
+            + "; ".join(sample_hyps)
+        )
+        sections.append(rollup)
+
+    recent_lines: list[str] = [f"Recent attempts (last {len(recent_rows)}):"]
+    for row in recent_rows:
+        after_txt = "n/a" if row.metric_after is None else f"{row.metric_after:g}"
+        hyp_txt = _compact_single_line(row.hypothesis, 140)
+        reason_txt = _compact_single_line(row.reason, max_reason_chars)
+        recent_lines.append(
+            f"  - iter {row.iteration}: [{row.decision}] "
+            f"{row.metric_before:g} -> {after_txt} | {hyp_txt} ({reason_txt})"
+        )
+    sections.append("\n".join(recent_lines))
+    return "\n\n".join(sections)
+
+
+def _format_stall_guidance(
+    rows: Sequence[HillclimbIterationRow],
+    *,
+    consecutive_non_improving: int,
+    consecutive_errors: int,
+    plateau_patience: int,
+) -> str:
+    """Return a targeted pivot directive when iterations stall or repeatedly error."""
+    if consecutive_non_improving <= 0:
+        return ""
+    pivot_threshold = min(2, max(1, plateau_patience - 1))
+    if consecutive_non_improving < pivot_threshold:
+        return ""
+    recent_failed = [row for row in rows[-4:] if row.decision != "keep"]
+    failed_lines = "\n".join(
+        f"  - iter {row.iteration} [{row.decision}]: "
+        f"{_compact_single_line(row.hypothesis, 120)} "
+        f"({_compact_single_line(row.reason, 120)})"
+        for row in recent_failed
+    )
+    if consecutive_errors >= pivot_threshold:
+        return (
+            f"\nError recovery signal ({consecutive_errors} consecutive error iteration(s), "
+            f"stop threshold={plateau_patience}):\n"
+            "Recent iterations failed execution, scope, or metric checks:\n"
+            f"{failed_lines}\n"
+            "Inspect the failure cause first, keep edits strictly inside write_scope, and "
+            "verify your change runs cleanly against the metric command before finishing.\n"
+        )
+    return (
+        f"\nStall / pivot signal ({consecutive_non_improving}/{plateau_patience} consecutive "
+        "non-improving iteration(s)):\n"
+        "Recent hypotheses did not beat the incumbent:\n"
+        f"{failed_lines}\n"
+        "Do NOT repeat or micro-tweak these reverted ideas. Pivot to a structurally distinct "
+        "optimization lever (e.g., algorithmic complexity, data layout, eliminating redundant "
+        "work/allocations, or combining near-miss insights), or simplify while preserving "
+        "correctness.\n"
+    )
 
 
 def _atomic_replace_from_src(src: Path, dst: Path) -> None:
@@ -1249,6 +1471,18 @@ class HillclimbStage:
         driver, ext_model = registry.resolve_external(resolved_spec)
         return driver, ext_model, resolved_spec
 
+    def _has_remaining_budget(self, run_id: str) -> bool:
+        """Return True when the run ledger still permits reserving one more LLM call."""
+        try:
+            snap = self.store.get_run(run_id)
+        except Exception:  # noqa: BLE001
+            return True
+        ledger = snap.get("budget_ledger")
+        policy = snap.get("budget_policy")
+        if isinstance(ledger, BudgetLedger) and isinstance(policy, BudgetPolicy):
+            return ledger.can_reserve(policy)
+        return True
+
     def _run_worker_turn(
         self,
         *,
@@ -1261,7 +1495,7 @@ class HillclimbStage:
         forbidden_globs: Sequence[str],
         system_prompt: str,
         user_prompt: str,
-        max_steps: int,
+        max_steps: int | None,
         trace_name: str,
     ) -> tuple[TurnOutcome, str]:
         active_driver, driver_model, resolved_spec = self._resolve_role_driver(
@@ -1281,21 +1515,40 @@ class HillclimbStage:
             strict_scope=True,
             write_scope=list(write_scope),
             forbidden_globs=list(forbidden_globs),
-            max_steps=max_steps,
+            max_steps=_normalize_max_steps(max_steps),
             trace_path=trace_path,
             model=driver_model,
         )
         outcome = active_driver.run_turn(request, on_handle=self.on_driver_handle)
         return outcome, resolved_spec
 
-    def _ensure_sandbox(self, run_id: str) -> tuple[SandboxHandle, SandboxBaseline]:
+    def _ensure_sandbox(
+        self,
+        run_id: str,
+        *,
+        expected_base_commit: str | None = None,
+    ) -> tuple[SandboxHandle, SandboxBaseline]:
         handle = create_sandbox(
             self.workspace_root,
             label=f"{run_id}-craft",
             reuse=True,
             sandbox_root=self.sandbox_root,
         )
-        baseline = load_sandbox_baseline(handle)
+        baseline = load_sandbox_baseline(handle) if handle.reused else None
+        if handle.is_git_worktree:
+            if expected_base_commit is not None:
+                if handle.base_commit != expected_base_commit:
+                    handle = replace(handle, base_commit=expected_base_commit)
+                if baseline is not None and baseline.base_commit != expected_base_commit:
+                    baseline = replace(baseline, base_commit=expected_base_commit)
+            else:
+                head_proc = _run_git(handle.workspace_path, "rev-parse", "HEAD")
+                actual_head = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+                if actual_head:
+                    if handle.base_commit != actual_head:
+                        handle = replace(handle, base_commit=actual_head)
+                    if baseline is not None and baseline.base_commit != actual_head:
+                        baseline = None
         if baseline is None:
             baseline = snapshot_sandbox_state(handle)
             save_sandbox_baseline(handle, baseline)
@@ -1367,6 +1620,52 @@ class HillclimbStage:
         if parse_err is not None or value is None:
             return None, f"{parse_err} (output={tail!r})", excerpt
         return value, None, excerpt
+
+    def _run_regression_gate(
+        self,
+        *,
+        sandbox_path: Path,
+        config: HillclimbConfig,
+        frozen_hashes: Mapping[str, str],
+        commands: Sequence[str],
+        metric_before: float,
+        measured: float,
+        timeout_s: int,
+        node_name: str,
+    ) -> tuple[Literal["keep", "revert", "rejected_tamper", "error"] | None, str]:
+        """Run optional regression commands inside the frozen sandbox before keeping a win."""
+        if not commands:
+            return None, ""
+        ro_files = _frozen_ro_files(sandbox_path, config.frozen_harness_paths)
+        for reg_cmd in commands:
+            reg_code, reg_raw, reg_issue = self._run_safe_command(
+                reg_cmd,
+                sandbox_path=sandbox_path,
+                timeout_s=timeout_s,
+                node_name=node_name,
+                read_only_files=ro_files,
+            )
+            reg_tamper = detect_frozen_harness_tamper(sandbox_path, frozen_hashes)
+            if reg_tamper:
+                return (
+                    "rejected_tamper",
+                    "Rejected and reverted: frozen harness modified during regression check "
+                    f"({', '.join(reg_tamper)})",
+                )
+            reg_tail = _compact_single_line(_trim_output(reg_raw)[-300:], 240)
+            if reg_issue is not None or reg_code is None:
+                return (
+                    "error",
+                    f"Reverted: regression check failed to run ({reg_cmd}): "
+                    f"{reg_issue or reg_tail}",
+                )
+            if reg_code != 0:
+                return (
+                    "revert",
+                    f"Reverted: metric improved ({metric_before:g} -> {measured:g}) but "
+                    f"regression check exited {reg_code} ({reg_cmd}): {reg_tail}",
+                )
+        return None, ""
 
     def _has_verified_argus_record(
         self,
@@ -1757,7 +2056,10 @@ class HillclimbStage:
             node_name=node_name,
         )
         auth = self._load_authoritative_sqlite_state(run_id, cfg, node_name=node_name)
-        handle, baseline = self._ensure_sandbox(run_id)
+        handle, baseline = self._ensure_sandbox(
+            run_id,
+            expected_base_commit=auth["base_commit"],
+        )
         applied_paths = self._promote_sandbox_to_workspace(
             handle,
             baseline,
@@ -1915,16 +2217,23 @@ class HillclimbStage:
             )
         baseline_metric = float(raw_base_metric)
         best_metric = baseline_metric
-        expected_commit_sha = raw_base_commit.strip()
+        base_commit = raw_base_commit.strip()
+        expected_commit_sha = base_commit
         consecutive_non_improving = 0
+        consecutive_errors = 0
         for row in sqlite_rows:
             if row.decision == "keep":
                 assert row.metric_after is not None and row.commit_sha is not None
                 best_metric = row.metric_after
                 expected_commit_sha = row.commit_sha
                 consecutive_non_improving = 0
+                consecutive_errors = 0
+            elif row.decision == "error":
+                consecutive_non_improving += 1
+                consecutive_errors += 1
             else:
                 consecutive_non_improving += 1
+                consecutive_errors = 0
         raw_host_fps = baseline_payload.get("host_baseline_fingerprints")
         host_baseline_fingerprints: dict[str, str | None] | None = (
             {str(k): (None if v is None else str(v)) for k, v in raw_host_fps.items()}
@@ -1937,8 +2246,10 @@ class HillclimbStage:
             "frozen_hashes": frozen_hashes,
             "baseline_metric": baseline_metric,
             "best_metric": best_metric,
+            "base_commit": base_commit,
             "expected_commit_sha": expected_commit_sha,
             "consecutive_non_improving": consecutive_non_improving,
+            "consecutive_errors": consecutive_errors,
             "host_baseline_fingerprints": host_baseline_fingerprints,
         }
 
@@ -1954,8 +2265,9 @@ class HillclimbStage:
         node_name: str = "hillclimb",
         role: str = "builder",
         skill_refs: Sequence[str] = ("pstack/hillclimb",),
-        max_steps: int = 16,
+        max_steps: int | None = None,
         metric_timeout_s: int = 60,
+        regression_commands: Sequence[str] | None = None,
         apply_to_workspace: bool = False,
     ) -> dict[str, Any]:
         """Run the deterministic frozen-harness keep/revert optimization loop."""
@@ -1966,27 +2278,30 @@ class HillclimbStage:
             explicit_config=config,
             node_name=node_name,
         )
-        handle, baseline = self._ensure_sandbox(run_id)
-        if not handle.is_git_worktree:
-            raise HillclimbPause(
-                node_name,
-                "hillclimb_loop requires a git worktree sandbox for deterministic keep/revert",
-                route="blocked",
-                pause_kind="blocked",
-            )
 
         prior_baseline, prior_rows = self._load_sqlite_history(run_id)
         rows: list[HillclimbIterationRow] = list(prior_rows)
         consecutive_non_improving = 0
+        consecutive_errors = 0
 
         if prior_baseline is not None:
             # Resume/retry on an existing run_id: enforce config_hash parity and preserve rows.
             auth = self._load_authoritative_sqlite_state(run_id, cfg, node_name=node_name)
+            base_commit: str = auth["base_commit"]
+            handle, baseline = self._ensure_sandbox(run_id, expected_base_commit=base_commit)
+            if not handle.is_git_worktree:
+                raise HillclimbPause(
+                    node_name,
+                    "hillclimb_loop requires a git worktree sandbox for deterministic keep/revert",
+                    route="blocked",
+                    pause_kind="blocked",
+                )
             frozen_hashes = auth["frozen_hashes"]
             baseline_metric = auth["baseline_metric"]
             best_metric = auth["best_metric"]
             last_kept_sha = auth["expected_commit_sha"]
             consecutive_non_improving = auth["consecutive_non_improving"]
+            consecutive_errors = auth["consecutive_errors"]
             # Reconcile worktree cleanly back to last_kept_sha before resuming.
             if (
                 _git_head_sha(handle.workspace_path) != last_kept_sha
@@ -2003,6 +2318,14 @@ class HillclimbStage:
                     pause_kind="blocked",
                 )
         else:
+            handle, baseline = self._ensure_sandbox(run_id)
+            if not handle.is_git_worktree:
+                raise HillclimbPause(
+                    node_name,
+                    "hillclimb_loop requires a git worktree sandbox for deterministic keep/revert",
+                    route="blocked",
+                    pause_kind="blocked",
+                )
             # 1. Freeze harness SHA-256 fingerprints BEFORE iteration 1.
             try:
                 frozen_hashes = snapshot_frozen_harness(
@@ -2016,7 +2339,8 @@ class HillclimbStage:
                     pause_kind="blocked",
                 ) from exc
 
-            last_kept_sha = _git_head_sha(handle.workspace_path)
+            base_commit = _git_head_sha(handle.workspace_path)
+            last_kept_sha = base_commit
             # Snapshot exact host write_scope modes+hashes BEFORE baseline metric execution so
             # local host chmod/edits during baseline measurement are caught on promotion.
             host_baseline_fingerprints = snapshot_host_write_scope(
@@ -2076,16 +2400,33 @@ class HillclimbStage:
         ] = "max_iterations"
 
         brief = self._hydrate_model(run_id, state_map, "evidence_brief", EvidenceBrief)
-        evidence_block = (
-            f"\nExploration evidence summary:\n{brief.summary}\n"
-            if brief is not None
-            else ""
+        evidence_block = _format_evidence_block(brief)
+        if regression_commands is not None:
+            resolved_regression_commands = [
+                str(item) for item in regression_commands if str(item).strip()
+            ]
+        else:
+            raw_reg_cmds = state_map.get("regression_commands")
+            resolved_regression_commands = (
+                [str(item) for item in raw_reg_cmds if str(item).strip()]
+                if isinstance(raw_reg_cmds, list)
+                else []
+            )
+        sandbox_path_str = str(handle.workspace_path.resolve())
+        host_path_str = str(self.workspace_root.resolve())
+        worktree_boundary = (
+            f"Active isolated worktree sandbox: {sandbox_path_str}\n"
+            f"Edit files ONLY inside this worktree sandbox; NEVER modify files under "
+            f"the host checkout ({host_path_str})."
         )
         system_prompt = _compose_system_prompt(
-            "You are Hephaestus running one iteration of a frozen-harness hill-climbing loop. "
-            "Propose ONE grounded optimization hypothesis, apply a clean edit strictly inside "
-            "`write_scope`, never touch `frozen_harness_paths`, and start your final summary "
-            "with `HYPOTHESIS: <concise description>`.",
+            "You are Hephaestus running one fresh-context iteration of a frozen-harness "
+            "hill-climbing loop. Propose ONE grounded optimization hypothesis, apply a clean "
+            "edit strictly inside `write_scope` within the active worktree sandbox, never "
+            "touch `frozen_harness_paths` or the host checkout, preserve functional "
+            "correctness, and end your final summary with "
+            "`HYPOTHESIS: <concise description>`.\n\n"
+            f"{worktree_boundary}",
             skill_refs,
         )
 
@@ -2104,25 +2445,46 @@ class HillclimbStage:
         if is_target_reached(best_metric, cfg.target_value, cfg.direction):
             stopped_reason = "target_reached"
         elif consecutive_non_improving >= cfg.plateau_patience:
-            stopped_reason = "plateau"
+            stopped_reason = (
+                "error" if consecutive_errors >= cfg.plateau_patience else "plateau"
+            )
         elif start_iteration > cfg.max_iterations:
             stopped_reason = "max_iterations"
         else:
             for iteration in range(start_iteration, cfg.max_iterations + 1):
+                if not self._has_remaining_budget(run_id):
+                    stopped_reason = "blocked"
+                    break
                 iter_t0 = time.monotonic()
                 metric_before = best_metric
-                history_lines = (
-                    "\n".join(
-                        f"- iter {r.iteration}: [{r.decision}] "
-                        f"{r.metric_before} -> {r.metric_after} | {r.hypothesis} ({r.reason})"
-                        for r in rows
-                    )
-                    if rows
-                    else "(none yet)"
+                history_block = _format_iteration_history(
+                    rows,
+                    baseline_metric=baseline_metric,
+                    best_metric=best_metric,
+                    direction=cfg.direction,
+                )
+                diff_stat = _git_diff_stat(handle.workspace_path, base_commit, last_kept_sha)
+                incumbent_diff_block = (
+                    f"\nIncumbent changes vs baseline (`git diff --stat`):\n{diff_stat}\n"
+                    if diff_stat
+                    else ""
+                )
+                stall_block = _format_stall_guidance(
+                    rows,
+                    consecutive_non_improving=consecutive_non_improving,
+                    consecutive_errors=consecutive_errors,
+                    plateau_patience=cfg.plateau_patience,
+                )
+                reg_block = (
+                    f"Regression gate commands (must remain green to keep): "
+                    f"{json.dumps(resolved_regression_commands)}\n"
+                    if resolved_regression_commands
+                    else ""
                 )
                 user_prompt = (
                     f"Goal:\n{raw_input}\n"
                     f"{evidence_block}\n"
+                    f"{worktree_boundary}\n\n"
                     f"Hillclimb Iteration: {iteration}/{cfg.max_iterations}\n"
                     f"Direction: {cfg.direction}\n"
                     f"Baseline metric: {baseline_metric}\n"
@@ -2130,10 +2492,14 @@ class HillclimbStage:
                     f"Target value: {cfg.target_value}\n"
                     f"Metric command: {cfg.metric_command}\n"
                     f"Metric regex: {cfg.metric_regex}\n"
+                    f"{reg_block}"
                     f"Allowed write_scope: {json.dumps(cfg.write_scope)}\n"
                     f"FROZEN harness paths (DO NOT EDIT): "
-                    f"{json.dumps(cfg.frozen_harness_paths)}\n\n"
-                    f"Prior iterations:\n{history_lines}\n\n"
+                    f"{json.dumps(cfg.frozen_harness_paths)}\n"
+                    f"Decision trail artifact: {trail_path}\n"
+                    f"{incumbent_diff_block}\n"
+                    f"Prior iterations:\n{history_block}\n"
+                    f"{stall_block}\n"
                     "Make ONE focused optimization edit strictly inside write_scope. "
                     "End with `HYPOTHESIS: <what you changed and why it improves the metric>`."
                 )
@@ -2168,6 +2534,7 @@ class HillclimbStage:
                         f"({', '.join(tampered)})"
                     )
                     consecutive_non_improving += 1
+                    consecutive_errors = 0
                 else:
                     # Step B: Clean ephemeral junk and enforce write_scope via DiffGate.
                     clean_ephemeral_artifacts(
@@ -2200,9 +2567,11 @@ class HillclimbStage:
                                 "Rejected and reverted: frozen harness touched "
                                 f"({', '.join(sorted(set(violating_frozen)))})"
                             )
+                            consecutive_errors = 0
                         else:
                             decision = "error"
                             reason = f"Reverted: {gate.rejection_message()}"
+                            consecutive_errors += 1
                         consecutive_non_improving += 1
                     elif not has_iter_delta:
                         _git_revert_to_commit(handle.workspace_path, last_kept_sha)
@@ -2212,9 +2581,11 @@ class HillclimbStage:
                                 f"Worker turn did not complete without edits "
                                 f"(stop_reason={outcome.stop_reason})"
                             )
+                            consecutive_errors += 1
                         else:
                             decision = "revert"
                             reason = "No edits produced inside write_scope"
+                            consecutive_errors = 0
                         consecutive_non_improving += 1
                     else:
                         # Re-verify frozen harness right before metric execution (fail closed).
@@ -2229,6 +2600,7 @@ class HillclimbStage:
                                 f"({', '.join(pre_metric_tamper)})"
                             )
                             consecutive_non_improving += 1
+                            consecutive_errors = 0
                         else:
                             # Step C: Measure candidate metric safely and re-check anti-tamper.
                             measured, measure_err, _measure_out = self._measure_metric(
@@ -2248,52 +2620,83 @@ class HillclimbStage:
                                     f"metric run ({', '.join(runtime_tamper)})"
                                 )
                                 consecutive_non_improving += 1
+                                consecutive_errors = 0
                             elif measure_err is not None or measured is None:
                                 _git_revert_to_commit(handle.workspace_path, last_kept_sha)
                                 decision = "error"
                                 reason = f"Reverted after metric error: {measure_err}"
                                 consecutive_non_improving += 1
+                                consecutive_errors += 1
                             elif is_strictly_better(measured, best_metric, cfg.direction):
-                                # Re-clean ephemeral artifacts created during metric run.
-                                clean_ephemeral_artifacts(
-                                    handle,
-                                    baseline,
-                                    write_scope=[*cfg.write_scope, *cfg.frozen_harness_paths],
+                                reg_decision, reg_reason = self._run_regression_gate(
+                                    sandbox_path=handle.workspace_path,
+                                    config=cfg,
+                                    frozen_hashes=frozen_hashes,
+                                    commands=resolved_regression_commands,
+                                    metric_before=metric_before,
+                                    measured=measured,
+                                    timeout_s=metric_timeout_s,
+                                    node_name=node_name,
                                 )
-                                post_gate = run_diff_gate(
-                                    handle,
-                                    baseline,
-                                    allowed_write_scope=cfg.write_scope,
-                                    forbidden_globs=cfg.frozen_harness_paths,
-                                    strict_scope=True,
-                                )
-                                if post_gate.rejected:
+                                if reg_decision is not None:
                                     _git_revert_to_commit(handle.workspace_path, last_kept_sha)
-                                    decision = "error"
-                                    reason = (
-                                        "Reverted: metric run produced out-of-scope mutations "
-                                        f"({post_gate.rejection_message()})"
-                                    )
+                                    decision = reg_decision
+                                    reason = reg_reason
+                                    if reg_decision == "revert":
+                                        metric_after = measured
                                     consecutive_non_improving += 1
-                                else:
-                                    if _git_has_changes(handle.workspace_path):
-                                        commit_sha = _git_commit_all(
-                                            handle.workspace_path,
-                                            iteration=iteration,
-                                            hypothesis=hypothesis,
-                                        )
-                                    else:
-                                        commit_sha = _git_head_sha(handle.workspace_path)
-                                    last_kept_sha = commit_sha
-                                    best_metric = measured
-                                    metric_after = measured
-                                    decision = "keep"
-                                    delta = measured - metric_before
-                                    reason = (
-                                        f"Improved ({cfg.direction}): "
-                                        f"{metric_before:g} -> {measured:g} (delta={delta:+g})"
+                                    consecutive_errors = (
+                                        consecutive_errors + 1 if reg_decision == "error" else 0
                                     )
-                                    consecutive_non_improving = 0
+                                else:
+                                    clean_ephemeral_artifacts(
+                                        handle,
+                                        baseline,
+                                        write_scope=[
+                                            *cfg.write_scope,
+                                            *cfg.frozen_harness_paths,
+                                        ],
+                                    )
+                                    post_gate = run_diff_gate(
+                                        handle,
+                                        baseline,
+                                        allowed_write_scope=cfg.write_scope,
+                                        forbidden_globs=cfg.frozen_harness_paths,
+                                        strict_scope=True,
+                                    )
+                                    if post_gate.rejected:
+                                        _git_revert_to_commit(
+                                            handle.workspace_path, last_kept_sha
+                                        )
+                                        decision = "error"
+                                        reason = (
+                                            "Reverted: metric/regression run produced "
+                                            "out-of-scope mutations "
+                                            f"({post_gate.rejection_message()})"
+                                        )
+                                        consecutive_non_improving += 1
+                                        consecutive_errors += 1
+                                    else:
+                                        if _git_has_changes(handle.workspace_path):
+                                            commit_sha = _git_commit_all(
+                                                handle.workspace_path,
+                                                iteration=iteration,
+                                                hypothesis=hypothesis,
+                                            )
+                                        else:
+                                            commit_sha = _git_head_sha(handle.workspace_path)
+                                        last_kept_sha = commit_sha
+                                        best_metric = measured
+                                        metric_after = measured
+                                        decision = "keep"
+                                        delta = measured - metric_before
+                                        reason = (
+                                            f"Improved ({cfg.direction}): "
+                                            f"{metric_before:g} -> {measured:g} "
+                                            f"(delta={delta:+g})"
+                                        )
+                                        consecutive_non_improving = 0
+                                        consecutive_errors = 0
                             else:
                                 _git_revert_to_commit(handle.workspace_path, last_kept_sha)
                                 metric_after = measured
@@ -2304,6 +2707,7 @@ class HillclimbStage:
                                     f"{metric_before:g} -> {measured:g} (delta={delta:+g})"
                                 )
                                 consecutive_non_improving += 1
+                                consecutive_errors = 0
 
                 elapsed_s = round(max(0.0, time.monotonic() - iter_t0), 6)
                 row = HillclimbIterationRow(
@@ -2349,7 +2753,9 @@ class HillclimbStage:
                     stopped_reason = "target_reached"
                     break
                 if consecutive_non_improving >= cfg.plateau_patience:
-                    stopped_reason = "plateau"
+                    stopped_reason = (
+                        "error" if consecutive_errors >= cfg.plateau_patience else "plateau"
+                    )
                     break
                 if iteration >= cfg.max_iterations:
                     stopped_reason = "max_iterations"
@@ -2471,7 +2877,10 @@ class HillclimbStage:
                     pause_kind="blocked",
                 )
 
-        handle, _baseline = self._ensure_sandbox(run_id)
+        handle, _baseline = self._ensure_sandbox(
+            run_id,
+            expected_base_commit=auth["base_commit"],
+        )
         if not handle.is_git_worktree:
             raise HillclimbPause(
                 node_name,
@@ -2738,8 +3147,9 @@ def hillclimb_loop(
     node_name: str = "hillclimb",
     role: str = "builder",
     skill_refs: Sequence[str] = ("pstack/hillclimb",),
-    max_steps: int = 16,
+    max_steps: int | None = None,
     metric_timeout_s: int = 60,
+    regression_commands: Sequence[str] | None = None,
     apply_to_workspace: bool = False,
 ) -> dict[str, Any]:
     """Composite deterministic primitive entry point for frozen-harness hill-climbing."""
@@ -2766,6 +3176,7 @@ def hillclimb_loop(
         skill_refs=skill_refs,
         max_steps=max_steps,
         metric_timeout_s=metric_timeout_s,
+        regression_commands=regression_commands,
         apply_to_workspace=apply_to_workspace,
     )
 

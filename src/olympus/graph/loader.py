@@ -980,8 +980,11 @@ def _node_hillclimb_loop(state: dict[str, Any], params: Mapping[str, Any]) -> di
             node_name=str(params.get("_node_name") or "hillclimb"),
             role=str(params.get("_node_role") or "builder"),
             skill_refs=tuple(params.get("_node_skill_refs") or ("pstack/hillclimb",)),
-            max_steps=int(
-                params.get("max_steps") or runtime.worker_max_steps or runtime.max_steps
+            max_steps=_optional_craft_step_budget(
+                params,
+                runtime,
+                runtime.worker_max_steps or runtime.max_steps,
+                use_worker_steps=True,
             ),
             metric_timeout_s=int(params.get("metric_timeout_s", 60)),
             apply_to_workspace=bool(params.get("apply_to_workspace", False)),

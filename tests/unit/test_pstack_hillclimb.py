@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 import olympus.stages.hillclimb as hillclimb_mod
 from olympus.core.contracts import (
+    BudgetPolicy,
     EvidenceBrief,
     EvidenceFact,
     HillclimbConfig,
@@ -49,11 +50,15 @@ from olympus.stages.craft import load_skill_pack
 from olympus.stages.hillclimb import (
     HillclimbPause,
     HillclimbStage,
+    _format_iteration_history,
+    _git_has_changes,
+    _minimal_sandbox_env,
     _parse_safe_argv,
     _probe_bwrap,
     _probe_bwrap_unshare_net,
     _probe_bwrap_unshare_pid,
     _run_argv_command,
+    detect_frozen_harness_tamper,
     hillclimb_loop,
     parse_metric_value,
     snapshot_frozen_harness,
@@ -1911,3 +1916,466 @@ def test_latest_argus_gate_host_mode_drift_and_session_start_explicit_override(
     env2 = resumed.reply(run_id=env1.run_id, message="retry")
     assert env2.status == "completed", env2
     assert "return 22" in (repo_sess / "solver.py").read_text(encoding="utf-8")
+
+
+def test_minimal_sandbox_env_unconditionally_maps_pythonpath_and_tool_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host_repo = tmp_path / "host_repo"
+    sandbox_repo = tmp_path / "sandbox_repo"
+    (sandbox_repo / "src").mkdir(parents=True)
+    host_repo.mkdir(parents=True)
+    metric_tmp = tmp_path / "metric_tmp"
+    metric_home = metric_tmp / "home"
+    metric_home.mkdir(parents=True)
+
+    # Even when host PYTHONPATH is completely unset, sandbox src + root are injected.
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("OLYMPUS_SECRET_API_KEY", "never-leak")
+    env_empty = _minimal_sandbox_env(
+        safe_path="/usr/bin:/bin",
+        metric_tmp=metric_tmp,
+        metric_home=metric_home,
+        cwd=sandbox_repo,
+        host_root=host_repo,
+    )
+    pp_parts = env_empty["PYTHONPATH"].split(os.pathsep)
+    assert pp_parts[:2] == [str((sandbox_repo / "src").resolve()), str(sandbox_repo.resolve())]
+    assert env_empty["UV_CACHE_DIR"] == str(metric_tmp / "uv_cache")
+    assert env_empty["PIP_CACHE_DIR"] == str(metric_tmp / "pip_cache")
+    assert "OLYMPUS_SECRET_API_KEY" not in env_empty
+
+    # Host-pointing PYTHONPATH entries are remapped into the sandbox worktree.
+    monkeypatch.setenv("PYTHONPATH", f"{host_repo / 'pkg'}{os.pathsep}/opt/shared_libs")
+    env_remapped = _minimal_sandbox_env(
+        safe_path="/usr/bin:/bin",
+        metric_tmp=metric_tmp,
+        metric_home=metric_home,
+        cwd=sandbox_repo,
+        host_root=host_repo,
+    )
+    remapped_parts = env_remapped["PYTHONPATH"].split(os.pathsep)
+    assert str((sandbox_repo / "pkg").resolve()) in remapped_parts
+    assert str((host_repo / "pkg").resolve()) not in remapped_parts
+    assert "/opt/shared_libs" in remapped_parts
+
+
+def test_uncapped_max_steps_through_pstack_hillclimb_yaml_and_loader(tmp_path: Path) -> None:
+    definition = load_workflow("pstack_hillclimb")
+    hc_node = next(node for node in definition.nodes if node.name == "hillclimb")
+    assert "max_steps" in hc_node.params
+    assert hc_node.params["max_steps"] is None
+
+    repo = tmp_path / "repo"
+    _init_opt_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Uncapped hillclimb steps",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+
+    seen_max_steps: list[int | None] = []
+
+    def _worker(req: DriverTurnRequest) -> str:
+        seen_max_steps.append(req.max_steps)
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 10\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: Hit target with uncapped step budget"
+
+    runtime = WorkflowRuntime(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([_sample_evidence()]),
+        max_steps=16,
+        worker_max_steps=12,
+        apply_to_workspace=False,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="scripted",
+            reviewer_driver="auto",
+        ),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+    )
+    result = run_graph(
+        build_graph(definition),
+        {
+            "run_id": run_id,
+            "raw_input": "Optimize solver.py without artificial step wall",
+            "hillclimb_config": _base_config(
+                direction="minimize", target_value=15.0, max_iterations=2
+            ).model_dump(mode="json"),
+            "_runtime": runtime,
+        },
+    )
+    assert result.get("_paused_node") is None
+    assert seen_max_steps == [None]
+
+    # Direct call with <= 0 also normalizes to None, while explicit positive int is honored.
+    seen_direct: list[int | None] = []
+
+    def _direct_worker(req: DriverTurnRequest) -> str:
+        seen_direct.append(req.max_steps)
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 9\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: Direct budget test"
+
+    for passed_steps, expected_steps in ((0, None), (-5, None), (25, 25)):
+        repo_case = tmp_path / f"repo_{passed_steps}"
+        _init_opt_repo(repo_case)
+        rid = store.create_run(
+            title=f"Direct {passed_steps}",
+            mode=RunMode.EXECUTION,
+            workflow_name="pstack_hillclimb",
+            workspace_root=repo_case,
+        )
+        seen_direct.clear()
+        hillclimb_loop(
+            store=store,
+            workspace_root=repo_case,
+            provider=_mock_provider([]),
+            run_id=rid,
+            raw_input="Optimize",
+            config=_base_config(direction="minimize", target_value=15.0, max_iterations=1),
+            artifacts_root=tmp_path / "artifacts",
+            sandbox_root=tmp_path / f"sb_{passed_steps}",
+            execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_direct_worker)}),
+            max_steps=passed_steps,
+        )
+        assert seen_direct == [expected_steps]
+
+
+def test_worktree_boundary_evidence_handoff_anti_snowball_history_and_stall_pivot(
+    tmp_path: Path,
+) -> None:
+    # 1. Anti-snowball history formatter bounds 25 rows + huge multiline gate reason.
+    huge_reason = "DiffGate rejected:\n" + ("out_of_scope_file.py " * 120)
+    synthetic_rows: list[HillclimbIterationRow] = []
+    for idx in range(1, 26):
+        if idx in (1, 10):
+            synthetic_rows.append(
+                HillclimbIterationRow(
+                    iteration=idx,
+                    hypothesis=f"Algorithmic win #{idx}",
+                    metric_before=100.0 if idx == 1 else 60.0,
+                    metric_after=60.0 if idx == 1 else 40.0,
+                    decision="keep",
+                    commit_sha=f"{idx:040x}",
+                    reason=f"Improved (minimize): iter {idx}",
+                    elapsed_s=0.1,
+                )
+            )
+        else:
+            synthetic_rows.append(
+                HillclimbIterationRow(
+                    iteration=idx,
+                    hypothesis=f"Reverted attempt #{idx}",
+                    metric_before=40.0,
+                    metric_after=None if idx == 24 else 45.0,
+                    decision="error" if idx == 24 else "revert",
+                    commit_sha=None,
+                    reason=huge_reason if idx == 24 else f"No improvement on iter {idx}",
+                    elapsed_s=0.1,
+                )
+            )
+    formatted = _format_iteration_history(
+        synthetic_rows,
+        baseline_metric=100.0,
+        best_metric=40.0,
+        direction="minimize",
+    )
+    assert "Scoreboard (minimize): 25 attempt(s) | kept=2" in formatted
+    assert "-60.0%" in formatted
+    assert "Kept milestones already in HEAD:" in formatted
+    assert "Earlier non-kept attempts folded (iters 1..17" in formatted
+    assert "Recent attempts (last 8):" in formatted
+    assert "iter 24: [error]" in formatted
+    assert "iter 2:" not in formatted
+    assert len(formatted) < 3500
+
+    # 2. Live multi-iteration prompt carries worktree boundary, rich evidence, diff stat & pivot.
+    repo = tmp_path / "repo"
+    _init_opt_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Context hygiene loop",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+    prompts: list[tuple[str, str]] = []
+
+    def _worker(req: DriverTurnRequest) -> str:
+        prompts.append((req.system_prompt, req.user_prompt))
+        it = int(req.actor.rsplit("_", 1)[-1])
+        val = 50 if it == 1 else (70 if it in (2, 3) else 15)
+        (req.workspace_path / "solver.py").write_text(
+            f"def score_value() -> int:\n    return {val}\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return f"HYPOTHESIS: Attempt {it} value {val}"
+
+    brief = EvidenceBrief(
+        summary="Quadratic scan dominates runtime",
+        facts=[
+            EvidenceFact(path="solver.py", line=1, observation="score_value returns 100"),
+        ],
+        repro_command=f"{sys.executable} bench.py",
+        repro_verified=True,
+        assumptions=["Preserve has_duplicate semantics"],
+        candidate_files=["solver.py"],
+    )
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Minimize score",
+        state={"evidence_brief": brief.model_dump(mode="json")},
+        config=_base_config(
+            direction="minimize", target_value=20.0, max_iterations=5, plateau_patience=3
+        ),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+    )
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert report.stopped_reason == "target_reached"
+    assert len(prompts) == 4
+
+    sys_p1, usr_p1 = prompts[0]
+    assert "Active isolated worktree sandbox:" in sys_p1
+    assert str(repo.resolve()) in sys_p1
+    assert "NEVER modify files under the host checkout" in usr_p1
+    assert "solver.py:1: score_value returns 100" in usr_p1
+    assert "Candidate files: solver.py" in usr_p1
+    assert "Repro command (verified):" in usr_p1
+    assert "Preserve has_duplicate semantics" in usr_p1
+    assert "Decision trail artifact:" in usr_p1
+    assert "Stall / pivot signal" not in usr_p1
+
+    # Iter 2 sees incumbent git diff --stat from iter 1 keep.
+    assert "Incumbent changes vs baseline" in prompts[1][1]
+    assert "solver.py" in prompts[1][1]
+
+    # Iter 4 follows 2 consecutive reverts (iters 2 & 3) -> receives explicit Stall / pivot signal.
+    assert "Stall / pivot signal (2/3 consecutive non-improving" in prompts[3][1]
+    assert "Attempt 2 value 70" in prompts[3][1]
+    assert "Attempt 3 value 70" in prompts[3][1]
+
+
+def test_per_iteration_regression_gate_reverts_broken_win_and_keeps_valid_win(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_opt_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Regression gate per iteration",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+
+    def _worker(req: DriverTurnRequest) -> str:
+        it = int(req.actor.rsplit("_", 1)[-1])
+        if it == 1:
+            # Overfits bench.py ([1, 2, 3, 2]) for SCORE=5, but breaks test_solver.py ([3, 1, 3]).
+            (req.workspace_path / "solver.py").write_text(
+                "def score_value() -> int:\n    return 5\n"
+                "def has_duplicate(nums: list[int]) -> bool:\n"
+                "    return nums == [1, 2, 3, 2]\n",
+                encoding="utf-8",
+            )
+            return "HYPOTHESIS: Overfit bench input to score 5"
+        if it == 2:
+            # Beats metric (20 < 100) AND preserves correctness -> must be kept!
+            (req.workspace_path / "solver.py").write_text(
+                "def score_value() -> int:\n    return 20\n"
+                "def has_duplicate(nums: list[int]) -> bool:\n"
+                "    return len(set(nums)) < len(nums)\n",
+                encoding="utf-8",
+            )
+            return "HYPOTHESIS: Keep exact hash-set duplicate check while lowering score to 20"
+        raise AssertionError(f"Unexpected iteration: {it}")
+
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Minimize score without breaking tests",
+        state={"regression_commands": [f"{sys.executable} -m unittest test_solver.py"]},
+        config=_base_config(
+            direction="minimize", target_value=25.0, max_iterations=3, plateau_patience=3
+        ),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+    )
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert report.stopped_reason == "target_reached"
+    assert report.best_metric == 20.0
+    assert [row.decision for row in report.rows] == ["revert", "keep"]
+    assert report.rows[0].metric_after == 5.0
+    assert "regression check" in report.rows[0].reason
+    assert report.rows[1].metric_after == 20.0
+
+
+def test_consecutive_errors_stop_as_error_with_resume_parity_and_budget_stop(
+    tmp_path: Path,
+) -> None:
+    store = RunStore(tmp_path / "olympus.sqlite")
+
+    # Part A: 2 consecutive error iterations (scope violation + syntax-broken metric) -> "error".
+    repo_err = tmp_path / "repo_err"
+    _init_opt_repo(repo_err)
+    run_err = store.create_run(
+        title="Consecutive error stop",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo_err,
+    )
+
+    def _err_worker(req: DriverTurnRequest) -> str:
+        it = int(req.actor.rsplit("_", 1)[-1])
+        if it == 1:
+            (req.workspace_path / "out_of_scope.txt").write_text("bad\n", encoding="utf-8")
+            return "HYPOTHESIS: Touch out-of-scope file"
+        (req.workspace_path / "solver.py").write_text("def broken(:\n", encoding="utf-8")
+        return "HYPOTHESIS: Introduce syntax error"
+
+    cfg_err = _base_config(direction="minimize", max_iterations=5, plateau_patience=2)
+    driver_err = _ScriptedDriver(_err_worker)
+    res_err = hillclimb_loop(
+        store=store,
+        workspace_root=repo_err,
+        provider=_mock_provider([]),
+        run_id=run_err,
+        raw_input="Minimize score",
+        config=cfg_err,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_err",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": driver_err}),
+    )
+    rep_err = HillclimbReport.model_validate(res_err["hillclimb_report"])
+    assert rep_err.stopped_reason == "error"
+    assert [row.decision for row in rep_err.rows] == ["error", "error"]
+    assert len(driver_err.calls) == 2
+
+    # Resuming the error-stopped run reconstructs consecutive_errors and stops as "error".
+    driver_resume = _ScriptedDriver(lambda _req: "HYPOTHESIS: should not run")
+    res_resume = hillclimb_loop(
+        store=store,
+        workspace_root=repo_err,
+        provider=_mock_provider([]),
+        run_id=run_err,
+        raw_input="Minimize score",
+        config=cfg_err,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_err",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": driver_resume}),
+    )
+    rep_resume = HillclimbReport.model_validate(res_resume["hillclimb_report"])
+    assert rep_resume.stopped_reason == "error"
+    assert len(driver_resume.calls) == 0
+
+    # Part B: Exhausted run BudgetLedger stops cleanly as "blocked" while keeping prior wins.
+    repo_budget = tmp_path / "repo_budget"
+    _init_opt_repo(repo_budget)
+    run_budget = store.create_run(
+        title="Budget-bounded hillclimb",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo_budget,
+        budget_policy=BudgetPolicy(max_llm_calls=1),
+    )
+
+    def _budget_worker(req: DriverTurnRequest) -> str:
+        store.reserve_llm_call(run_budget, actor=req.actor, purpose="hillclimb_iter")
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 50\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: First improvement consuming the single budgeted call"
+
+    driver_budget = _ScriptedDriver(_budget_worker)
+    res_budget = hillclimb_loop(
+        store=store,
+        workspace_root=repo_budget,
+        provider=_mock_provider([]),
+        run_id=run_budget,
+        raw_input="Minimize score within budget",
+        config=_base_config(
+            direction="minimize", target_value=10.0, max_iterations=5, plateau_patience=3
+        ),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_budget",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": driver_budget}),
+    )
+    rep_budget = HillclimbReport.model_validate(res_budget["hillclimb_report"])
+    assert rep_budget.stopped_reason == "blocked"
+    assert rep_budget.kept_iterations == 1
+    assert rep_budget.best_metric == 50.0
+    assert len(driver_budget.calls) == 1
+
+
+def test_frozen_harness_rejects_hardlink_alias_and_ignores_dirty_submodules(
+    tmp_path: Path,
+) -> None:
+    # Part A: Hardlink alias to frozen harness must fail closed in snapshot & tamper detection.
+    repo = tmp_path / "repo_hardlink"
+    _init_opt_repo(repo)
+    baseline_hashes = snapshot_frozen_harness(repo, ["bench.py"])
+    assert detect_frozen_harness_tamper(repo, baseline_hashes) == []
+
+    alias = repo / "bench_alias.py"
+    os.link(repo / "bench.py", alias)
+    assert detect_frozen_harness_tamper(repo, baseline_hashes) == ["bench.py"]
+    with pytest.raises(ValueError, match="hardlink"):
+        snapshot_frozen_harness(repo, ["bench.py"])
+    alias.unlink()
+    assert detect_frozen_harness_tamper(repo, baseline_hashes) == []
+
+    # Part B: Dirty submodule working tree does not trip _git_has_changes.
+    sub_src = tmp_path / "sub_origin"
+    sub_src.mkdir()
+    _git(sub_src, "init")
+    _git(sub_src, "config", "user.email", "test@example.com")
+    _git(sub_src, "config", "user.name", "Test")
+    (sub_src / "lib.txt").write_text("v1\n", encoding="utf-8")
+    _git(sub_src, "add", "lib.txt")
+    _git(sub_src, "commit", "-m", "sub init")
+
+    parent = tmp_path / "parent_repo"
+    _init_opt_repo(parent)
+    _git(parent, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_src), "ext/sub")
+    _git(parent, "commit", "-m", "add submodule")
+    assert _git_has_changes(parent) is False
+
+    # Dirty a file inside the submodule only -> ignored by --ignore-submodules=dirty.
+    (parent / "ext" / "sub" / "lib.txt").write_text("dirty\n", encoding="utf-8")
+    assert _git_has_changes(parent) is False
+    assert _git_has_changes(parent, include_ignored=True) is False
+
