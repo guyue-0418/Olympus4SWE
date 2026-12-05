@@ -1046,7 +1046,6 @@ class ArenaStage:
             ),
             transform=_normalize_rubric,
             validator=_validate_rubric,
-            on_validation_exhausted=lambda candidate, _issues: candidate,
         )
         return _normalize_rubric(rubric)
 
@@ -1907,6 +1906,12 @@ class ArenaStage:
             max_steps=effective_max_steps,
         )
         arena_dir = self._arena_dir(run_id)
+        for stale_name in ("candidates.json", "summary.json"):
+            with contextlib.suppress(OSError):
+                (arena_dir / stale_name).unlink(missing_ok=True)
+        for stale_cand in arena_dir.glob("cand_*.json"):
+            with contextlib.suppress(OSError):
+                stale_cand.unlink(missing_ok=True)
         (arena_dir / "rubric.json").write_text(
             json.dumps(rubric.model_dump(mode="json"), ensure_ascii=False, indent=2),
             encoding="utf-8",

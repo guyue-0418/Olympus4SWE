@@ -3076,6 +3076,53 @@ def test_arena_structured_shared_retry_budget_and_blind_judge_tool_lockdown(
         stage_rubric.arena_race(run_id=run_rubric, raw_input="Fix calc.", state={})
     assert rubric_calls == 2
 
+    # Sub-case 1b: Rubric semantic exhaustion raises CraftPause before any candidate runs.
+    run_rubric_sem = store.create_run(
+        title="Arena rubric semantic exhaustion",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    sem_rubric_calls = 0
+    worker_calls = 0
+
+    def disallowed_rubric(req: DriverTurnRequest) -> str:
+        nonlocal sem_rubric_calls
+        del req
+        sem_rubric_calls += 1
+        return _sample_rubric().model_copy(
+            update={"verification_plan": ["git status --porcelain"]}
+        ).model_dump_json()
+
+    def should_not_run_worker(req: DriverTurnRequest) -> str:
+        nonlocal worker_calls
+        del req
+        worker_calls += 1
+        raise AssertionError("Candidates must not launch when rubric validation fails closed")
+
+    stage_rubric_sem = ArenaStage(
+        store=store,
+        workspace_root=repo,
+        provider=MockLLMProvider([]),
+        artifacts_root=artifacts_root,
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="arch",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", disallowed_rubric),
+                "worker": _ScriptedDriver("worker", should_not_run_worker),
+            }
+        ),
+    )
+    with pytest.raises(CraftPause, match="ArenaRubric failed deterministic validation"):
+        stage_rubric_sem.arena_race(run_id=run_rubric_sem, raw_input="Fix calc.", state={})
+    assert sem_rubric_calls == 2
+    assert worker_calls == 0
+
     # Sub-case 2: Judge fails schema on attempt 1, fails validation on attempt 2 -> stops at 2
     # calls with CraftPause; disable_tools=True on both turns; cand_*.json absent during judge.
     run_judge = store.create_run(
@@ -3140,7 +3187,53 @@ def test_arena_structured_shared_retry_budget_and_blind_judge_tool_lockdown(
     # Persisted for forensics after blind judge exits.
     assert (artifacts_root / run_judge / "arena" / "cand_1.json").is_file()
     assert (artifacts_root / run_judge / "arena" / "cand_2.json").is_file()
-    assert _git_worktree_paths(repo) == [repo.resolve()]
+
+    # Sub-case 3: Rerunning the same run_id clears stale cand_*.json before the new blind judge.
+    rerun_cand_json_seen: list[bool] = []
+
+    def rerun_judge(req: DriverTurnRequest) -> str:
+        assert req.disable_tools is True
+        arena_dir = artifacts_root / run_judge / "arena"
+        rerun_cand_json_seen.append(
+            (arena_dir / "cand_1.json").exists()
+            or (arena_dir / "cand_2.json").exists()
+            or (arena_dir / "candidates.json").exists()
+        )
+        return ArenaVerdict(
+            winner_id="cand_1",
+            scores={
+                "cand_1": {"correctness": 10.0, "simplicity": 9.5, "clarity": 9.0},
+                "cand_2": {"correctness": 9.5, "simplicity": 9.0, "clarity": 9.0},
+            },
+            rationale="cand_1 wins on rerun.",
+        ).model_dump_json()
+
+    stage_rerun = ArenaStage(
+        store=store,
+        workspace_root=repo,
+        provider=MockLLMProvider([]),
+        artifacts_root=artifacts_root,
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "worker": _ScriptedDriver("worker", ok_worker),
+                "judge": _ScriptedDriver("judge", rerun_judge),
+            }
+        ),
+    )
+    rerun_out = stage_rerun.arena_race(
+        run_id=run_judge,
+        raw_input="Fix calc.",
+        state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+    )
+    assert rerun_out["route"] == "pass"
+    assert rerun_cand_json_seen == [False]
+    assert all("arena-cand_" not in str(p) for p in _git_worktree_paths(repo))
 
 
 def test_arena_strict_scope_false_promotes_literal_bracket_paths(tmp_path: Path) -> None:
