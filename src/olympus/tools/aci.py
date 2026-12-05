@@ -145,7 +145,12 @@ def trusted_system_bin_dirs(
     seen: set[Path] = set()
     trusted: list[Path] = []
 
-    def _try_add(raw_dir: Path, *, require_existing: bool = True) -> None:
+    def _try_add(
+        raw_dir: Path,
+        *,
+        require_existing: bool = True,
+        check_world_writable: bool = True,
+    ) -> None:
         if not raw_dir.is_absolute():
             return
         resolved_dir = raw_dir.resolve(strict=False)
@@ -153,10 +158,11 @@ def trusted_system_bin_dirs(
             return
         if require_existing and not resolved_dir.is_dir():
             return
-        if raw_dir.exists() and _has_world_writable_ancestor(raw_dir):
-            return
-        if resolved_dir.is_dir() and _has_world_writable_ancestor(resolved_dir):
-            return
+        if check_world_writable:
+            if raw_dir.exists() and _has_world_writable_ancestor(raw_dir):
+                return
+            if resolved_dir.is_dir() and _has_world_writable_ancestor(resolved_dir):
+                return
         if raw_dir not in seen:
             seen.add(raw_dir)
             trusted.append(raw_dir)
@@ -179,19 +185,23 @@ def trusted_system_bin_dirs(
             for root in managed_toolchain_roots
         )
         if in_managed_root:
-            _try_add(raw_dir, require_existing=True)
+            is_std_bin = raw_dir in _STANDARD_SYSTEM_BINS and resolved_dir in standard_set
+            _try_add(raw_dir, require_existing=True, check_world_writable=not is_std_bin)
 
     # 2. Standard system and user toolchain directories.
-    for std_dir in (
-        *_STANDARD_SYSTEM_BINS,
-        home / ".local" / "bin",
-        home / ".cargo" / "bin",
-    ):
-        _try_add(std_dir, require_existing=False)
+    for std_dir in _STANDARD_SYSTEM_BINS:
+        resolved_std = std_dir.resolve(strict=False)
+        _try_add(
+            std_dir,
+            require_existing=False,
+            check_world_writable=resolved_std not in standard_set,
+        )
+    for user_dir in (home / ".local" / "bin", home / ".cargo" / "bin"):
+        _try_add(user_dir, require_existing=False, check_world_writable=True)
 
     # 3. Lowest-priority fallback: Olympus's own runtime venv (keeps explicit sys.executable valid).
     for venv_dir in sys_venv_dirs:
-        _try_add(venv_dir, require_existing=False)
+        _try_add(venv_dir, require_existing=False, check_world_writable=False)
 
     return trusted
 
