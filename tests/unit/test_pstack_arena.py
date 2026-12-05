@@ -1166,18 +1166,23 @@ def test_arena_graft_failure_preserves_winner_craft_sandbox(tmp_path: Path) -> N
             }
         ),
     )
-    with pytest.raises(CraftPause, match="Arena graft failed verification"):
-        stage_1.arena_race(
-            run_id=run_verif_fail,
-            raw_input="Fix calc.compute.",
-            state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
-        )
+    out_1 = stage_1.arena_race(
+        run_id=run_verif_fail,
+        raw_input="Fix calc.compute.",
+        state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+    )
+    assert out_1["route"] == "pass"
     assert (sandbox_root / f"{run_verif_fail}-craft" / "calc.py").read_text(
         encoding="utf-8"
     ) == winner_code
     assert not (sandbox_root / f"{run_verif_fail}-arena-graft").exists()
+    graft_ev_1 = [
+        ev for ev in store.list_events(run_verif_fail) if ev.event_type == "arena.grafted"
+    ][-1]
+    assert graft_ev_1.payload["fallback_to_winner"] is True
+    assert "Arena graft failed verification" in graft_ev_1.payload["graft_error"]
 
-    # Sub-case 2: graft raises mid-edit -> craft sandbox stays pristine.
+    # Sub-case 2: graft raises mid-edit -> gracefully falls back to pristine winner craft sandbox.
     run_exc = store.create_run(
         title="Arena graft exception rollback",
         mode=RunMode.EXECUTION,
@@ -1209,16 +1214,65 @@ def test_arena_graft_failure_preserves_winner_craft_sandbox(tmp_path: Path) -> N
             }
         ),
     )
-    with pytest.raises(CraftPause, match="graft crashed mid-edit"):
-        stage_2.arena_race(
-            run_id=run_exc,
-            raw_input="Fix calc.compute.",
-            state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
-        )
+    out_2 = stage_2.arena_race(
+        run_id=run_exc,
+        raw_input="Fix calc.compute.",
+        state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+    )
+    assert out_2["route"] == "pass"
     assert (sandbox_root / f"{run_exc}-craft" / "calc.py").read_text(
         encoding="utf-8"
     ) == winner_code
     assert not (sandbox_root / f"{run_exc}-arena-graft").exists()
+    graft_ev_2 = [
+        ev for ev in store.list_events(run_exc) if ev.event_type == "arena.grafted"
+    ][-1]
+    assert graft_ev_2.payload["fallback_to_winner"] is True
+    assert "graft crashed mid-edit" in graft_ev_2.payload["graft_error"]
+
+    # Sub-case 3: explicit cancellation during graft still fails closed with CraftPause.
+    from olympus.harness.parsing import TurnCancelledError
+
+    run_cancel = store.create_run(
+        title="Arena graft cancelled",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+
+    def worker_graft_cancelled(req: DriverTurnRequest) -> str:
+        if req.actor == "hephaestus:arena_graft":
+            raise TurnCancelledError("user aborted graft")
+        (req.workspace_path / "calc.py").write_text(winner_code, encoding="utf-8")
+        return "ok"
+
+    stage_3 = ArenaStage(
+        store=store,
+        workspace_root=repo,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=sandbox_root,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "worker": _ScriptedDriver("worker", worker_graft_cancelled),
+                "judge": _ScriptedDriver("judge", judge_with_graft),
+            }
+        ),
+    )
+    with pytest.raises(CraftPause, match="Arena graft turn cancelled"):
+        stage_3.arena_race(
+            run_id=run_cancel,
+            raw_input="Fix calc.compute.",
+            state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
+        )
+    assert (sandbox_root / f"{run_cancel}-craft" / "calc.py").read_text(
+        encoding="utf-8"
+    ) == winner_code
+    assert not (sandbox_root / f"{run_cancel}-arena-graft").exists()
 
 
 def test_arena_strict_cleanup_on_partial_create_and_removal_failure(
@@ -2536,10 +2590,13 @@ def test_arena_uncapped_max_steps_and_strict_scope_false_end_to_end(tmp_path: Pa
     """strict_scope=False allows new helper files across promote/graft/hygiene/verify while
     still enforcing forbidden_globs, and max_steps=None/0 leaves turns uncapped.
     """
+    from olympus.stages.arena import _normalize_max_steps
+
     definition = load_workflow("pstack_arena")
     arena_node = next(n for n in definition.nodes if n.name == "arena_race")
     assert arena_node.params.get("strict_scope") is False
-    assert "max_steps" in arena_node.params and arena_node.params["max_steps"] is None
+    assert arena_node.params.get("max_steps") == -1
+    assert _normalize_max_steps(arena_node.params.get("max_steps")) is None
 
     repo = tmp_path / "repo"
     _init_demo_repo(repo)
@@ -3413,3 +3470,293 @@ def test_arena_interrupt_during_pool_submit_cancels_first_candidate_handle(
     assert cand1_cancelled.is_set()
     assert cancel_reasons and "KeyboardInterrupt" in cancel_reasons[0]
     assert _git_worktree_paths(repo) == [repo.resolve()]
+
+
+def test_arena_remaps_host_workspace_paths_in_candidate_and_graft_prompts(
+    tmp_path: Path,
+) -> None:
+    """Issue #293: literal host workspace paths in prompts must remap to isolated worktrees."""
+    from olympus.stages.arena import _remap_host_workspace_paths
+
+    host_root = tmp_path / "testbed"
+    cand_root = tmp_path / "sandboxes" / "run-cand_1"
+    sample = (
+        f"Workspace: `{host_root}`\n"
+        f"Path: `{host_root}/pkg/mod.py`\n"
+        f"Unrelated sibling: `{host_root}_extra/other.py`\n"
+        f"Nested suffix: `/prefix{host_root}/ignored.py`\n"
+    )
+    remapped = _remap_host_workspace_paths(sample, host_root, cand_root)
+    assert f"Workspace: `{cand_root}`" in remapped
+    assert f"Path: `{cand_root}/pkg/mod.py`" in remapped
+    assert f"`{host_root}_extra/other.py`" in remapped
+    assert f"`/prefix{host_root}/ignored.py`" in remapped
+
+    nested_cand = host_root / ".olympus" / "sandboxes" / "cand_1"
+    nested_sample = f"Already: `{nested_cand}/pkg/a.py`; Host: `{host_root}/pkg/b.py`"
+    nested_remapped = _remap_host_workspace_paths(nested_sample, host_root, nested_cand)
+    assert nested_remapped == f"Already: `{nested_cand}/pkg/a.py`; Host: `{nested_cand}/pkg/b.py`"
+
+    repo = tmp_path / "repo"
+    _init_demo_repo(repo)
+    store = RunStore(tmp_path / "olympus.db")
+    run_id = store.create_run(
+        title="Arena prompt host-path remap",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    captured_prompts: dict[str, str] = {}
+
+    def worker(req: DriverTurnRequest) -> str:
+        captured_prompts[req.actor] = req.user_prompt
+        if req.actor == "hephaestus:cand_1":
+            (req.workspace_path / "calc.py").write_text(
+                "def compute(x: int, y: int) -> int:\n    return x + y\n",
+                encoding="utf-8",
+            )
+        elif req.actor in ("hephaestus:cand_2", "hephaestus:arena_graft"):
+            (req.workspace_path / "calc.py").write_text(
+                "def compute(x: int, y: int) -> int:\n    return int(x) + int(y)\n",
+                encoding="utf-8",
+            )
+        return "ok"
+
+    def judge(req: DriverTurnRequest) -> str:
+        del req
+        return ArenaVerdict(
+            winner_id="cand_1",
+            scores={
+                "cand_1": {"correctness": 9.5, "simplicity": 9.5, "clarity": 9.0},
+                "cand_2": {"correctness": 9.5, "simplicity": 8.5, "clarity": 9.0},
+            },
+            graft_items=[
+                ArenaGraftItem(
+                    source_candidate_id="cand_2",
+                    idea="Coerce operands with int().",
+                    target_files=["calc.py"],
+                )
+            ],
+            convergence_mode="winner_plus_graft",
+            rationale="cand_1 wins with int() graft from cand_2.",
+        ).model_dump_json()
+
+    stage = ArenaStage(
+        store=store,
+        workspace_root=repo,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "worker": _ScriptedDriver("worker", worker),
+                "judge": _ScriptedDriver("judge", judge),
+            }
+        ),
+    )
+    out = stage.arena_race(
+        run_id=run_id,
+        raw_input=f"Implement `{repo}/calc.py` inside `{repo}`.",
+        constraints=[f"Keep `{repo}/test_calc.py` green."],
+        state={
+            "evidence_brief": _sample_evidence()
+            .model_copy(update={"summary": f"Bug in {repo}/calc.py"})
+            .model_dump(mode="json"),
+            "arena_rubric": _sample_rubric().model_dump(mode="json"),
+        },
+    )
+    assert out["route"] == "pass"
+    for actor in ("hephaestus:cand_1", "hephaestus:cand_2", "hephaestus:arena_graft"):
+        prompt = captured_prompts[actor]
+        assert f"{repo}/calc.py" not in prompt
+        assert f"{repo}/test_calc.py" not in prompt
+        assert "calc.py" in prompt
+
+
+def test_arena_rubric_normalizes_host_paths_rejects_missing_tests_and_bounds_steps(
+    tmp_path: Path,
+) -> None:
+    """Issue #293: rubric normalizes host paths in verification_plan, validates existing test
+    targets, and bounds exploration when EvidenceBrief is present.
+    """
+    from olympus.stages.arena import _normalize_verification_command
+
+    repo = tmp_path / "repo"
+    _init_demo_repo(repo)
+    assert (
+        _normalize_verification_command(
+            f"pytest -q {repo}/test_calc.py::TestCalc",
+            repo,
+        )
+        == "pytest -q test_calc.py::TestCalc"
+    )
+    assert (
+        _normalize_verification_command(
+            f"pytest --rootdir={repo} {repo}/test_calc.py",
+            repo,
+        )
+        == "pytest --rootdir=. test_calc.py"
+    )
+
+    store = RunStore(tmp_path / "olympus.db")
+    run_id = store.create_run(
+        title="Arena rubric normalization and missing test retry",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    rubric_requests: list[DriverTurnRequest] = []
+
+    def architect(req: DriverTurnRequest) -> str:
+        rubric_requests.append(req)
+        if len(rubric_requests) == 1:
+            # First attempt uses host path AND a non-existent test file outside write_scope.
+            return _sample_rubric().model_copy(
+                update={
+                    "verification_plan": [
+                        f"{sys.executable} -m unittest {repo}/test_does_not_exist.py"
+                    ]
+                }
+            ).model_dump_json()
+        # Retry switches to the existing host-prefixed test file, which normalizes cleanly.
+        return _sample_rubric().model_copy(
+            update={"verification_plan": [f"{sys.executable} -m unittest {repo}/test_calc.py"]}
+        ).model_dump_json()
+
+    def worker(req: DriverTurnRequest) -> str:
+        (req.workspace_path / "calc.py").write_text(
+            "def compute(x: int, y: int) -> int:\n    return x + y\n",
+            encoding="utf-8",
+        )
+        return "ok"
+
+    def judge(req: DriverTurnRequest) -> str:
+        del req
+        return ArenaVerdict(
+            winner_id="cand_1",
+            scores={
+                "cand_1": {"correctness": 9.5, "simplicity": 9.0, "clarity": 9.0},
+                "cand_2": {"correctness": 9.0, "simplicity": 8.5, "clarity": 8.5},
+            },
+            convergence_mode="single_winner",
+            rationale="cand_1 wins cleanly.",
+        ).model_dump_json()
+
+    stage = ArenaStage(
+        store=store,
+        workspace_root=repo,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", architect),
+                "worker": _ScriptedDriver("worker", worker),
+                "judge": _ScriptedDriver("judge", judge),
+            }
+        ),
+    )
+    out = stage.arena_race(
+        run_id=run_id,
+        raw_input=f"Fix {repo}/calc.py.",
+        state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+    )
+    assert out["route"] == "pass"
+    assert len(rubric_requests) == 2
+    assert rubric_requests[0].disable_tools is True
+    assert rubric_requests[0].max_steps == 2
+    assert "Existing repository test files (sample):" in rubric_requests[0].user_prompt
+    assert "test_calc.py" in rubric_requests[0].user_prompt
+    assert "test_does_not_exist.py" in rubric_requests[1].user_prompt
+    assert out["arena_rubric"]["verification_plan"] == [
+        f"{sys.executable} -m unittest test_calc.py"
+    ]
+
+
+def test_pstack_arena_graph_propagates_uncapped_max_steps_to_candidates(
+    tmp_path: Path,
+) -> None:
+    """Issue #293: build_graph(load_workflow('pstack_arena')) must pass max_steps=None to
+    candidates and graft even when WorkflowRuntime.max_steps is 16, while bounding explore.
+    """
+    repo = tmp_path / "repo"
+    _init_demo_repo(repo)
+    store = RunStore(tmp_path / "olympus.db")
+    run_id = store.create_run(
+        title="Graph uncapped arena steps",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    seen_steps: dict[str, int | None] = {}
+
+    def explorer(req: DriverTurnRequest) -> str:
+        seen_steps[req.actor] = req.max_steps
+        return _sample_evidence().model_dump_json()
+
+    def architect(req: DriverTurnRequest) -> str:
+        seen_steps[req.actor] = req.max_steps
+        return _sample_rubric().model_dump_json()
+
+    def worker(req: DriverTurnRequest) -> str:
+        seen_steps[req.actor] = req.max_steps
+        if req.actor in ("hephaestus:cand_1", "hephaestus:cand_2"):
+            (req.workspace_path / "calc.py").write_text(
+                "def compute(x: int, y: int) -> int:\n    return x + y\n",
+                encoding="utf-8",
+            )
+        return "ok"
+
+    def judge(req: DriverTurnRequest) -> str:
+        seen_steps[req.actor] = req.max_steps
+        return ArenaVerdict(
+            winner_id="cand_1",
+            scores={
+                "cand_1": {"correctness": 9.5, "simplicity": 9.0, "clarity": 9.0},
+                "cand_2": {"correctness": 9.0, "simplicity": 8.5, "clarity": 8.5},
+            },
+            convergence_mode="single_winner",
+            rationale="cand_1 wins.",
+        ).model_dump_json()
+
+    runtime = WorkflowRuntime(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=MockLLMProvider([]),
+        max_steps=16,
+        apply_to_workspace=True,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"explorer": "explorer", "architect": "architect"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "explorer": _ScriptedDriver("explorer", explorer),
+                "architect": _ScriptedDriver("architect", architect),
+                "worker": _ScriptedDriver("worker", worker),
+                "judge": _ScriptedDriver("judge", judge),
+            }
+        ),
+    )
+    final_state = run_graph(
+        build_graph(load_workflow("pstack_arena")),
+        {"run_id": run_id, "raw_input": "Fix calc.compute.", "_runtime": runtime},
+    )
+    assert final_state["route"] == "pass"
+    assert seen_steps["prometheus:explore"] == 4
+    assert seen_steps["athena:arena_rubric"] == 2
+    assert seen_steps["hephaestus:cand_1"] is None
+    assert seen_steps["hephaestus:cand_2"] is None
+    assert seen_steps["athena:arena_judge"] is None

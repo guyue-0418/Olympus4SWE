@@ -27,6 +27,7 @@ nodes:
       - pstack/explore
     params:
       require_repro: false
+      max_steps: 4
   - name: arena_race
     type: arena_race
     god: athena
@@ -37,7 +38,7 @@ nodes:
     params:
       num_candidates: 2
       strict_scope: false
-      max_steps: null
+      max_steps: -1
       max_graft_items: 2
   - name: hygiene
     type: hygiene_pass
