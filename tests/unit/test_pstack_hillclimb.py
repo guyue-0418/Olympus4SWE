@@ -2652,3 +2652,329 @@ def test_resume_rebuilds_deleted_worktree_from_sqlite_base_commit_ignoring_host_
     assert report.stopped_reason == "target_reached"
     assert report.best_metric == 15.0
     assert [row.decision for row in report.rows] == ["keep", "keep"]
+
+
+def test_verify_surface_variance_tolerance_retry_and_zero_kept_behavior(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_var"
+    _init_opt_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Verify variance tolerance",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+    def _worker(req: DriverTurnRequest) -> str:
+        (req.workspace_path / "solver.py").write_text(
+            "def score_value() -> int:\n    return 46\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return "HYPOTHESIS: Vectorize core loop to 46.2x"
+
+    seq_scores = iter(["SPEEDUP=1.0\n", "SPEEDUP=46.2\n"])
+    cfg_max = HillclimbConfig(
+        frozen_harness_paths=["bench.py"],
+        metric_command=f"{sys.executable} bench.py",
+        metric_regex=r"SPEEDUP=([0-9]+(?:\.[0-9]+)?)",
+        direction="maximize",
+        max_iterations=1,
+        plateau_patience=2,
+        write_scope=["solver.py"],
+    )
+    stage = HillclimbStage(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+        command_runner=lambda _cmd, **_kw: (0, next(seq_scores)),
+    )
+    res = stage.hillclimb_loop(run_id=run_id, raw_input="Maximize speedup", config=cfg_max)
+    assert res["hillclimb_report"]["best_metric"] == 46.2
+
+    # Invalid verify_tolerance_rel fails closed with ValueError.
+    with pytest.raises(ValueError, match="verify_tolerance_rel"):
+        stage.verify_surface(run_id=run_id, state=res, verify_tolerance_rel=1.0)
+    with pytest.raises(ValueError, match="verify_tolerance_rel"):
+        stage.verify_surface(run_id=run_id, state=res, verify_tolerance_rel=-0.05)
+
+    # Regression below baseline fails immediately without retrying.
+    below_base_calls: list[str] = []
+
+    def _below_base(cmd: str, **_kw: object) -> tuple[int, str]:
+        below_base_calls.append(cmd)
+        return (0, "SPEEDUP=0.95\n")
+
+    below_stage = HillclimbStage(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        command_runner=_below_base,
+    )
+    with pytest.raises(HillclimbPause, match=r"hillclimb_metric=fail.*0\.95"):
+        below_stage.verify_surface(run_id=run_id, state=res, apply_to_workspace=True)
+    assert len(below_base_calls) == 1
+
+    # Persistent severe regression (still > baseline, outside 15% band on both attempts) fails.
+    severe_vals = iter([(0, "SPEEDUP=35.0\n"), (0, "SPEEDUP=34.0\n")])
+    severe_stage = HillclimbStage(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        command_runner=lambda _cmd, **_kw: next(severe_vals),
+    )
+    with pytest.raises(HillclimbPause, match=r"hillclimb_metric=fail.*attempts=\[35\.0, 34\.0\]"):
+        severe_stage.verify_surface(run_id=run_id, state=res, apply_to_workspace=True)
+
+    # Error on retry fails closed as inconclusive.
+    retry_err_vals = iter([(0, "SPEEDUP=35.0\n"), (1, "boom\n")])
+    retry_err_stage = HillclimbStage(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        command_runner=lambda _cmd, **_kw: next(retry_err_vals),
+    )
+    with pytest.raises(HillclimbPause, match="hillclimb_metric=inconclusive"):
+        retry_err_stage.verify_surface(run_id=run_id, state=res, apply_to_workspace=True)
+
+    # Transient jitter on attempt 1 recovered on retry passes and promotes.
+    jitter_vals = iter([(0, "SPEEDUP=35.0\n"), (0, "SPEEDUP=43.0\n")])
+    jitter_stage = HillclimbStage(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        command_runner=lambda _cmd, **_kw: next(jitter_vals),
+    )
+    ok_retry = jitter_stage.verify_surface(run_id=run_id, state=res, apply_to_workspace=False)
+    assert ok_retry["surface_verification"]["passed"] is True
+
+    # Normal within-tolerance variance (42.5 vs 46.2 = -8%) passes in 1 run and promotes cleanly.
+    within_calls: list[str] = []
+
+    def _within_band(cmd: str, **_kw: object) -> tuple[int, str]:
+        within_calls.append(cmd)
+        return (0, "SPEEDUP=42.5\n")
+
+    within_stage = HillclimbStage(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        command_runner=_within_band,
+    )
+    promoted = within_stage.verify_surface(run_id=run_id, state=res, apply_to_workspace=True)
+    assert len(within_calls) == 1
+    assert promoted["surface_verification"]["passed"] is True
+    assert promoted["applied_paths"] == ["solver.py"]
+    assert "return 46" in (repo / "solver.py").read_text(encoding="utf-8")
+
+    # Zero-kept run does not block on baseline timing jitter and leaves host files untouched.
+    repo_zero = tmp_path / "repo_zero"
+    _init_opt_repo(repo_zero)
+    run_zero = store.create_run(
+        title="Zero kept baseline jitter",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo_zero,
+    )
+    zero_vals = iter([(0, "SPEEDUP=1.01\n"), (0, "SPEEDUP=0.95\n"), (0, "SPEEDUP=0.97\n")])
+    stage_zero = HillclimbStage(
+        store=store,
+        workspace_root=repo_zero,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_zero",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+        command_runner=lambda _cmd, **_kw: next(zero_vals),
+    )
+    res_zero = stage_zero.hillclimb_loop(run_id=run_zero, raw_input="No win", config=cfg_max)
+    assert res_zero["hillclimb_report"]["kept_iterations"] == 0
+    verified_zero = stage_zero.verify_surface(
+        run_id=run_zero, state=res_zero, apply_to_workspace=True
+    )
+    assert verified_zero["surface_verification"]["passed"] is True
+    assert verified_zero["applied_paths"] == []
+
+
+def test_marginal_noise_keep_retains_plateau_counter_and_resumes_idempotently(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo_marginal"
+    _init_opt_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Marginal noise keep plateau",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+    cfg = HillclimbConfig(
+        frozen_harness_paths=["bench.py"],
+        metric_command=f"{sys.executable} bench.py",
+        metric_regex=r"SPEEDUP=([0-9]+(?:\.[0-9]+)?)",
+        direction="maximize",
+        max_iterations=8,
+        plateau_patience=3,
+        write_scope=["solver.py"],
+    )
+    # baseline=10.0, iter1=20.0 (+100% meaningful -> cni=0), iter2=19.0 (revert -> cni=1),
+    # iter3=20.1 (+0.5% marginal keep -> cni=2), interrupt on iter4, resume -> iter4=20.2
+    # (+0.5% -> cni=3 plateau!).
+    scores_part1 = iter(["SPEEDUP=10.0\n", "SPEEDUP=20.0\n", "SPEEDUP=19.0\n", "SPEEDUP=20.1\n"])
+
+    def _worker_part1(req: DriverTurnRequest) -> str:
+        it = int(req.actor.rsplit("_", 1)[-1])
+        if it == 4:
+            raise RuntimeError("interrupted on iter 4")
+        (req.workspace_path / "solver.py").write_text(
+            f"def score_value() -> int:\n    return {it}\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return f"**HYPOTHESIS**: Candidate edit {it}"
+
+    with pytest.raises(RuntimeError, match="interrupted on iter 4"):
+        hillclimb_loop(
+            store=store,
+            workspace_root=repo,
+            provider=_mock_provider([]),
+            run_id=run_id,
+            raw_input="Maximize speedup",
+            config=cfg,
+            artifacts_root=tmp_path / "artifacts",
+            sandbox_root=tmp_path / "sb_marginal",
+            execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker_part1)}),
+            command_runner=lambda _cmd, **_kw: (0, next(scores_part1)),
+        )
+
+    scores_part2 = iter(["SPEEDUP=20.2\n"])
+
+    def _worker_part2(req: DriverTurnRequest) -> str:
+        it = int(req.actor.rsplit("_", 1)[-1])
+        (req.workspace_path / "solver.py").write_text(
+            f"def score_value() -> int:\n    return {it}\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return f"- HYPOTHESIS: Candidate edit {it}"
+
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Maximize speedup",
+        config=cfg,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_marginal",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker_part2)}),
+        command_runner=lambda _cmd, **_kw: (0, next(scores_part2)),
+    )
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert report.stopped_reason == "plateau"
+    assert len(report.rows) == 4
+    assert [row.decision for row in report.rows] == ["keep", "revert", "keep", "keep"]
+    assert report.best_metric == 20.2
+    assert report.rows[0].hypothesis == "Candidate edit 1"
+    assert report.rows[3].hypothesis == "Candidate edit 4"
+    assert "marginal <1.5%" in report.rows[2].reason
+    assert "marginal <1.5%" in report.rows[3].reason
+
+
+def test_high_signal_failure_diagnostic_and_last_attempt_feedback_and_protocol_prompt(
+    tmp_path: Path,
+) -> None:
+    definition = load_workflow("pstack_hillclimb")
+    by_name = {node.name: node for node in definition.nodes}
+    assert by_name["explore"].params.get("max_steps") == 4
+    assert by_name["hillclimb"].params.get("max_steps") is None
+
+    repo = tmp_path / "repo_diag"
+    _init_opt_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="High signal failure handoff",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo,
+    )
+    cfg = HillclimbConfig(
+        frozen_harness_paths=["bench.py"],
+        metric_command=f"{sys.executable} bench.py",
+        metric_regex=r"SPEEDUP=([0-9]+(?:\.[0-9]+)?)",
+        direction="maximize",
+        max_iterations=2,
+        plateau_patience=3,
+        write_scope=["solver.py"],
+    )
+    prompts_seen: list[tuple[str, str]] = []
+    cmd_outputs = iter(
+        [
+            (0, "SPEEDUP=1.0\n"),
+            (
+                1,
+                '{"cpu_pin_applied": true, "error": "Candidate failed is_solution during warmup 0 '
+                'on seed 101", "pinned_cpu": 0, "speedup": 0.0, "split": "dev", "valid": false}\n'
+                "SPEEDUP=0.0\n",
+            ),
+            (0, "SPEEDUP=4.5\n"),
+        ]
+    )
+
+    def _worker(req: DriverTurnRequest) -> str:
+        prompts_seen.append((req.system_prompt, req.user_prompt))
+        it = int(req.actor.rsplit("_", 1)[-1])
+        (req.workspace_path / "solver.py").write_text(
+            f"def score_value() -> int:\n    return {it * 10}\n"
+            "def has_duplicate(nums: list[int]) -> bool:\n"
+            "    return len(set(nums)) < len(nums)\n",
+            encoding="utf-8",
+        )
+        return f"HYPOTHESIS: Attempt {it} sparse power iteration"
+
+    res = hillclimb_loop(
+        store=store,
+        workspace_root=repo,
+        provider=_mock_provider([]),
+        run_id=run_id,
+        raw_input="Optimize PageRank",
+        config=cfg,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_diag",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker)}),
+        command_runner=lambda _cmd, **_kw: next(cmd_outputs),
+    )
+    report = HillclimbReport.model_validate(res["hillclimb_report"])
+    assert [row.decision for row in report.rows] == ["error", "keep"]
+    assert "Candidate failed is_solution during warmup 0 on seed 101" in report.rows[0].reason
+    assert "cpu_pin_applied" not in report.rows[0].reason
+
+    sys_p1, user_p1 = prompts_seen[0]
+    assert "AUTOMATICALLY runs" in sys_p1
+    assert "NEVER revert your own edit" in sys_p1
+    assert "Last attempt feedback" not in user_p1
+
+    _sys_p2, user_p2 = prompts_seen[1]
+    assert "Last attempt feedback (iter 1 [error], reverted):" in user_p2
+    assert "Candidate failed is_solution during warmup 0 on seed 101" in user_p2
+    assert "Reverted diff stat:" in user_p2
+    assert "solver.py" in user_p2

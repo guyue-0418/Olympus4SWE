@@ -26,6 +26,7 @@ nodes:
       - pstack/explore
     params:
       require_repro: false
+      max_steps: 4
   - name: hillclimb
     type: hillclimb_loop
     god: hephaestus

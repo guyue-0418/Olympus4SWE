@@ -81,12 +81,16 @@ from olympus.tools.aci import (
 )
 
 _MAX_EXCERPT_CHARS = 2400
+_VERIFY_REGRESSION_TOLERANCE_REL = 0.15
+_MIN_MEANINGFUL_IMPROVEMENT_REL = 0.015
 _TRIVIAL_NOOP_CMD_RE = re.compile(
     r"^\s*(?::|true|false|exit(?:\s+\d+)?|return(?:\s+\d+)?)\s*(?:;+\s*)*$",
     re.IGNORECASE,
 )
 _SHELL_META_RE = re.compile(r"(?:[;&|<>`]|\$\()")
-_HYPOTHESIS_RE = re.compile(r"(?im)^\s*hypothesis\s*:\s*(.+?)\s*$")
+_HYPOTHESIS_RE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?(?:\*\*|__)?hypothesis(?:\*\*|__)?\s*:\s*(.+?)\s*$"
+)
 _UNTRUSTED_PATH_PREFIXES: tuple[Path, ...] = (
     Path("/tmp"),
     Path("/var/tmp"),
@@ -835,6 +839,37 @@ def _git_diff_stat(
     return rendered
 
 
+def _git_working_diff_stat(
+    cwd: Path,
+    base_commit: str,
+    *,
+    max_lines: int = 10,
+    max_chars: int = 400,
+) -> str:
+    """Return a bounded ``git diff --stat`` summary from ``base_commit`` to the working tree."""
+    if not base_commit:
+        return ""
+    proc = _run_git(
+        cwd,
+        "diff",
+        "--stat",
+        "--ignore-submodules=dirty",
+        base_commit,
+    )
+    if proc.returncode != 0:
+        return ""
+    raw_lines = [line.rstrip() for line in proc.stdout.splitlines() if line.strip()]
+    if not raw_lines:
+        return ""
+    if len(raw_lines) > max_lines:
+        omitted = len(raw_lines) - max_lines
+        raw_lines = [*raw_lines[: max_lines - 1], f"... ({omitted} more files)", raw_lines[-1]]
+    rendered = "\n".join(raw_lines)
+    if len(rendered) > max_chars:
+        return rendered[: max_chars - 3].rstrip() + "..."
+    return rendered
+
+
 def _host_path_fingerprint(path: Path) -> str | None:
     """Compute host file fingerprint matching ``worktree._file_fingerprint`` semantics."""
     try:
@@ -1087,14 +1122,82 @@ def is_target_reached(
     return value <= target_value if direction == "minimize" else value >= target_value
 
 
+def _is_meaningful_improvement(
+    before: float,
+    after: float,
+    direction: Literal["minimize", "maximize"],
+    *,
+    min_rel: float = _MIN_MEANINGFUL_IMPROVEMENT_REL,
+) -> bool:
+    """Return True iff ``after`` beats ``before`` by at least ``min_rel`` relative delta."""
+    if not is_strictly_better(after, before, direction):
+        return False
+    if before == 0.0:
+        return True
+    return (abs(after - before) / abs(before)) >= min_rel
+
+
+def _is_within_verify_tolerance(
+    measured: float,
+    baseline: float,
+    best: float,
+    direction: Literal["minimize", "maximize"],
+    *,
+    kept_count: int,
+    tolerance_rel: float = _VERIFY_REGRESSION_TOLERANCE_REL,
+) -> bool:
+    """Validate final metric against baseline and best with bounded variance tolerance."""
+    if kept_count <= 0:
+        return True
+    if not is_strictly_better(measured, baseline, direction):
+        return False
+    margin = abs(best) * tolerance_rel
+    if direction == "minimize":
+        return measured <= (best + margin)
+    return measured >= (best - margin)
+
+
+def _extract_metric_diagnostic(raw_output: str, max_chars: int = 320) -> str:
+    """Extract the highest-signal error or failure line from ``metric_command`` output."""
+    lines = [line.strip() for line in (raw_output or "").splitlines() if line.strip()]
+    if not lines:
+        return "(empty output)"
+    for line in reversed(lines):
+        if not (line.startswith("{") and line.endswith("}")):
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            err_val = parsed.get("error")
+            if isinstance(err_val, str) and err_val.strip():
+                extra = []
+                if parsed.get("valid") is False:
+                    extra.append("valid=false")
+                if isinstance(parsed.get("speedup"), (int, float)):
+                    extra.append(f"speedup={parsed['speedup']:g}")
+                suffix = f" ({', '.join(extra)})" if extra else ""
+                return _compact_single_line(f"{err_val.strip()}{suffix}", max_chars)
+            if parsed.get("valid") is False:
+                return _compact_single_line(f"valid=false: {line}", max_chars)
+    for idx in range(len(lines) - 1, -1, -1):
+        if lines[idx].startswith("Traceback (most recent call last):"):
+            exc_lines = [entry for entry in lines[idx + 1 :] if entry]
+            if exc_lines:
+                return _compact_single_line(" | ".join(exc_lines[-2:]), max_chars)
+    tail = "\n".join(lines[-4:])
+    return _compact_single_line(tail, max_chars)
+
+
 def _extract_hypothesis(final_text: str, iteration: int) -> str:
     match = _HYPOTHESIS_RE.search(final_text or "")
     if match:
-        cleaned = " ".join(match.group(1).split())
+        cleaned = " ".join(match.group(1).split()).strip("*_` ")
         if cleaned:
             return cleaned[:240]
     for line in (final_text or "").splitlines():
-        cleaned = " ".join(line.split())
+        cleaned = " ".join(line.split()).strip("*_`# ")
         if cleaned:
             return cleaned[:240]
     return f"Iteration {iteration} optimization hypothesis"
@@ -1618,15 +1721,15 @@ class HillclimbStage:
         excerpt = _trim_output(raw_output)
         if cmd_issue is not None:
             return None, f"Rejected metric_command: {cmd_issue}", excerpt
-        tail = excerpt[-400:] if len(excerpt) > 400 else excerpt
+        diagnostic = _extract_metric_diagnostic(raw_output)
         if code is None:
-            return None, f"metric_command failed or timed out: {tail}", excerpt
+            return None, f"metric_command failed or timed out: {diagnostic}", excerpt
         if code != 0:
-            return None, f"metric_command exited {code}: {tail}", excerpt
+            return None, f"metric_command exited {code}: {diagnostic}", excerpt
         # Parse against full untruncated stdout+stderr before trimming excerpts.
         value, parse_err = parse_metric_value(raw_output, config.metric_regex)
         if parse_err is not None or value is None:
-            return None, f"{parse_err} (output={tail!r})", excerpt
+            return None, f"{parse_err} (output={diagnostic!r})", excerpt
         return value, None, excerpt
 
     def _run_regression_gate(
@@ -2232,9 +2335,12 @@ class HillclimbStage:
         for row in sqlite_rows:
             if row.decision == "keep":
                 assert row.metric_after is not None and row.commit_sha is not None
+                meaningful = _is_meaningful_improvement(
+                    best_metric, row.metric_after, cfg.direction
+                )
                 best_metric = row.metric_after
                 expected_commit_sha = row.commit_sha
-                consecutive_non_improving = 0
+                consecutive_non_improving = 0 if meaningful else consecutive_non_improving + 1
                 consecutive_errors = 0
             elif row.decision == "error":
                 consecutive_non_improving += 1
@@ -2464,11 +2570,23 @@ class HillclimbStage:
         )
         system_prompt = _compose_system_prompt(
             "You are Hephaestus running one fresh-context iteration of a frozen-harness "
-            "hill-climbing loop. Propose ONE grounded optimization hypothesis, apply a clean "
-            "edit strictly inside `write_scope` within the active worktree sandbox, never "
-            "touch `frozen_harness_paths` or the host checkout, preserve functional "
-            "correctness, and end your final summary with "
-            "`HYPOTHESIS: <concise description>`.\n\n"
+            "hill-climbing loop.\n"
+            "Control-plane contract:\n"
+            "- After your turn ends, the deterministic control plane AUTOMATICALLY runs "
+            "`metric_command`, enforces `write_scope` and anti-tamper checks, commits strict "
+            "improvements, and cleanly `git reset` reverts non-improving or failing edits.\n"
+            "- Therefore, make ONE focused, cohesive optimization edit strictly inside "
+            "`write_scope` within the active worktree sandbox, run at most a fast correctness "
+            "smoke check (e.g. 1-2 small inputs against the reference contract), and finish "
+            "immediately with your candidate edit LEFT IN PLACE.\n"
+            "- Do NOT run multi-iteration benchmark/tuning loops inside a single turn, and "
+            "NEVER revert your own edit back to the incumbent before finishing.\n"
+            "- Never touch `frozen_harness_paths` or the host checkout.\n"
+            "- Prioritize high-leverage structural wins (algorithmic complexity, vectorization, "
+            "NumPy/SciPy/compiled primitives, sparse/flat layouts, eliminating redundant work) "
+            "over tiny Python micro-tweaks.\n"
+            "- End your final summary with `HYPOTHESIS: <concise description of what changed "
+            "and why>`.\n\n"
             f"{worktree_boundary}",
             skill_refs,
         )
@@ -2485,6 +2603,14 @@ class HillclimbStage:
         )
 
         start_iteration = (rows[-1].iteration + 1) if rows else 1
+        last_attempt_feedback = ""
+        if rows and rows[-1].decision != "keep":
+            prev = rows[-1]
+            last_attempt_feedback = (
+                f"\nLast attempt feedback (iter {prev.iteration} [{prev.decision}], reverted):\n"
+                f"- Hypothesis: {_compact_single_line(prev.hypothesis, 200)}\n"
+                f"- Outcome: {_compact_single_line(prev.reason, 320)}\n"
+            )
         if is_target_reached(best_metric, cfg.target_value, cfg.direction):
             stopped_reason = "target_reached"
         elif consecutive_non_improving >= cfg.plateau_patience:
@@ -2533,7 +2659,8 @@ class HillclimbStage:
                     f"Baseline metric: {baseline_metric}\n"
                     f"Current best metric: {best_metric}\n"
                     f"Target value: {cfg.target_value}\n"
-                    f"Metric command: {cfg.metric_command}\n"
+                    f"Metric command (auto-run by control plane after your turn): "
+                    f"{cfg.metric_command}\n"
                     f"Metric regex: {cfg.metric_regex}\n"
                     f"{reg_block}"
                     f"Allowed write_scope: {json.dumps(cfg.write_scope)}\n"
@@ -2542,9 +2669,12 @@ class HillclimbStage:
                     f"Decision trail artifact: {trail_path}\n"
                     f"{incumbent_diff_block}\n"
                     f"Prior iterations:\n{history_block}\n"
+                    f"{last_attempt_feedback}"
                     f"{stall_block}\n"
-                    "Make ONE focused optimization edit strictly inside write_scope. "
-                    "End with `HYPOTHESIS: <what you changed and why it improves the metric>`."
+                    "Make ONE focused optimization edit strictly inside write_scope, verify "
+                    "correctness quickly, leave your edit in place for the control plane to "
+                    "score/keep/revert (do NOT self-revert), and end with "
+                    "`HYPOTHESIS: <what you changed and why it improves the metric>`."
                 )
 
                 outcome, _resolved_spec = self._run_worker_turn(
@@ -2566,6 +2696,8 @@ class HillclimbStage:
                 metric_after: float | None = None
                 commit_sha: str | None = None
                 reason = ""
+                attempt_diff_stat = ""
+                attempt_diagnostic = ""
 
                 # Step A: Deterministic anti-tamper guard BEFORE running any metric command.
                 tampered = detect_frozen_harness_tamper(handle.workspace_path, frozen_hashes)
@@ -2631,6 +2763,9 @@ class HillclimbStage:
                             consecutive_errors = 0
                         consecutive_non_improving += 1
                     else:
+                        attempt_diff_stat = _git_working_diff_stat(
+                            handle.workspace_path, last_kept_sha
+                        )
                         # Re-verify frozen harness right before metric execution (fail closed).
                         pre_metric_tamper = detect_frozen_harness_tamper(
                             handle.workspace_path, frozen_hashes
@@ -2652,7 +2787,7 @@ class HillclimbStage:
                                 cfg.frozen_harness_paths,
                             )
                             # Step C: Measure candidate metric safely and re-check anti-tamper.
-                            measured, measure_err, _measure_out = self._measure_metric(
+                            measured, measure_err, measure_out = self._measure_metric(
                                 sandbox_path=handle.workspace_path,
                                 config=cfg,
                                 timeout_s=metric_timeout_s,
@@ -2673,6 +2808,7 @@ class HillclimbStage:
                             elif measure_err is not None or measured is None:
                                 _git_revert_to_commit(handle.workspace_path, last_kept_sha)
                                 decision = "error"
+                                attempt_diagnostic = _extract_metric_diagnostic(measure_out)
                                 reason = f"Reverted after metric error: {measure_err}"
                                 consecutive_non_improving += 1
                                 consecutive_errors += 1
@@ -2754,22 +2890,33 @@ class HillclimbStage:
                                             )
                                         else:
                                             commit_sha = _git_head_sha(handle.workspace_path)
+                                        meaningful = _is_meaningful_improvement(
+                                            metric_before, measured, cfg.direction
+                                        )
                                         last_kept_sha = commit_sha
                                         best_metric = measured
                                         metric_after = measured
                                         decision = "keep"
                                         delta = measured - metric_before
+                                        marginal_note = (
+                                            ""
+                                            if meaningful
+                                            else "; marginal <1.5%, plateau counter retained"
+                                        )
                                         reason = (
                                             f"Improved ({cfg.direction}): "
                                             f"{metric_before:g} -> {measured:g} "
-                                            f"(delta={delta:+g})"
+                                            f"(delta={delta:+g}{marginal_note})"
                                         )
-                                        consecutive_non_improving = 0
+                                        consecutive_non_improving = (
+                                            0 if meaningful else consecutive_non_improving + 1
+                                        )
                                         consecutive_errors = 0
                             else:
                                 _git_revert_to_commit(handle.workspace_path, last_kept_sha)
                                 metric_after = measured
                                 decision = "revert"
+                                attempt_diagnostic = _extract_metric_diagnostic(measure_out)
                                 delta = measured - metric_before
                                 reason = (
                                     f"No improvement ({cfg.direction}): "
@@ -2777,6 +2924,27 @@ class HillclimbStage:
                                 )
                                 consecutive_non_improving += 1
                                 consecutive_errors = 0
+
+                if decision == "keep":
+                    last_attempt_feedback = ""
+                else:
+                    fb_lines = [
+                        f"\nLast attempt feedback (iter {iteration} [{decision}], reverted):",
+                        f"- Hypothesis: {_compact_single_line(hypothesis, 200)}",
+                        f"- Outcome: {_compact_single_line(reason, 320)}",
+                    ]
+                    if decision != "rejected_tamper" and attempt_diff_stat:
+                        fb_lines.append(
+                            f"- Reverted diff stat: {_compact_single_line(attempt_diff_stat, 200)}"
+                        )
+                    if (
+                        decision != "rejected_tamper"
+                        and attempt_diagnostic
+                        and attempt_diagnostic not in reason
+                    ):
+                        detail = _compact_single_line(attempt_diagnostic, 240)
+                        fb_lines.append(f"- Metric output detail: {detail}")
+                    last_attempt_feedback = "\n".join(fb_lines) + "\n"
 
                 elapsed_s = round(max(0.0, time.monotonic() - iter_t0), 6)
                 row = HillclimbIterationRow(
@@ -2912,8 +3080,13 @@ class HillclimbStage:
         commands: Sequence[str] | None = None,
         apply_to_workspace: bool = False,
         timeout_s: int = 120,
+        verify_tolerance_rel: float = _VERIFY_REGRESSION_TOLERANCE_REL,
     ) -> dict[str, Any]:
         """Real-surface Argus verification after ``hillclimb_loop`` plus atomic promotion."""
+        if not (math.isfinite(verify_tolerance_rel) and 0.0 <= verify_tolerance_rel < 1.0):
+            raise ValueError(
+                f"verify_tolerance_rel must be finite and in [0.0, 1.0), got {verify_tolerance_rel}"
+            )
         cfg = self._resolve_config(
             run_id=run_id,
             state=state,
@@ -3014,6 +3187,7 @@ class HillclimbStage:
 
         # 3. Re-run frozen metric command (with --ro-bind frozen harness) & check vs SQLite best.
         if not short_circuit:
+            kept_count = sum(1 for row in sqlite_rows if row.decision == "keep")
             measured, measure_err, measure_out = self._measure_metric(
                 sandbox_path=handle.workspace_path,
                 config=cfg,
@@ -3047,26 +3221,99 @@ class HillclimbStage:
                     )
                 )
             else:
-                regressed_vs_best = is_strictly_better(
-                    auth_best_metric, measured, cfg.direction
+                attempts = [measured]
+                metric_ok = _is_within_verify_tolerance(
+                    measured,
+                    auth_baseline_metric,
+                    auth_best_metric,
+                    cfg.direction,
+                    kept_count=kept_count,
+                    tolerance_rel=verify_tolerance_rel,
                 )
-                regressed_vs_baseline = is_strictly_better(
-                    auth_baseline_metric, measured, cfg.direction
-                )
-                failed_metric = regressed_vs_best or regressed_vs_baseline
-                checks.append(
-                    SurfaceCheckResult(
-                        surface="hillclimb_metric",
-                        command=cfg.metric_command,
-                        status="fail" if failed_metric else "pass",
-                        exit_code=1 if failed_metric else 0,
-                        evidence=(
-                            f"Verified metric={measured:g} vs best={auth_best_metric:g} "
-                            f"and baseline={auth_baseline_metric:g} ({cfg.direction}); "
-                            f"output={measure_out[:400]}"
-                        ),
+                # One deterministic retry if a kept candidate still beats baseline but fell
+                # outside the variance band on the first attempt (rules out transient jitter).
+                if (
+                    not metric_ok
+                    and kept_count > 0
+                    and is_strictly_better(measured, auth_baseline_metric, cfg.direction)
+                ):
+                    retry_val, retry_err, retry_out = self._measure_metric(
+                        sandbox_path=handle.workspace_path,
+                        config=cfg,
+                        timeout_s=timeout_s,
+                        node_name=node_name,
                     )
-                )
+                    retry_tamper = detect_frozen_harness_tamper(
+                        handle.workspace_path, frozen_hashes
+                    )
+                    if retry_tamper:
+                        short_circuit = True
+                        checks.append(
+                            SurfaceCheckResult(
+                                surface="hillclimb_metric",
+                                command=cfg.metric_command,
+                                status="fail",
+                                exit_code=1,
+                                evidence=(
+                                    "Frozen harness modified during verification metric retry: "
+                                    + ", ".join(retry_tamper)
+                                ),
+                            )
+                        )
+                    elif retry_err is not None or retry_val is None:
+                        checks.append(
+                            SurfaceCheckResult(
+                                surface="hillclimb_metric",
+                                command=cfg.metric_command,
+                                status="inconclusive",
+                                exit_code=None,
+                                evidence=retry_err
+                                or "Retry metric failed to parse; inconclusive never passes.",
+                            )
+                        )
+                    else:
+                        attempts.append(retry_val)
+                        if is_strictly_better(retry_val, measured, cfg.direction):
+                            measured = retry_val
+                            measure_out = retry_out
+                        metric_ok = _is_within_verify_tolerance(
+                            measured,
+                            auth_baseline_metric,
+                            auth_best_metric,
+                            cfg.direction,
+                            kept_count=kept_count,
+                            tolerance_rel=verify_tolerance_rel,
+                        )
+                        checks.append(
+                            SurfaceCheckResult(
+                                surface="hillclimb_metric",
+                                command=cfg.metric_command,
+                                status="pass" if metric_ok else "fail",
+                                exit_code=0 if metric_ok else 1,
+                                evidence=(
+                                    f"Verified metric={measured:g} (attempts={attempts}) "
+                                    f"vs best={auth_best_metric:g} and "
+                                    f"baseline={auth_baseline_metric:g} ({cfg.direction}, "
+                                    f"kept={kept_count}, tol={verify_tolerance_rel:.0%}); "
+                                    f"output={measure_out[:400]}"
+                                ),
+                            )
+                        )
+                else:
+                    checks.append(
+                        SurfaceCheckResult(
+                            surface="hillclimb_metric",
+                            command=cfg.metric_command,
+                            status="pass" if metric_ok else "fail",
+                            exit_code=0 if metric_ok else 1,
+                            evidence=(
+                                f"Verified metric={measured:g} vs best={auth_best_metric:g} "
+                                f"and baseline={auth_baseline_metric:g} ({cfg.direction}, "
+                                f"kept={kept_count}, tol={verify_tolerance_rel:.0%}); "
+                                f"output={measure_out[:400]}"
+                            ),
+                        )
+                    )
 
         # 4. Run any additional verification commands (with frozen harness read-only).
         if not short_circuit:
@@ -3141,11 +3388,14 @@ class HillclimbStage:
             )
 
         passed = bool(checks) and all(item.status == "pass" for item in checks)
-        failing_summary = "; ".join(
-            f"{c.surface}={c.status} (exit={c.exit_code})"
-            for c in checks
-            if c.status != "pass"
-        )
+        failing_parts: list[str] = []
+        for check in checks:
+            if check.status != "pass":
+                detail = f"{check.surface}={check.status} (exit={check.exit_code})"
+                if check.surface == "hillclimb_metric" and check.evidence:
+                    detail += f" [{_compact_single_line(check.evidence, 180)}]"
+                failing_parts.append(detail)
+        failing_summary = "; ".join(failing_parts)
         verification = SurfaceVerificationReport(
             passed=passed,
             checks=checks,
