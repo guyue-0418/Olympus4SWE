@@ -2523,6 +2523,58 @@ def test_resume_persists_regression_commands_and_rejects_conflicting_override(
     assert [row.decision for row in report.rows] == ["keep", "revert"]
     assert "regression check" in report.rows[1].reason
 
+    # Legacy SQLite baseline (missing `regression_commands` key) accepts caller-supplied commands.
+    repo_legacy = tmp_path / "repo_reg_legacy"
+    _init_opt_repo(repo_legacy)
+    run_legacy = store.create_run(
+        title="Legacy baseline resume",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_hillclimb",
+        workspace_root=repo_legacy,
+    )
+    stage_legacy = HillclimbStage(
+        store=store,
+        workspace_root=repo_legacy,
+        provider=_mock_provider([]),
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sb_legacy",
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_worker_part2)}),
+    )
+    legacy_handle, _legacy_base = stage_legacy._ensure_sandbox(run_legacy)
+    legacy_hashes = snapshot_frozen_harness(legacy_handle.workspace_path, cfg.frozen_harness_paths)
+    legacy_head = _git(legacy_handle.workspace_path, "rev-parse", "HEAD").strip()
+    store.append_event(
+        run_id=run_legacy,
+        stage="hillclimb",
+        event_type="hillclimb.baseline_recorded",
+        actor="hephaestus",
+        payload={
+            "config_id": cfg.config_id,
+            "config_hash": cfg.content_hash,
+            "baseline_metric": 100.0,
+            "best_metric": 100.0,
+            "direction": cfg.direction,
+            "target_value": cfg.target_value,
+            "metric_command": cfg.metric_command,
+            "metric_regex": cfg.metric_regex,
+            "write_scope": list(cfg.write_scope),
+            "base_commit": legacy_head,
+            "frozen_hashes": dict(legacy_hashes),
+            "frozen_harness_hashes": dict(legacy_hashes),
+        },
+    )
+    res_legacy = stage_legacy.hillclimb_loop(
+        run_id=run_legacy,
+        raw_input="Minimize score on legacy baseline",
+        config=cfg,
+        regression_commands=[reg_cmd],
+    )
+    rep_legacy = HillclimbReport.model_validate(res_legacy["hillclimb_report"])
+    assert rep_legacy.best_metric == 100.0
+    assert [row.decision for row in rep_legacy.rows] == ["revert", "revert"]
+    assert "regression check" in rep_legacy.rows[0].reason
+
 
 def test_resume_rebuilds_deleted_worktree_from_sqlite_base_commit_ignoring_host_commits(
     tmp_path: Path,

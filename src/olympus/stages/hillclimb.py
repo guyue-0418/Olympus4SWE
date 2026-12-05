@@ -2249,10 +2249,10 @@ class HillclimbStage:
             else None
         )
         raw_reg_cmds = baseline_payload.get("regression_commands")
-        recorded_regression_commands: list[str] = (
+        recorded_regression_commands: list[str] | None = (
             [str(item).strip() for item in raw_reg_cmds if str(item).strip()]
             if isinstance(raw_reg_cmds, list)
-            else []
+            else None
         )
         return {
             "baseline_payload": baseline_payload,
@@ -2320,18 +2320,21 @@ class HillclimbStage:
         if prior_baseline is not None:
             # Resume/retry on an existing run_id: enforce config_hash parity and preserve rows.
             auth = self._load_authoritative_sqlite_state(run_id, cfg, node_name=node_name)
-            recorded_reg_cmds: list[str] = auth["regression_commands"]
-            if (
-                caller_regression_commands is not None
-                and caller_regression_commands != recorded_reg_cmds
-            ):
-                raise HillclimbPause(
-                    node_name,
-                    "Hillclimb regression_commands disagree with SQLite recorded baseline",
-                    route="blocked",
-                    pause_kind="blocked",
-                )
-            resolved_regression_commands = list(recorded_reg_cmds)
+            recorded_reg_cmds: list[str] | None = auth["regression_commands"]
+            if recorded_reg_cmds is None:
+                resolved_regression_commands = list(caller_regression_commands or [])
+            else:
+                if (
+                    caller_regression_commands is not None
+                    and caller_regression_commands != recorded_reg_cmds
+                ):
+                    raise HillclimbPause(
+                        node_name,
+                        "Hillclimb regression_commands disagree with SQLite recorded baseline",
+                        route="blocked",
+                        pause_kind="blocked",
+                    )
+                resolved_regression_commands = list(recorded_reg_cmds)
             base_commit: str = auth["base_commit"]
             handle, baseline = self._ensure_sandbox(
                 run_id,
