@@ -2382,10 +2382,12 @@ def test_hygiene_pass_r1_protects_scoped_backups_relative_links_transitive_impor
     (ws / "debug_formatter.py").write_text(
         "def format_diag() -> str:\n    return 'ok'\n", "utf-8"
     )
-    # Unsolicited junk that MUST still be removed in the same run.
+    # Unsolicited junk that MUST still be removed in the same run (including editor backups).
     (ws / "IMPLEMENTATION_SUMMARY.md").write_text("# Unsolicited root summary\n", "utf-8")
     (ws / "temp_original.py").write_text("old = 1\n", "utf-8")
     (ws / "app.py.bak").write_text("unsolicited backup\n", "utf-8")
+    (ws / "app.py~").write_text("editor tilde backup\n", "utf-8")
+    (ws / ".app.py.swp").write_text("vim swap\n", "utf-8")
 
     sketch_safe = ArchitectSketch(
         candidate_shapes=[
@@ -2420,8 +2422,16 @@ def test_hygiene_pass_r1_protects_scoped_backups_relative_links_transitive_impor
     assert set(out_safe["craft_changed_paths"]) == expected_preserved
     for rel in expected_preserved:
         assert (ws / rel).is_file(), f"Expected protected deliverable preserved: {rel}"
-    for junk in ("IMPLEMENTATION_SUMMARY.md", "temp_original.py", "app.py.bak"):
+    for junk in (
+        "IMPLEMENTATION_SUMMARY.md",
+        "temp_original.py",
+        "app.py.bak",
+        "app.py~",
+        ".app.py.swp",
+    ):
         assert not (ws / junk).exists(), f"Expected junk removed: {junk}"
+        assert junk not in out_safe["craft_changed_paths"]
+        assert f"diff --git a/{junk} " not in out_safe["craft_diff"]
 
     # Case 2: forbidden backup file must NOT be cleaned before DiffGate.
     run_forb = store.create_run(

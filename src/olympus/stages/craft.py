@@ -61,6 +61,7 @@ from olympus.harness.worktree import (
     clean_ephemeral_artifacts,
     collect_sandbox_changes,
     create_sandbox,
+    is_ephemeral_artifact,
     load_sandbox_baseline,
     remove_sandbox,
     save_sandbox_baseline,
@@ -1178,8 +1179,10 @@ def _classify_self_created_temp_artifact(rel: str) -> _TempArtifactKind | None:
     stem_key = re.sub(r"[\s-]+", "_", stem_lower).strip("_")
     in_fixture_dir = any(part.lower() in _HYGIENE_FIXTURE_DIR_NAMES for part in parts[:-1])
 
-    if suffix_lower in _HYGIENE_BACKUP_SUFFIXES or (
-        len(path.suffixes) >= 2 and path.suffixes[-2].lower() in _HYGIENE_BACKUP_SUFFIXES
+    if (
+        is_ephemeral_artifact(normalized)
+        or suffix_lower in _HYGIENE_BACKUP_SUFFIXES
+        or (len(path.suffixes) >= 2 and path.suffixes[-2].lower() in _HYGIENE_BACKUP_SUFFIXES)
     ):
         return "backup"
 
