@@ -4249,3 +4249,438 @@ def test_arena_degraded_verification_non_blocking_blind_judge_graft_and_promote(
             state={"arena_rubric": _sample_rubric().model_dump(mode="json")},
             strict_scope=True,
         )
+
+
+def test_arena_bare_criteria_array_retry_and_fallback_recovery(tmp_path: Path) -> None:
+    """Issue #299: bare ArenaRubricCriterion arrays trigger explicit retry correction and
+    deterministically recover on retry exhaustion without weakening fail-closed behavior
+    for unrelated JSON.
+    """
+    from olympus.stages.arena import (
+        _extract_bare_rubric_criteria,
+        _recover_rubric_from_raw,
+    )
+
+    bare_criteria_payload = [
+        {"criterion_id": "correctness", "description": "Matches spec contract", "weight": 3.0},
+        {"criterion_id": "simplicity", "description": "Minimal focused diff", "weight": 2.0},
+        {"criterion_id": "clarity", "description": "Readable and maintainable", "weight": 1.0},
+    ]
+    extracted = _extract_bare_rubric_criteria(
+        f"Draft criteria:\n```json\n{json.dumps(bare_criteria_payload)}\n```"
+    )
+    assert extracted is not None
+    assert [c.criterion_id for c in extracted] == ["correctness", "simplicity", "clarity"]
+
+    # Wrapped full ArenaRubric object and invalid arrays must NOT match bare criteria.
+    assert (
+        _extract_bare_rubric_criteria(json.dumps([_sample_rubric().model_dump(mode="json")]))
+        is None
+    )
+    assert _extract_bare_rubric_criteria("[1, 2, 3]") is None
+    assert _extract_bare_rubric_criteria(json.dumps(bare_criteria_payload[:2])) is None
+
+    # Deduplication + cap at 6 criteria.
+    seven_items = [
+        {"criterion_id": f"c{idx}", "description": f"Criterion {idx}", "weight": 1.0}
+        for idx in range(1, 8)
+    ] + [{"criterion_id": "c1", "description": "Duplicate c1", "weight": 1.0}]
+    deduped = _extract_bare_rubric_criteria(json.dumps(seven_items))
+    assert deduped is not None
+    assert [c.criterion_id for c in deduped] == ["c1", "c2", "c3", "c4", "c5", "c6"]
+
+    # Partial dict missing write_scope / verification_plan recovers with defaults.
+    partial_recovered = _recover_rubric_from_raw(
+        json.dumps({"criteria": bare_criteria_payload, "summary": "partial rubric"}),
+        write_scope=["calc.py"],
+        verification_plan=[f"{sys.executable} -m unittest test_calc.py"],
+    )
+    assert partial_recovered is not None
+    partial_rubric, used_fallback_plan = partial_recovered
+    assert used_fallback_plan is True
+    assert partial_rubric.write_scope == ["calc.py"]
+    assert partial_rubric.verification_plan == [f"{sys.executable} -m unittest test_calc.py"]
+
+    def _worker_fix(req: DriverTurnRequest) -> str:
+        (req.workspace_path / "calc.py").write_text(
+            "def compute(x: int, y: int) -> int:\n    return x + y\n",
+            encoding="utf-8",
+        )
+        return "ok"
+
+    def _judge_pick(req: DriverTurnRequest) -> str:
+        del req
+        return ArenaVerdict(
+            winner_id="cand_1",
+            scores={
+                "cand_1": {"correctness": 9.5, "simplicity": 9.0, "clarity": 9.0},
+                "cand_2": {"correctness": 9.0, "simplicity": 8.5, "clarity": 8.5},
+            },
+            convergence_mode="single_winner",
+            rationale="cand_1 wins cleanly.",
+        ).model_dump_json()
+
+    store = RunStore(tmp_path / "olympus.db")
+
+    # Sub-case A: bare criteria array on attempt 1 -> retry prompt explicitly instructs wrapping
+    # under "criteria" + "write_scope" + "verification_plan" -> attempt 2 returns full rubric.
+    repo_a = tmp_path / "repo_a"
+    _init_demo_repo(repo_a)
+    run_a = store.create_run(
+        title="Arena bare criteria retry success",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    rubric_reqs_a: list[DriverTurnRequest] = []
+
+    def _arch_retry_fix(req: DriverTurnRequest) -> str:
+        rubric_reqs_a.append(req)
+        if len(rubric_reqs_a) == 1:
+            return json.dumps(bare_criteria_payload)
+        return _sample_rubric().model_dump_json()
+
+    stage_a = ArenaStage(
+        store=store,
+        workspace_root=repo_a,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "art_a",
+        sandbox_root=tmp_path / "sb_a",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", _arch_retry_fix),
+                "worker": _ScriptedDriver("worker", _worker_fix),
+                "judge": _ScriptedDriver("judge", _judge_pick),
+            }
+        ),
+    )
+    out_a = stage_a.arena_race(
+        run_id=run_a,
+        raw_input="Fix calc.compute.",
+        state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+        strict_scope=False,
+    )
+    assert out_a["route"] == "pass"
+    assert len(rubric_reqs_a) == 2
+    assert "bare JSON array" in rubric_reqs_a[1].user_prompt
+    assert '"write_scope"' in rubric_reqs_a[1].user_prompt
+
+    # Sub-case B: bare criteria array on attempt 1 AND garbled output on attempt 2 -> recovers
+    # valid criteria from attempt 1 with repo-grounded write_scope and existing test command.
+    repo_b = tmp_path / "repo_b"
+    _init_demo_repo(repo_b)
+    run_b = store.create_run(
+        title="Arena bare criteria exhausted fallback",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    rubric_calls_b = 0
+
+    def _arch_persistent_bare(req: DriverTurnRequest) -> str:
+        nonlocal rubric_calls_b
+        del req
+        rubric_calls_b += 1
+        if rubric_calls_b == 1:
+            return json.dumps(bare_criteria_payload)
+        return "Sorry, I still could not format the JSON object."
+
+    stage_b = ArenaStage(
+        store=store,
+        workspace_root=repo_b,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "art_b",
+        sandbox_root=tmp_path / "sb_b",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", _arch_persistent_bare),
+                "worker": _ScriptedDriver("worker", _worker_fix),
+                "judge": _ScriptedDriver("judge", _judge_pick),
+            }
+        ),
+    )
+    out_b = stage_b.arena_race(
+        run_id=run_b,
+        raw_input="Fix calc.compute.",
+        state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+        strict_scope=False,
+    )
+    assert out_b["route"] == "pass"
+    assert rubric_calls_b == 2
+    assert out_b["arena_rubric"]["write_scope"] == ["calc.py", "test_calc.py"]
+    assert any("test_calc.py" in cmd for cmd in out_b["arena_rubric"]["verification_plan"])
+
+    # Sub-case C: unrelated bare JSON array ([1, 2, 3]) still fails closed with CraftPause.
+    repo_c = tmp_path / "repo_c"
+    _init_demo_repo(repo_c)
+    run_c = store.create_run(
+        title="Arena non-criteria array fail closed",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    stage_c = ArenaStage(
+        store=store,
+        workspace_root=repo_c,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "art_c",
+        sandbox_root=tmp_path / "sb_c",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", lambda _r: "[1, 2, 3]"),
+                "worker": _ScriptedDriver("worker", _worker_fix),
+                "judge": _ScriptedDriver("judge", _judge_pick),
+            }
+        ),
+    )
+    with pytest.raises(CraftPause, match="failed structured JSON parsing"):
+        stage_c.arena_race(
+            run_id=run_c,
+            raw_input="Fix calc.compute.",
+            state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+            strict_scope=False,
+        )
+
+
+def test_arena_rubric_missing_test_path_degrades_only_under_strict_scope_false(
+    tmp_path: Path,
+) -> None:
+    """Issue #299: under strict_scope=False, missing verification_plan test targets degrade to
+    an existing discovered test command (or empty degraded verification when no tests exist),
+    while disallowed commands and strict_scope=True remain strictly fail-closed.
+    """
+    store = RunStore(tmp_path / "olympus.db")
+
+    def _worker_fix(req: DriverTurnRequest) -> str:
+        (req.workspace_path / "calc.py").write_text(
+            "def compute(x: int, y: int) -> int:\n    return x + y\n",
+            encoding="utf-8",
+        )
+        return "ok"
+
+    def _judge_pick(req: DriverTurnRequest) -> str:
+        del req
+        return ArenaVerdict(
+            winner_id="cand_1",
+            scores={
+                "cand_1": {"correctness": 9.5, "simplicity": 9.0, "clarity": 9.0},
+                "cand_2": {"correctness": 9.0, "simplicity": 8.5, "clarity": 8.5},
+            },
+            convergence_mode="single_winner",
+            rationale="cand_1 wins cleanly.",
+        ).model_dump_json()
+
+    # Sub-case A: strict_scope=False + existing test file -> missing test path degrades cleanly
+    # to discovered existing test (without carrying stale -k flags) and completes end-to-end.
+    repo_a = tmp_path / "repo_a"
+    _init_demo_repo(repo_a)
+    run_a = store.create_run(
+        title="Arena missing test fallback to existing test",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    missing_rubric_json = _sample_rubric().model_copy(
+        update={
+            "verification_plan": [
+                f"{sys.executable} -m unittest test/cmd/develop/test_stub_generator.py"
+            ]
+        }
+    ).model_dump_json()
+    stage_a = ArenaStage(
+        store=store,
+        workspace_root=repo_a,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "art_a",
+        sandbox_root=tmp_path / "sb_a",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", lambda _r: missing_rubric_json),
+                "worker": _ScriptedDriver("worker", _worker_fix),
+                "judge": _ScriptedDriver("judge", _judge_pick),
+            }
+        ),
+    )
+    out_a = stage_a.arena_race(
+        run_id=run_a,
+        raw_input="Fix calc.compute.",
+        state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+        strict_scope=False,
+    )
+    assert out_a["route"] == "pass"
+    assert out_a["arena_rubric"]["verification_plan"] == [
+        f"{sys.executable} -m unittest test_calc.py"
+    ]
+    assert out_a["architect_sketch"] is not None
+
+    # Sub-case B: strict_scope=False + ZERO existing test files -> degrades to empty effective
+    # verification commands, Blind Judge still selects winner, and verify_surface promotes it.
+    repo_b = tmp_path / "repo_b"
+    _init_demo_repo(repo_b)
+    (repo_b / "test_calc.py").unlink()
+    subprocess.run(["git", "add", "-A"], cwd=repo_b, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "remove tests"],
+        cwd=repo_b,
+        check=True,
+        capture_output=True,
+    )
+    run_b = store.create_run(
+        title="Arena missing test fallback with zero repo tests",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    worker_prompts_b: list[str] = []
+
+    def _worker_record_b(req: DriverTurnRequest) -> str:
+        worker_prompts_b.append(req.user_prompt)
+        return _worker_fix(req)
+
+    art_b = tmp_path / "art_b"
+    sb_b = tmp_path / "sb_b"
+    drivers_b = ExecutionDriversConfig.resolve(
+        stage_driver="auto",
+        worker_driver="worker",
+        reviewer_driver="judge",
+        role_drivers={"architect": "arch"},
+    )
+    reg_b = DriverRegistry(
+        {
+            "arch": _ScriptedDriver("arch", lambda _r: missing_rubric_json),
+            "worker": _ScriptedDriver("worker", _worker_record_b),
+            "judge": _ScriptedDriver("judge", _judge_pick),
+        }
+    )
+    stage_b = ArenaStage(
+        store=store,
+        workspace_root=repo_b,
+        provider=MockLLMProvider([]),
+        artifacts_root=art_b,
+        sandbox_root=sb_b,
+        execution_drivers=drivers_b,
+        driver_registry=reg_b,
+    )
+    out_b = stage_b.arena_race(
+        run_id=run_b,
+        raw_input="Fix calc.compute.",
+        state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+        strict_scope=False,
+    )
+    assert out_b["route"] == "pass"
+    assert out_b["architect_sketch"] is None
+    assert worker_prompts_b and all("Verification commands: []" in p for p in worker_prompts_b)
+
+    from olympus.stages.craft import CraftStage
+
+    craft_b = CraftStage(
+        store=store,
+        workspace_root=repo_b,
+        provider=MockLLMProvider([]),
+        artifacts_root=art_b,
+        sandbox_root=sb_b,
+        execution_drivers=drivers_b,
+        driver_registry=reg_b,
+    )
+    verify_out_b = craft_b.verify_surface(
+        run_id=run_b,
+        state=out_b,
+        apply_to_workspace=True,
+        require_commands=False,
+    )
+    assert verify_out_b["route"] == "pass"
+    assert "return x + y" in (repo_b / "calc.py").read_text(encoding="utf-8")
+
+    # Sub-case C: disallowed command under strict_scope=False still fails closed with CraftPause.
+    repo_c = tmp_path / "repo_c"
+    _init_demo_repo(repo_c)
+    run_c = store.create_run(
+        title="Arena disallowed command still fails closed",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    disallowed_json = _sample_rubric().model_copy(
+        update={"verification_plan": ["git status --porcelain"]}
+    ).model_dump_json()
+    stage_c = ArenaStage(
+        store=store,
+        workspace_root=repo_c,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "art_c",
+        sandbox_root=tmp_path / "sb_c",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", lambda _r: disallowed_json),
+                "worker": _ScriptedDriver("worker", _worker_fix),
+                "judge": _ScriptedDriver("judge", _judge_pick),
+            }
+        ),
+    )
+    with pytest.raises(CraftPause, match="failed deterministic validation"):
+        stage_c.arena_race(
+            run_id=run_c,
+            raw_input="Fix calc.compute.",
+            state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+            strict_scope=False,
+        )
+
+    # Sub-case D: strict_scope=True still fails closed on missing test paths.
+    repo_d = tmp_path / "repo_d"
+    _init_demo_repo(repo_d)
+    run_d = store.create_run(
+        title="Arena strict_scope=True missing test fails closed",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    stage_d = ArenaStage(
+        store=store,
+        workspace_root=repo_d,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "art_d",
+        sandbox_root=tmp_path / "sb_d",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", lambda _r: missing_rubric_json),
+                "worker": _ScriptedDriver("worker", _worker_fix),
+                "judge": _ScriptedDriver("judge", _judge_pick),
+            }
+        ),
+    )
+    with pytest.raises(CraftPause, match="failed deterministic validation"):
+        stage_d.arena_race(
+            run_id=run_d,
+            raw_input="Fix calc.compute.",
+            state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+            strict_scope=True,
+        )

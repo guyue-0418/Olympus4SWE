@@ -26,6 +26,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -40,6 +41,7 @@ from olympus.core.contracts import (
     ArenaCandidateResult,
     ArenaGraftItem,
     ArenaRubric,
+    ArenaRubricCriterion,
     ArenaVerdict,
     BudgetLedger,
     BudgetPolicy,
@@ -58,7 +60,7 @@ from olympus.harness.driver import (
     default_driver_factories,
     resolve_driver_spec,
 )
-from olympus.harness.parsing import TurnCancelledError, parse_model_json
+from olympus.harness.parsing import TurnCancelledError, parse_model_json, strip_schema_meta_keys
 from olympus.harness.structured import (
     StructuredTurnError,
     _is_non_retryable_stop_reason,
@@ -484,6 +486,88 @@ def _discover_existing_test_paths(
     return test_files[:max_files]
 
 
+def _extract_python_test_runner(raw_cmd: str) -> list[str] | None:
+    """Extract a clean allowlisted Python test runner prefix without target-specific flags."""
+    try:
+        tokens = shlex.split(raw_cmd)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    bin_name = Path(tokens[0]).name.lower()
+    if bin_name == "pytest":
+        return [tokens[0], "-q"]
+    if bin_name == "uv" and len(tokens) >= 3 and tokens[1] == "run":
+        idx = 2
+        while idx < len(tokens) and tokens[idx] in {
+            "--no-sync",
+            "--frozen",
+            "--offline",
+            "--quiet",
+        }:
+            idx += 1
+        if idx < len(tokens) and Path(tokens[idx]).name.lower() == "pytest":
+            return [*tokens[: idx + 1], "-q"]
+        return None
+    if (
+        re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", bin_name)
+        and len(tokens) >= 3
+        and tokens[1] == "-m"
+    ):
+        mod = tokens[2].lower()
+        if mod == "pytest":
+            return [tokens[0], "-m", "pytest", "-q"]
+        if mod == "unittest":
+            return [tokens[0], "-m", "unittest"]
+    return None
+
+
+def _build_existing_test_command(
+    test_path: str,
+    *,
+    workspace_root: Path,
+    preferred_commands: Sequence[str] = (),
+) -> str | None:
+    """Build an allowlisted runner command for an existing repo-relative test file."""
+    prefixes: list[list[str]] = []
+    seen_prefixes: set[tuple[str, ...]] = set()
+    for raw_cmd in preferred_commands:
+        extracted = _extract_python_test_runner(raw_cmd)
+        if extracted is not None:
+            key = tuple(extracted)
+            if key not in seen_prefixes:
+                seen_prefixes.add(key)
+                prefixes.append(extracted)
+    for default_prefix in (
+        ["pytest", "-q"],
+        [sys.executable, "-m", "unittest"],
+    ):
+        key = tuple(default_prefix)
+        if key not in seen_prefixes:
+            seen_prefixes.add(key)
+            prefixes.append(default_prefix)
+
+    unresolved_fallback: str | None = None
+    for prefix in prefixes:
+        cmd = shlex.join([*prefix, test_path])
+        if _validate_substantive_command(cmd) is not None:
+            continue
+        argv, argv_issue = _parse_sandboxed_repro_argv(
+            cmd,
+            host_root=workspace_root,
+            sandbox_root=workspace_root,
+        )
+        if argv_issue is not None or argv is None:
+            continue
+        if _missing_verification_targets(argv, workspace_root=workspace_root, write_scope=()):
+            continue
+        if "/" in argv[0] or "\\" in argv[0]:
+            return cmd
+        if unresolved_fallback is None:
+            unresolved_fallback = cmd
+    return unresolved_fallback
+
+
 def _filter_allowed_verification_plan(
     commands: Sequence[str],
     *,
@@ -584,6 +668,134 @@ def _degraded_graft_regressed(
                 f"command `{g_out.command}` introduced fatal error "
                 f"(winner exit={w_out.exit_code}, graft exit={g_out.exit_code})"
             )
+    return None
+
+
+def _validate_bare_criteria_items(items: Sequence[Any]) -> list[ArenaRubricCriterion] | None:
+    """Validate a bare list of ArenaRubricCriterion dicts, deduplicating and capping to 3..6."""
+    if len(items) < 3:
+        return None
+    deduped: list[ArenaRubricCriterion] = []
+    seen_ids: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        try:
+            criterion = ArenaRubricCriterion.model_validate(strip_schema_meta_keys(item))
+        except ValidationError:
+            return None
+        if criterion.criterion_id not in seen_ids:
+            seen_ids.add(criterion.criterion_id)
+            deduped.append(criterion)
+    if len(deduped) < 3:
+        return None
+    return deduped[:6]
+
+
+def _extract_bare_rubric_criteria(raw_content: str) -> list[ArenaRubricCriterion] | None:
+    """Extract a top-level bare JSON array of valid ArenaRubricCriterion objects from model text."""
+    decoder = json.JSONDecoder()
+    array_candidates: list[list[Any]] = []
+    idx = 0
+    length = len(raw_content)
+    while idx < length:
+        ch = raw_content[idx]
+        if ch in ("{", "["):
+            try:
+                obj, end = decoder.raw_decode(raw_content, idx)
+            except json.JSONDecodeError:
+                idx += 1
+                continue
+            if isinstance(obj, list):
+                array_candidates.append(obj)
+            idx = max(end, idx + 1)
+            continue
+        idx += 1
+    for candidate_list in reversed(array_candidates):
+        criteria = _validate_bare_criteria_items(candidate_list)
+        if criteria is not None:
+            return criteria
+    return None
+
+
+def _recover_rubric_from_raw(
+    raw_content: str,
+    *,
+    write_scope: Sequence[str],
+    verification_plan: Sequence[str],
+) -> tuple[ArenaRubric, bool] | None:
+    """Recover an ArenaRubric from a bare criteria array or partial object missing defaults.
+
+    Returns ``(rubric, used_fallback_verification_plan)`` when recovery succeeds, else ``None``.
+    """
+    clean_scope = [item.strip() for item in write_scope if item.strip()]
+    clean_plan = [item.strip() for item in verification_plan if item.strip()]
+    if not clean_scope or not clean_plan:
+        return None
+
+    bare_criteria = _extract_bare_rubric_criteria(raw_content)
+    if bare_criteria is not None:
+        return (
+            ArenaRubric(
+                criteria=bare_criteria,
+                write_scope=clean_scope,
+                verification_plan=clean_plan,
+                summary=(
+                    "Recovered ArenaRubric from bare criteria array with deterministic "
+                    "scope/verification defaults."
+                ),
+            ),
+            True,
+        )
+
+    decoder = json.JSONDecoder()
+    dict_candidates: list[dict[str, Any]] = []
+    idx = 0
+    length = len(raw_content)
+    while idx < length:
+        ch = raw_content[idx]
+        if ch in ("{", "["):
+            try:
+                obj, end = decoder.raw_decode(raw_content, idx)
+            except json.JSONDecodeError:
+                idx += 1
+                continue
+            if isinstance(obj, dict):
+                dict_candidates.append(obj)
+            idx = max(end, idx + 1)
+            continue
+        idx += 1
+
+    for raw_dict in reversed(dict_candidates):
+        cleaned = strip_schema_meta_keys(raw_dict)
+        if not isinstance(cleaned, dict):
+            continue
+        raw_criteria = cleaned.get("criteria")
+        if not isinstance(raw_criteria, list):
+            continue
+        criteria = _validate_bare_criteria_items(raw_criteria)
+        if criteria is None:
+            continue
+        payload = dict(cleaned)
+        payload["criteria"] = [c.model_dump(mode="json") for c in criteria]
+        existing_scope = payload.get("write_scope")
+        if not (
+            isinstance(existing_scope, list)
+            and any(isinstance(item, str) and item.strip() for item in existing_scope)
+        ):
+            payload["write_scope"] = clean_scope
+        existing_plan = payload.get("verification_plan")
+        used_fallback_plan = False
+        if not (
+            isinstance(existing_plan, list)
+            and any(isinstance(item, str) and item.strip() for item in existing_plan)
+        ):
+            payload["verification_plan"] = clean_plan
+            used_fallback_plan = True
+        try:
+            return ArenaRubric.model_validate(payload), used_fallback_plan
+        except ValidationError:
+            continue
     return None
 
 
@@ -1008,7 +1220,11 @@ class ArenaStage:
         validation_instruction: str = "Fix all violations and return valid JSON.",
         transform: Callable[[T], T] | None = None,
         validator: Callable[[T], Sequence[str]] | None = None,
-        on_validation_exhausted: Callable[[T, list[str]], T] | None = None,
+        parse_error_feedback: (
+            Callable[[str, Exception], tuple[list[str], str] | None] | None
+        ) = None,
+        on_parse_exhausted: Callable[[Sequence[str], Exception], T | None] | None = None,
+        on_validation_exhausted: Callable[[T, list[str]], T | None] | None = None,
     ) -> tuple[T, str]:
         driver, driver_model, resolved_spec = self._resolve_role_driver(
             run_id=run_id,
@@ -1024,6 +1240,7 @@ class ArenaStage:
         synthesized_after_cap = False
         retries_used = 0
         attempt = 0
+        raw_outputs: list[str] = []
         while True:
             attempt += 1
             snap = self.store.get_run(run_id)
@@ -1089,29 +1306,49 @@ class ArenaStage:
                     f"{driver.name} driver stopped before returning {model_cls.__name__}: "
                     f"{outcome.stop_reason}"
                 )
+            raw_outputs.append(outcome.final_content)
             try:
                 candidate = _parse_arena_model_json(outcome.final_content, model_cls)
             except (json.JSONDecodeError, ValidationError) as exc:
                 if retries_used < max_retries:
                     retries_used += 1
+                    feedback = (
+                        parse_error_feedback(outcome.final_content, exc)
+                        if parse_error_feedback is not None
+                        else None
+                    )
+                    if feedback is not None:
+                        errors, instruction = feedback
+                    else:
+                        errors = [f"output is not valid {model_cls.__name__} JSON: {exc}"]
+                        instruction = (
+                            "Do NOT call any tools. Fix ONLY the JSON/schema errors in the "
+                            "previous draft and output a single raw JSON object."
+                        )
                     prompt = _validation_prompt(
                         user_prompt,
                         validation_header,
-                        [f"output is not valid {model_cls.__name__} JSON: {exc}"],
-                        "Do NOT call any tools. Fix ONLY the JSON/schema errors in the previous "
-                        "draft and output a single raw JSON object.",
+                        errors,
+                        instruction,
                         previous_output=outcome.final_content,
                     )
                     turn_disable_tools = True if disable_tools else disable_tools_supported
                     turn_max_steps = 2
                     continue
-                raise CraftPause(
-                    node_name,
-                    f"{model_cls.__name__} failed structured JSON parsing from {driver.name}: "
-                    f"{exc}",
-                    route="blocked",
-                    pause_kind="blocked",
-                ) from exc
+                recovered = (
+                    on_parse_exhausted(raw_outputs, exc)
+                    if on_parse_exhausted is not None
+                    else None
+                )
+                if recovered is None:
+                    raise CraftPause(
+                        node_name,
+                        f"{model_cls.__name__} failed structured JSON parsing from {driver.name}: "
+                        f"{exc}",
+                        route="blocked",
+                        pause_kind="blocked",
+                    ) from exc
+                candidate = recovered
             if transform is not None:
                 candidate = transform(candidate)
             violations = list(validator(candidate)) if validator is not None else []
@@ -1130,7 +1367,9 @@ class ArenaStage:
                 turn_max_steps = 2
                 continue
             if on_validation_exhausted is not None:
-                return on_validation_exhausted(candidate, violations), resolved_spec
+                degraded_candidate = on_validation_exhausted(candidate, violations)
+                if degraded_candidate is not None:
+                    return degraded_candidate, resolved_spec
             raise CraftPause(
                 node_name,
                 f"{model_cls.__name__} failed deterministic validation: {'; '.join(violations)}",
@@ -1288,7 +1527,8 @@ class ArenaStage:
         node_name: str,
         skill_refs: Sequence[str],
         max_steps: int | None,
-    ) -> ArenaRubric:
+        strict_scope: bool = True,
+    ) -> tuple[ArenaRubric, bool]:
         existing = state.get("arena_rubric")
         if existing is not None:
             rubric = (
@@ -1307,7 +1547,7 @@ class ArenaStage:
             ]
             if norm_plan and norm_plan != rubric.verification_plan:
                 updates["verification_plan"] = norm_plan
-            return rubric.model_copy(update=updates) if updates else rubric
+            return (rubric.model_copy(update=updates) if updates else rubric), False
 
         toolkit = WorkspaceToolkit(
             self.workspace_root, read_only=True, env_root=self.workspace_root
@@ -1330,20 +1570,22 @@ class ArenaStage:
         )
         constraints_block = _format_constraints_block(constraints)
         system_prompt = _compose_system_prompt(
-            "You are Athena (Arena Rubric Architect). Produce ONLY valid ArenaRubric JSON "
-            "with 3 to 6 distinct weighted criteria, a tight repo-relative write_scope "
-            "(NEVER absolute paths like '/testbed/...', e.g. ['src/app.py']), and 1 to 3 "
-            "concrete executable verification_plan commands to judge competing candidate "
-            "implementations. Every verification_plan command MUST ONLY invoke an allowlisted "
-            "test/check runner directly (`pytest`, `python -m unittest`, `python -m pytest`, "
-            "`ruff check`, `mypy`, `go test`, `cargo test`, `npm test`, `pnpm test`) with "
-            "repo-relative paths ONLY (NEVER host absolute paths like '/testbed/...'), "
-            "NO shell metacharacters (`;`, `&&`, `|`, `>`), NO `git`, NO `py_compile`, "
-            "and NO inline code flags (`-c`, `-e`, `--eval`). Every `.py` test path in "
-            "verification_plan MUST already exist in the repository (pick fast, relevant "
-            "existing tests from the repository test list to guard against regressions) "
-            "unless that exact file is listed in write_scope. Start your response directly "
-            "with `{` and end with `}` (no prose, no markdown fences, and no JSON arrays).",
+            "You are Athena (Arena Rubric Architect). Produce ONLY a single top-level "
+            "ArenaRubric JSON object with required keys `criteria` (3 to 6 distinct weighted "
+            "criterion objects), `write_scope` (non-empty tight repo-relative paths, NEVER "
+            "absolute paths like '/testbed/...', e.g. ['src/app.py']), `verification_plan` "
+            "(1 to 3 concrete executable verification commands), and `summary` (string). "
+            "NEVER return a bare JSON array `[...]` of criteria. Every verification_plan "
+            "command MUST ONLY invoke an allowlisted test/check runner directly (`pytest`, "
+            "`python -m unittest`, `python -m pytest`, `ruff check`, `mypy`, `go test`, "
+            "`cargo test`, `npm test`, `pnpm test`) with repo-relative paths ONLY (NEVER host "
+            "absolute paths like '/testbed/...'), NO shell metacharacters (`;`, `&&`, `|`, `>`), "
+            "NO `git`, NO `py_compile`, and NO inline code flags (`-c`, `-e`, `--eval`). Every "
+            "`.py` test path in verification_plan MUST already exist in the repository (pick "
+            "fast, relevant existing tests from the repository test list to guard against "
+            "regressions) unless that exact file is listed in write_scope. Start your response "
+            "directly with `{` and end with `}` (no prose, no markdown fences, and no bare JSON "
+            "arrays).",
             skill_refs,
         )
         user_prompt = (
@@ -1404,6 +1646,109 @@ class ArenaStage:
                     )
             return issues
 
+        raw_fallback_scope: list[str] = list(scope_paths)
+        if evidence is not None:
+            raw_fallback_scope.extend(evidence.candidate_files)
+        fallback_write_scope = [
+            path
+            for path in _normalize_write_scope(raw_fallback_scope, self.workspace_root)
+            if not Path(path).is_absolute() and ".." not in Path(path).parts
+        ]
+        if not fallback_write_scope and not strict_scope:
+            fallback_write_scope = ["."]
+        fallback_existing_cmd = (
+            _build_existing_test_command(existing_tests[0], workspace_root=self.workspace_root)
+            if existing_tests
+            else None
+        )
+        rubric_verification_degraded = False
+
+        def _rubric_parse_feedback(
+            raw_content: str, exc: Exception
+        ) -> tuple[list[str], str] | None:
+            if (
+                _extract_bare_rubric_criteria(raw_content) is not None
+                or raw_content.lstrip().startswith("[")
+            ):
+                return (
+                    [
+                        "output was a bare JSON array `[...]` instead of a top-level "
+                        f"ArenaRubric JSON object `{{...}}`: {exc}"
+                    ],
+                    'Do NOT call any tools. Wrap your criteria list inside a single top-level '
+                    'JSON object with keys {"criteria": [...], "write_scope": [...], '
+                    '"verification_plan": [...], "summary": "..."} and output ONLY that JSON '
+                    "object.",
+                )
+            return None
+
+        def _recover_on_parse_exhausted(
+            raw_outputs: Sequence[str],
+            _exc: Exception,
+        ) -> ArenaRubric | None:
+            nonlocal rubric_verification_degraded
+            if not fallback_write_scope:
+                return None
+            if fallback_existing_cmd is not None:
+                fallback_plan = [fallback_existing_cmd]
+                degraded_placeholder = False
+            elif not strict_scope:
+                fallback_plan = [shlex.join([sys.executable, "-m", "unittest", "discover"])]
+                degraded_placeholder = True
+            else:
+                return None
+            for raw_text in reversed(raw_outputs):
+                recovered = _recover_rubric_from_raw(
+                    raw_text,
+                    write_scope=fallback_write_scope,
+                    verification_plan=fallback_plan,
+                )
+                if recovered is not None:
+                    rubric_obj, used_fallback_plan = recovered
+                    if used_fallback_plan:
+                        rubric_verification_degraded = degraded_placeholder
+                    return rubric_obj
+            return None
+
+        def _degrade_missing_tests_on_exhausted(
+            candidate: ArenaRubric,
+            _violations: list[str],
+        ) -> ArenaRubric | None:
+            nonlocal rubric_verification_degraded
+            if self._run_command is not _run_sandbox_command:
+                return None
+            # Never bypass security/allowlist violations; only degrade missing test targets.
+            has_missing_target = False
+            for raw_cmd in candidate.verification_plan:
+                if _validate_substantive_command(raw_cmd) is not None:
+                    return None
+                argv, argv_issue = _parse_sandboxed_repro_argv(
+                    raw_cmd,
+                    host_root=self.workspace_root,
+                    sandbox_root=self.workspace_root,
+                )
+                if argv_issue is not None or argv is None:
+                    return None
+                if _missing_verification_targets(
+                    argv,
+                    workspace_root=self.workspace_root,
+                    write_scope=candidate.write_scope,
+                ):
+                    has_missing_target = True
+            if not has_missing_target:
+                return None
+            if existing_tests:
+                existing_cmd = _build_existing_test_command(
+                    existing_tests[0],
+                    workspace_root=self.workspace_root,
+                    preferred_commands=candidate.verification_plan,
+                )
+                if existing_cmd is not None:
+                    rubric_verification_degraded = False
+                    return candidate.model_copy(update={"verification_plan": [existing_cmd]})
+            rubric_verification_degraded = True
+            return candidate
+
         rubric_disable_tools = evidence is not None
         if rubric_disable_tools:
             rubric_max_steps: int | None = _RUBRIC_MAX_STEPS_WITH_EVIDENCE
@@ -1434,8 +1779,13 @@ class ArenaStage:
             ),
             transform=_normalize_rubric,
             validator=_validate_rubric,
+            parse_error_feedback=_rubric_parse_feedback,
+            on_parse_exhausted=_recover_on_parse_exhausted,
+            on_validation_exhausted=(
+                None if strict_scope else _degrade_missing_tests_on_exhausted
+            ),
         )
-        return _normalize_rubric(rubric)
+        return _normalize_rubric(rubric), rubric_verification_degraded
 
     # ------------------------------------------------------------------ candidate execution
 
@@ -1457,6 +1807,7 @@ class ArenaStage:
         strict_scope: bool,
         max_steps: int | None,
         verify_timeout_s: int,
+        verification_commands: Sequence[str] | None = None,
         handle_group: _RaceHandleGroup | None = None,
     ) -> tuple[ArenaCandidateResult, str, list[_CommandOutcome]]:
         remapped_input = _remap_host_workspace_paths(
@@ -1502,6 +1853,11 @@ class ArenaStage:
             if strict_scope
             else "Suggested write_scope (advisory; keep edits focused and respect forbidden_globs)"
         )
+        active_verification_commands = (
+            list(rubric.verification_plan)
+            if verification_commands is None
+            else list(verification_commands)
+        )
         # Keep private judge rubric criteria/weights withheld from candidates (t3-pstack arena
         # contract: candidates see only the task, grounding, scope constraints, and checks).
         user_prompt = (
@@ -1513,7 +1869,7 @@ class ArenaStage:
             f"EvidenceBrief:\n{evidence_block}\n\n"
             f"{scope_label}: {json.dumps(rubric.write_scope)}\n"
             f"Forbidden globs: {json.dumps(rubric.forbidden_globs)}\n"
-            f"Verification commands: {json.dumps(rubric.verification_plan)}"
+            f"Verification commands: {json.dumps(active_verification_commands)}"
         )
 
         _, driver_spec = self._resolve_role_driver_spec(candidate_role)
@@ -1629,7 +1985,7 @@ class ArenaStage:
                         )
                     verified, exit_code, excerpt, command_outcomes = self._verify_candidate_sandbox(
                         handle=handle,
-                        commands=rubric.verification_plan,
+                        commands=active_verification_commands,
                         timeout_s=verify_timeout_s,
                         node_name=node_name,
                     )
@@ -1978,6 +2334,7 @@ class ArenaStage:
         max_graft_items: int,
         verification_degraded: bool = False,
         winner_outcomes: Sequence[_CommandOutcome] = (),
+        verification_commands: Sequence[str] | None = None,
     ) -> tuple[str, list[str], list[ArenaGraftItem], bool]:
         if len(verdict.graft_items) > max_graft_items:
             raise CraftPause(
@@ -2145,6 +2502,11 @@ class ArenaStage:
             if strict_scope
             else "Suggested write_scope (advisory; respect forbidden_globs)"
         )
+        active_verification_commands = (
+            list(rubric.verification_plan)
+            if verification_commands is None
+            else list(verification_commands)
+        )
         user_prompt = (
             f"Sandbox Root (ALL reads, edits, and commands MUST stay inside this directory; "
             f"NEVER edit `{self.workspace_root}`): {graft_handle.workspace_path}\n"
@@ -2152,7 +2514,7 @@ class ArenaStage:
             f"Goal:\n{remapped_input}{constraints_block}\n\n"
             f"{scope_label}: {json.dumps(sketch.write_scope)}\n"
             f"Forbidden globs: {json.dumps(rubric.forbidden_globs)}\n"
-            f"Verification commands: {json.dumps(rubric.verification_plan)}\n\n"
+            f"Verification commands: {json.dumps(active_verification_commands)}\n\n"
             f"Graft items to apply:\n{graft_plan}\n\n"
             f"Current winning diff:\n```diff\n"
             f"{_trim_output(winner_diff, _MAX_GRAFT_DIFF_CHARS)}\n```\n\n"
@@ -2233,7 +2595,7 @@ class ArenaStage:
             )
         verified, exit_code, excerpt, graft_outcomes = self._verify_candidate_sandbox(
             handle=graft_handle,
-            commands=rubric.verification_plan,
+            commands=active_verification_commands,
             timeout_s=verify_timeout_s,
             node_name=node_name,
         )
@@ -2407,7 +2769,7 @@ class ArenaStage:
             ) from exc
 
         evidence = self._craft._hydrate_model(run_id, state, "evidence_brief", EvidenceBrief)
-        rubric = self._resolve_rubric(
+        rubric, rubric_verification_degraded = self._resolve_rubric(
             run_id=run_id,
             raw_input=raw_input,
             state=state,
@@ -2417,6 +2779,10 @@ class ArenaStage:
             node_name=node_name,
             skill_refs=skill_refs,
             max_steps=effective_max_steps,
+            strict_scope=strict_scope,
+        )
+        effective_verification_commands: tuple[str, ...] = (
+            () if rubric_verification_degraded else tuple(rubric.verification_plan)
         )
         arena_dir = self._arena_dir(run_id)
         for stale_name in ("candidates.json", "summary.json"):
@@ -2443,6 +2809,7 @@ class ArenaStage:
                 "write_scope": list(rubric.write_scope),
                 "strict_scope": strict_scope,
                 "max_steps": effective_max_steps,
+                "verification_plan_degraded": rubric_verification_degraded,
             },
         )
 
@@ -2535,6 +2902,7 @@ class ArenaStage:
                             strict_scope=strict_scope,
                             max_steps=effective_max_steps,
                             verify_timeout_s=verify_timeout_s,
+                            verification_commands=effective_verification_commands,
                             handle_group=handle_group,
                         )
                         future_to_cid[future] = cid
@@ -2698,6 +3066,7 @@ class ArenaStage:
                     max_graft_items=max_graft_items,
                     verification_degraded=verification_degraded,
                     winner_outcomes=candidate_outcomes.get(verdict.winner_id, ()),
+                    verification_commands=effective_verification_commands,
                 )
             )
             if not strict_scope:
