@@ -1822,16 +1822,143 @@ def test_pstack_craft_workflow_native_hardening_and_degraded_verify(
         captured_env.update(kwargs.get("env") or {})
         return _FakeProc()
 
-    monkeypatch.setenv("VIRTUAL_ENV", "/opt/olympus-control-plane/.venv")
-    monkeypatch.setenv("PYTHONHOME", "/opt/olympus-control-plane/python")
-    monkeypatch.setattr(craft_mod, "_probe_bwrap", lambda: None)
-    monkeypatch.setattr(craft_mod.subprocess, "run", _fake_run)
-    code, _ = craft_mod._run_argv_command(
-        ["/usr/bin/python3", "-m", "unittest"],
-        cwd=repo,
-        host_root=repo,
-        require_fs_isolation=False,
-    )
+    with monkeypatch.context() as mp:
+        mp.setenv("VIRTUAL_ENV", "/opt/olympus-control-plane/.venv")
+        mp.setenv("PYTHONHOME", "/opt/olympus-control-plane/python")
+        mp.setattr(craft_mod, "_probe_bwrap", lambda: None)
+        mp.setattr(craft_mod.subprocess, "run", _fake_run)
+        code, _ = craft_mod._run_argv_command(
+            ["/usr/bin/python3", "-m", "unittest"],
+            cwd=repo,
+            host_root=repo,
+            require_fs_isolation=False,
+        )
     assert code == 0
     assert "VIRTUAL_ENV" not in captured_env
     assert "PYTHONHOME" not in captured_env
+
+    # 6. Codex R1 P1-1: sketchless pstack_bugfix (sketch=None) MUST still block on failing
+    #    proven_interrogate_commands even when require_commands=False and diff is valid.
+    bugfix_repo = tmp_path / "bugfix_repo"
+    _init_demo_repo(bugfix_repo)
+    bugfix_run = store.create_run(
+        title="Bugfix fail-closed verify",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_bugfix",
+        workspace_root=bugfix_repo,
+    )
+    bugfix_stage = CraftStage(
+        store=store,
+        workspace_root=bugfix_repo,
+        artifacts_root=tmp_path / "artifacts_bf",
+        sandbox_root=tmp_path / "sandboxes_bf",
+        provider=_mock_provider([]),
+        allow_unsandboxed_repro=True,
+    )
+    bf_handle, _ = bugfix_stage._ensure_sandbox(bugfix_run)
+    (bf_handle.workspace_path / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 5\n", "utf-8"
+    )
+    bugfix_stage._save_persisted(
+        bugfix_run,
+        {"proven_interrogate_commands": [f"{sys.executable} -m unittest test_app.py"]},
+    )
+    with pytest.raises(CraftPause, match="Surface verification did not pass"):
+        bugfix_stage.verify_surface(
+            run_id=bugfix_run,
+            state={},
+            apply_to_workspace=True,
+            require_commands=False,
+        )
+    assert "return a - b" in (bugfix_repo / "app.py").read_text("utf-8")
+
+    # 7. Codex R1 P1-2: interrogate_review accepts remapped sandbox-absolute paths in repro_command.
+    int_run = store.create_run(
+        title="Interrogate sandbox path remap",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=bugfix_repo,
+    )
+    int_stage = CraftStage(
+        store=store,
+        workspace_root=bugfix_repo,
+        artifacts_root=tmp_path / "artifacts_int",
+        sandbox_root=tmp_path / "sandboxes_int",
+        provider=_mock_provider([]),
+        allow_unsandboxed_repro=True,
+    )
+    int_handle, _ = int_stage._ensure_sandbox(int_run)
+    (int_handle.workspace_path / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b + 7\n", "utf-8"
+    )
+    sandbox_repro = (
+        f"{sys.executable} -m unittest {int_handle.workspace_path.as_posix()}/test_app.py"
+    )
+    int_finding = InterrogateReport(
+        verdict="findings",
+        findings=[
+            InterrogateFinding(
+                severity="important",
+                file_path="app.py",
+                claim="add() returns wrong sum",
+                repro_command=sandbox_repro,
+            )
+        ],
+    ).model_dump_json()
+    int_stage_run = CraftStage(
+        store=store,
+        workspace_root=bugfix_repo,
+        artifacts_root=tmp_path / "artifacts_int",
+        sandbox_root=tmp_path / "sandboxes_int",
+        provider=_mock_provider([int_finding]),
+        allow_unsandboxed_repro=True,
+    )
+    int_out = int_stage_run.interrogate_review(
+        run_id=int_run,
+        raw_input="Fix add",
+        state={"architect_sketch": json.loads(_sample_sketch())},
+        max_cycles=2,
+    )
+    assert int_out["route"] == "findings"
+    assert int_out["interrogate_report"]["findings"][0]["proven"] is True
+    assert int_out["interrogate_report"]["findings"][0]["repro_command"] == (
+        f"{sys.executable} -m unittest test_app.py"
+    )
+
+    # 8. Codex R1 P1-3: when bwrap is unavailable under craft degraded mode (require_commands=False
+    #    with sketch), refuse unsandboxed execution, record check as inconclusive, and let DiffGate
+    #    decide degraded promotion.
+    bwrap_repo = tmp_path / "bwrap_degraded_repo"
+    _init_demo_repo(bwrap_repo)
+    bwrap_run = store.create_run(
+        title="Bwrap unavailable degraded craft",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=bwrap_repo,
+    )
+    monkeypatch.setattr(craft_mod, "_probe_bwrap", lambda: None)
+    monkeypatch.delenv("OLYMPUS_ALLOW_UNSANDBOXED_REPRO", raising=False)
+    bwrap_stage = CraftStage(
+        store=store,
+        workspace_root=bwrap_repo,
+        artifacts_root=tmp_path / "artifacts_bw",
+        sandbox_root=tmp_path / "sandboxes_bw",
+        provider=_mock_provider([]),
+        allow_unsandboxed_repro=False,
+    )
+    bw_handle, _ = bwrap_stage._ensure_sandbox(bwrap_run)
+    (bw_handle.workspace_path / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n", "utf-8"
+    )
+    bwrap_stage._save_persisted(bwrap_run, {"strict_scope": False})
+    bw_out = bwrap_stage.verify_surface(
+        run_id=bwrap_run,
+        state={"architect_sketch": json.loads(_sample_sketch())},
+        apply_to_workspace=True,
+        require_commands=False,
+    )
+    assert bw_out["route"] == "pass"
+    assert bw_out["degraded_verification"] is True
+    assert bw_out["surface_verification"]["passed"] is False
+    assert bw_out["surface_verification"]["checks"][0]["status"] == "inconclusive"
+    assert "return a + b" in (bwrap_repo / "app.py").read_text("utf-8")

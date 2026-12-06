@@ -801,26 +801,45 @@ def _parse_sandboxed_repro_argv(
     return argv, None
 
 
-def _remap_workspace_path_value(value: str, workspace_root: Path) -> str:
+def _remap_workspace_path_value(
+    value: str,
+    workspace_root: Path,
+    *,
+    extra_roots: Sequence[Path] = (),
+) -> str:
     """Remap workspace-absolute or accidentally prefixed paths to safe workspace-relative paths."""
     if not value:
         return value
     path_part, sep, suffix = value.partition("::")
     ws_resolved = workspace_root.resolve()
-    ws_posix = ws_resolved.as_posix().rstrip("/")
     ws_name = ws_resolved.name
 
+    root_pairs: list[tuple[str, Path]] = []
+    seen_prefixes: set[str] = set()
+    for root in (*extra_roots, workspace_root):
+        resolved = root.resolve()
+        for candidate_root in (root, resolved):
+            posix = candidate_root.as_posix().rstrip("/")
+            if posix and posix not in seen_prefixes:
+                seen_prefixes.add(posix)
+                root_pairs.append((posix, resolved))
+    root_pairs.sort(key=lambda item: len(item[0]), reverse=True)
+
     remapped: str | None = None
-    if path_part == ws_posix:
-        remapped = "."
-    elif ws_posix and path_part.startswith(ws_posix + "/"):
-        rel_str = path_part[len(ws_posix) + 1 :]
-        rel_posix = PurePosixPath(rel_str)
-        if rel_str and not rel_posix.is_absolute() and ".." not in rel_posix.parts:
-            candidate = (ws_resolved / rel_str).resolve(strict=False)
-            if candidate.is_relative_to(ws_resolved):
-                remapped = rel_str
-    elif ws_name and path_part.startswith(ws_name + "/"):
+    for root_posix, root_resolved in root_pairs:
+        if path_part == root_posix:
+            remapped = "."
+            break
+        if path_part.startswith(root_posix + "/"):
+            rel_str = path_part[len(root_posix) + 1 :]
+            rel_posix = PurePosixPath(rel_str)
+            if rel_str and not rel_posix.is_absolute() and ".." not in rel_posix.parts:
+                candidate = (root_resolved / rel_str).resolve(strict=False)
+                if candidate.is_relative_to(root_resolved):
+                    remapped = rel_str
+            break
+
+    if remapped is None and ws_name and path_part.startswith(ws_name + "/"):
         raw_target = ws_resolved / path_part
         if not raw_target.exists():
             stripped = path_part[len(ws_name) + 1 :]
@@ -837,7 +856,12 @@ def _remap_workspace_path_value(value: str, workspace_root: Path) -> str:
     return f"{remapped}{sep}{suffix}" if sep else remapped
 
 
-def _normalize_plan_command(command: str, workspace_root: Path) -> str:
+def _normalize_plan_command(
+    command: str,
+    workspace_root: Path,
+    *,
+    extra_roots: Sequence[Path] = (),
+) -> str:
     """Normalize workspace-absolute args in a planned verification command to relative paths."""
     cleaned = command.strip()
     if not cleaned or _SHELL_META_RE.search(cleaned):
@@ -854,10 +878,14 @@ def _normalize_plan_command(command: str, workspace_root: Path) -> str:
     for token in tokens[1:]:
         if token.startswith("-") and "=" in token:
             flag, raw_val = token.split("=", 1)
-            new_val = _remap_workspace_path_value(raw_val, workspace_root)
+            new_val = _remap_workspace_path_value(
+                raw_val, workspace_root, extra_roots=extra_roots
+            )
             new_token = f"{flag}={new_val}"
         else:
-            new_token = _remap_workspace_path_value(token, workspace_root)
+            new_token = _remap_workspace_path_value(
+                token, workspace_root, extra_roots=extra_roots
+            )
         if new_token != token:
             changed = True
         rewritten.append(new_token)
@@ -3143,7 +3171,9 @@ class CraftStage:
                 continue
             assert finding.repro_command is not None
             normalized_repro = _normalize_plan_command(
-                finding.repro_command, self.workspace_root
+                finding.repro_command,
+                self.workspace_root,
+                extra_roots=(handle.workspace_path,),
             )
             argv, argv_issue = _parse_sandboxed_repro_argv(
                 normalized_repro,
@@ -3327,6 +3357,7 @@ class CraftStage:
                     if isinstance(raw_pc, str) and raw_pc.strip() and raw_pc not in planned:
                         planned.append(raw_pc)
         checks: list[SurfaceCheckResult] = []
+        allow_degraded = (not require_commands) and (sketch is not None)
         if not planned and require_commands:
             checks.append(
                 SurfaceCheckResult(
@@ -3385,6 +3416,20 @@ class CraftStage:
                             trim=False,
                         )
                     except _SandboxIsolationUnavailableError as exc:
+                        if allow_degraded:
+                            checks.append(
+                                SurfaceCheckResult(
+                                    surface=surface,
+                                    command=raw_cmd,
+                                    status="inconclusive",
+                                    exit_code=None,
+                                    evidence=(
+                                        f"Skipped unsandboxed execution ({exc}); "
+                                        "inconclusive never passes."
+                                    ),
+                                )
+                            )
+                            continue
                         raise CraftPause(
                             node_name,
                             str(exc),
@@ -3489,7 +3534,7 @@ class CraftStage:
         )
         command_checks = [item for item in checks if item.surface != "workspace_diff"]
         degraded = (
-            (not require_commands)
+            allow_degraded
             and workspace_diff_ok
             and bool(command_checks)
             and (not all_passed)
