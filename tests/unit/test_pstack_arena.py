@@ -4684,3 +4684,157 @@ def test_arena_rubric_missing_test_path_degrades_only_under_strict_scope_false(
             state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
             strict_scope=True,
         )
+
+    # Sub-case E (Codex R1 P1 #1): malformed non-missing verification_plan (e.g. string
+    # "git status --porcelain") must NOT be overwritten by fallback defaults -> fails closed.
+    repo_e = tmp_path / "repo_e"
+    _init_demo_repo(repo_e)
+    run_e = store.create_run(
+        title="Arena malformed string verification_plan fails closed",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    malformed_plan_json = json.dumps(
+        {
+            "criteria": [c.model_dump(mode="json") for c in _sample_rubric().criteria],
+            "write_scope": ["calc.py"],
+            "verification_plan": "git status --porcelain",
+            "summary": "bad string plan",
+        }
+    )
+    stage_e = ArenaStage(
+        store=store,
+        workspace_root=repo_e,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "art_e",
+        sandbox_root=tmp_path / "sb_e",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", lambda _r: malformed_plan_json),
+                "worker": _ScriptedDriver("worker", _worker_fix),
+                "judge": _ScriptedDriver("judge", _judge_pick),
+            }
+        ),
+    )
+    with pytest.raises(CraftPause, match="failed structured JSON parsing"):
+        stage_e.arena_race(
+            run_id=run_e,
+            raw_input="Fix calc.compute.",
+            state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+            strict_scope=False,
+        )
+
+    # Sub-case F (Codex R1 P1 #2): pytest-style functional test file must select pytest runner
+    # instead of python -m unittest (which would run 0 tests), even when model proposed unittest.
+    repo_f = tmp_path / "repo_f"
+    _init_demo_repo(repo_f)
+    (repo_f / "test_calc.py").write_text(
+        "from calc import compute\n\n\n"
+        "def test_compute_add() -> None:\n    assert compute(2, 3) == 5\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "-A"], cwd=repo_f, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "switch test_calc to pytest function"],
+        cwd=repo_f,
+        check=True,
+        capture_output=True,
+    )
+    run_f = store.create_run(
+        title="Arena pytest-style existing test selects pytest runner",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    stage_f = ArenaStage(
+        store=store,
+        workspace_root=repo_f,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "art_f",
+        sandbox_root=tmp_path / "sb_f",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", lambda _r: missing_rubric_json),
+                "worker": _ScriptedDriver("worker", _worker_fix),
+                "judge": _ScriptedDriver("judge", _judge_pick),
+            }
+        ),
+    )
+    out_f = stage_f.arena_race(
+        run_id=run_f,
+        raw_input="Fix calc.compute.",
+        state={"evidence_brief": _sample_evidence().model_dump(mode="json")},
+        strict_scope=False,
+    )
+    assert out_f["route"] == "pass"
+    chosen_plan_f = out_f["arena_rubric"]["verification_plan"]
+    assert len(chosen_plan_f) == 1
+    assert "pytest" in chosen_plan_f[0] and "test_calc.py" in chosen_plan_f[0]
+    assert "unittest" not in chosen_plan_f[0]
+
+    # Sub-case G (Codex R1 P1 #3): strict_scope=True with zero repo test files recovers a
+    # partial rubric missing ONLY write_scope when scope_paths is supplied and verification_plan
+    # is already valid (e.g. ruff check calc.py).
+    repo_g = tmp_path / "repo_g"
+    _init_demo_repo(repo_g)
+    (repo_g / "test_calc.py").unlink()
+    subprocess.run(["git", "add", "-A"], cwd=repo_g, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "remove tests for strict partial recovery"],
+        cwd=repo_g,
+        check=True,
+        capture_output=True,
+    )
+    run_g = store.create_run(
+        title="Arena strict partial rubric missing only write_scope",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_arena",
+    )
+    missing_scope_only_json = json.dumps(
+        {
+            "criteria": [c.model_dump(mode="json") for c in _sample_rubric().criteria],
+            "verification_plan": ["ruff check --no-cache calc.py"],
+            "summary": "missing write_scope only",
+        }
+    )
+    stage_g = ArenaStage(
+        store=store,
+        workspace_root=repo_g,
+        provider=MockLLMProvider([]),
+        artifacts_root=tmp_path / "art_g",
+        sandbox_root=tmp_path / "sb_g",
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="worker",
+            reviewer_driver="judge",
+            role_drivers={"architect": "arch"},
+        ),
+        driver_registry=DriverRegistry(
+            {
+                "arch": _ScriptedDriver("arch", lambda _r: missing_scope_only_json),
+                "worker": _ScriptedDriver("worker", _worker_fix),
+                "judge": _ScriptedDriver("judge", _judge_pick),
+            }
+        ),
+    )
+    out_g = stage_g.arena_race(
+        run_id=run_g,
+        raw_input="Fix calc.compute.",
+        state={},
+        scope_paths=["calc.py"],
+        strict_scope=True,
+    )
+    assert out_g["route"] == "pass"
+    assert out_g["arena_rubric"]["write_scope"] == ["calc.py"]
+    assert out_g["arena_rubric"]["verification_plan"] == ["ruff check --no-cache calc.py"]

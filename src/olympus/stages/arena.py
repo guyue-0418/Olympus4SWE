@@ -19,6 +19,7 @@ import contextlib
 import fnmatch
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -522,30 +523,66 @@ def _extract_python_test_runner(raw_cmd: str) -> list[str] | None:
     return None
 
 
+def _test_file_uses_unittest(path: Path) -> bool:
+    """Return True when ``path`` appears to contain unittest.TestCase tests."""
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            head = handle.read(16_384)
+    except OSError:
+        return False
+    return bool(re.search(r"\bTestCase\b|\bimport\s+unittest\b|\bfrom\s+unittest\b", head))
+
+
+def _is_unittest_prefix(prefix: Sequence[str]) -> bool:
+    return len(prefix) >= 3 and prefix[1] == "-m" and prefix[2].lower() == "unittest"
+
+
 def _build_existing_test_command(
     test_path: str,
     *,
     workspace_root: Path,
     preferred_commands: Sequence[str] = (),
 ) -> str | None:
-    """Build an allowlisted runner command for an existing repo-relative test file."""
-    prefixes: list[list[str]] = []
-    seen_prefixes: set[tuple[str, ...]] = set()
+    """Build an allowlisted runner command compatible with an existing repo-relative test file."""
+    uses_unittest = _test_file_uses_unittest(workspace_root / test_path)
+    preferred_pytest: list[list[str]] = []
+    preferred_unittest: list[list[str]] = []
     for raw_cmd in preferred_commands:
         extracted = _extract_python_test_runner(raw_cmd)
-        if extracted is not None:
-            key = tuple(extracted)
-            if key not in seen_prefixes:
-                seen_prefixes.add(key)
-                prefixes.append(extracted)
-    for default_prefix in (
-        ["pytest", "-q"],
-        [sys.executable, "-m", "unittest"],
-    ):
-        key = tuple(default_prefix)
+        if extracted is None:
+            continue
+        if _is_unittest_prefix(extracted):
+            preferred_unittest.append(extracted)
+        else:
+            preferred_pytest.append(extracted)
+
+    pytest_defaults: list[list[str]] = [["pytest", "-q"]]
+    if importlib.util.find_spec("pytest") is not None:
+        pytest_defaults.append([sys.executable, "-m", "pytest", "-q"])
+    unittest_defaults: list[list[str]] = [[sys.executable, "-m", "unittest"]]
+
+    if uses_unittest:
+        raw_preferred = [
+            extracted
+            for raw_cmd in preferred_commands
+            if (extracted := _extract_python_test_runner(raw_cmd)) is not None
+        ]
+        ordered_candidates = [*raw_preferred, *pytest_defaults, *unittest_defaults]
+    else:
+        ordered_candidates = [
+            *preferred_pytest,
+            *pytest_defaults,
+            *preferred_unittest,
+            *unittest_defaults,
+        ]
+
+    prefixes: list[list[str]] = []
+    seen_prefixes: set[tuple[str, ...]] = set()
+    for candidate_prefix in ordered_candidates:
+        key = tuple(candidate_prefix)
         if key not in seen_prefixes:
             seen_prefixes.add(key)
-            prefixes.append(default_prefix)
+            prefixes.append(candidate_prefix)
 
     unresolved_fallback: str | None = None
     for prefix in prefixes:
@@ -718,23 +755,29 @@ def _extract_bare_rubric_criteria(raw_content: str) -> list[ArenaRubricCriterion
     return None
 
 
+def _is_missing_list_field(mapping: Mapping[str, Any], key: str) -> bool:
+    return key not in mapping or mapping[key] is None or mapping[key] == []
+
+
 def _recover_rubric_from_raw(
     raw_content: str,
     *,
-    write_scope: Sequence[str],
-    verification_plan: Sequence[str],
+    write_scope: Sequence[str] | None,
+    verification_plan: Sequence[str] | None,
 ) -> tuple[ArenaRubric, bool] | None:
     """Recover an ArenaRubric from a bare criteria array or partial object missing defaults.
 
+    Only missing/empty ``write_scope`` or ``verification_plan`` keys are filled with defaults;
+    malformed non-empty values are preserved so Pydantic validation still fails closed.
     Returns ``(rubric, used_fallback_verification_plan)`` when recovery succeeds, else ``None``.
     """
-    clean_scope = [item.strip() for item in write_scope if item.strip()]
-    clean_plan = [item.strip() for item in verification_plan if item.strip()]
-    if not clean_scope or not clean_plan:
-        return None
+    clean_scope = [item.strip() for item in (write_scope or ()) if item.strip()]
+    clean_plan = [item.strip() for item in (verification_plan or ()) if item.strip()]
 
     bare_criteria = _extract_bare_rubric_criteria(raw_content)
     if bare_criteria is not None:
+        if not clean_scope or not clean_plan:
+            return None
         return (
             ArenaRubric(
                 criteria=bare_criteria,
@@ -778,18 +821,14 @@ def _recover_rubric_from_raw(
             continue
         payload = dict(cleaned)
         payload["criteria"] = [c.model_dump(mode="json") for c in criteria]
-        existing_scope = payload.get("write_scope")
-        if not (
-            isinstance(existing_scope, list)
-            and any(isinstance(item, str) and item.strip() for item in existing_scope)
-        ):
+        if _is_missing_list_field(payload, "write_scope"):
+            if not clean_scope:
+                continue
             payload["write_scope"] = clean_scope
-        existing_plan = payload.get("verification_plan")
         used_fallback_plan = False
-        if not (
-            isinstance(existing_plan, list)
-            and any(isinstance(item, str) and item.strip() for item in existing_plan)
-        ):
+        if _is_missing_list_field(payload, "verification_plan"):
+            if not clean_plan:
+                continue
             payload["verification_plan"] = clean_plan
             used_fallback_plan = True
         try:
@@ -1687,8 +1726,7 @@ class ArenaStage:
             _exc: Exception,
         ) -> ArenaRubric | None:
             nonlocal rubric_verification_degraded
-            if not fallback_write_scope:
-                return None
+            fallback_plan: list[str] | None
             if fallback_existing_cmd is not None:
                 fallback_plan = [fallback_existing_cmd]
                 degraded_placeholder = False
@@ -1696,11 +1734,14 @@ class ArenaStage:
                 fallback_plan = [shlex.join([sys.executable, "-m", "unittest", "discover"])]
                 degraded_placeholder = True
             else:
+                fallback_plan = None
+                degraded_placeholder = False
+            if not fallback_write_scope and not fallback_plan:
                 return None
             for raw_text in reversed(raw_outputs):
                 recovered = _recover_rubric_from_raw(
                     raw_text,
-                    write_scope=fallback_write_scope,
+                    write_scope=fallback_write_scope or None,
                     verification_plan=fallback_plan,
                 )
                 if recovered is not None:
