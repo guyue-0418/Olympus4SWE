@@ -41,6 +41,9 @@ nodes:
     skill_refs:
       - pstack/build
     max_visits: 3
+    params:
+      strict_scope: false
+      max_steps: null
   - name: hygiene
     type: hygiene_pass
     god: hephaestus
@@ -49,6 +52,8 @@ nodes:
     skill_refs:
       - pstack/hygiene
     max_visits: 3
+    params:
+      strict_scope: false
   - name: interrogate
     type: interrogate_review
     god: momus
@@ -61,6 +66,7 @@ nodes:
     params:
       enable_thermo: false
       max_cycles: 3
+      skip_if_empty_diff: true
   - name: verify_surface
     type: verify_surface
     god: argus
@@ -68,6 +74,8 @@ nodes:
     role: verifier
     skill_refs:
       - pstack/verify
+    params:
+      require_commands: false
 edges:
   - source: START
     target: explore

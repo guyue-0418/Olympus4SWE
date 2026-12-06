@@ -1618,3 +1618,217 @@ def test_craft_assumptions_non_blocking_and_architect_verification_plan_repair(
             run_id=zero_run,
             state={"architect_sketch": zero_sketch.model_dump(mode="json")},
         )
+
+
+def test_pstack_craft_workflow_native_hardening_and_degraded_verify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify pstack_craft Workflow-Native params, host-path remap, degraded verify,
+    env sanitization, and context handoff across nodes."""
+    from olympus.stages import craft as craft_mod
+
+    # 1. Manifest params align with uncapped build, relaxed scope, and non-blocking verify.
+    craft_def = load_workflow("pstack_craft")
+    by_name = {node.name: node for node in craft_def.nodes}
+    assert by_name["build"].params["strict_scope"] is False
+    assert "max_steps" in by_name["build"].params
+    assert by_name["build"].params["max_steps"] is None
+    assert by_name["hygiene"].params["strict_scope"] is False
+    assert by_name["interrogate"].params["skip_if_empty_diff"] is True
+    assert by_name["verify_surface"].params["require_commands"] is False
+
+    # 2. Host-path and accidental workspace-name prefix remapping (with safety checks).
+    repo = tmp_path / "testbed"
+    _init_demo_repo(repo)
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_extra.py").write_text("def test_ok(): assert True\n", "utf-8")
+    (repo / "testbed").mkdir()
+    (repo / "testbed" / "real_pkg.py").write_text("X = 1\n", "utf-8")
+
+    abs_cmd = f"pytest -v {repo.as_posix()}/tests/test_extra.py::test_ok"
+    assert craft_mod._normalize_plan_command(abs_cmd, repo) == (
+        "pytest -v tests/test_extra.py::test_ok"
+    )
+    prefixed_cmd = "pytest -v testbed/tests/test_extra.py"
+    assert craft_mod._normalize_plan_command(prefixed_cmd, repo) == "pytest -v tests/test_extra.py"
+    # Existing real subdir with same name as workspace_root must NOT be stripped.
+    real_subdir_cmd = "pytest -v testbed/real_pkg.py"
+    assert craft_mod._normalize_plan_command(real_subdir_cmd, repo) == real_subdir_cmd
+    # Path traversal outside workspace_root must NOT be remapped.
+    traversal_cmd = f"pytest {repo.as_posix()}/../outside.py"
+    assert craft_mod._normalize_plan_command(traversal_cmd, repo) == traversal_cmd
+
+    # 3. End-to-end pstack_craft: host-absolute verification_plan remapped, out-of-write_scope
+    #    adjacent file modified (strict_scope=False), empty-diff first build attempt nudged,
+    #    EvidenceBrief handed to interrogate, and failing planned check degraded-promoted.
+    store = RunStore(tmp_path / "olympus_native.sqlite")
+    run_id = store.create_run(
+        title="Craft native hardening",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+    seen_build_prompts: list[str] = []
+    seen_build_max_steps: list[int | None] = []
+    seen_interrogate_prompts: list[str] = []
+
+    def _builder(req: DriverTurnRequest) -> str:
+        if req.actor == "hephaestus:build":
+            seen_build_prompts.append(req.user_prompt)
+            seen_build_max_steps.append(req.max_steps)
+            if len(seen_build_prompts) == 1:
+                return "inspected only, forgot to edit"
+            (req.workspace_path / "app.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n", "utf-8"
+            )
+            # Adjacent file outside sketch.write_scope is allowed under strict_scope=False.
+            (req.workspace_path / "helper.py").write_text("VALUE = 42\n", "utf-8")
+        elif req.actor == "momus:interrogate":
+            seen_interrogate_prompts.append(req.user_prompt)
+            return review_pass
+        return "clean"
+
+    sketch_with_abs_plan = ArchitectSketch(
+        candidate_shapes=[
+            CandidateShape(name="A", data_flow="direct", tradeoffs="minimal"),
+            CandidateShape(name="B", data_flow="wrapper", tradeoffs="indirection"),
+        ],
+        chosen_shape="A",
+        rationale="Keep direct path",
+        write_scope=[f"{repo.as_posix()}/app.py"],
+        forbidden_globs=["secrets/*"],
+        # References a missing hidden test file using container-absolute /testbed/... path.
+        verification_plan=[f"{sys.executable} -m pytest {repo.as_posix()}/tests/test_hidden.py"],
+    ).model_dump_json()
+
+    evidence = EvidenceBrief(
+        summary="Feature requires updating add() and adding helper constant.",
+        assumptions=["Hidden F2P test is injected post-run."],
+        candidate_files=["app.py"],
+        unresolved_questions=[],
+    ).model_dump_json()
+
+    review_pass = InterrogateReport(
+        verdict="pass",
+        findings=[],
+        summary="Looks solid.",
+    ).model_dump_json()
+
+    provider = _mock_provider([evidence, sketch_with_abs_plan])
+
+    runtime = WorkflowRuntime(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=provider,
+        apply_to_workspace=True,
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="scripted",
+            reviewer_driver="scripted",
+        ),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_builder)}),
+    )
+
+    result = run_graph(
+        build_graph(load_workflow("pstack_craft")),
+        {
+            "run_id": run_id,
+            "raw_input": "Implement feature across app and helper",
+            "_runtime": runtime,
+        },
+    )
+
+    assert "_paused_node" not in result
+    # Build ran uncapped (max_steps=None) and nudged once after empty-diff attempt.
+    assert seen_build_max_steps == [None, None]
+    assert len(seen_build_prompts) == 2
+    assert "NO WORKSPACE CHANGES DETECTED" in seen_build_prompts[1]
+    # Architect normalized both write_scope and verification_plan to relative paths.
+    assert result["architect_sketch"]["write_scope"] == ["app.py"]
+    assert result["architect_sketch"]["verification_plan"] == [
+        f"{sys.executable} -m pytest tests/test_hidden.py"
+    ]
+    # Interrogate received EvidenceBrief summary + assumptions.
+    assert seen_interrogate_prompts
+    assert "Hidden F2P test is injected post-run." in seen_interrogate_prompts[0]
+    # verify_surface truthfully records command failure while degraded-promoting valid diff.
+    assert result["surface_verification"]["passed"] is False
+    assert result["degraded_verification"] is True
+    assert "Degraded verification:" in result["surface_verification"]["summary"]
+    assert any(
+        c["surface"] == "check_1" and c["status"] == "fail"
+        for c in result["surface_verification"]["checks"]
+    )
+    assert any(
+        c["surface"] == "workspace_diff" and c["status"] == "pass"
+        for c in result["surface_verification"]["checks"]
+    )
+    assert (repo / "helper.py").read_text("utf-8") == "VALUE = 42\n"
+    verify_events = [
+        ev for ev in store.list_events(run_id) if ev.event_type == "craft.verify_recorded"
+    ]
+    assert verify_events and verify_events[-1].payload.get("degraded") is True
+
+    # 4. Forbidden globs remain strictly blocked even under strict_scope=False.
+    run_id_forb = store.create_run(
+        title="Forbidden glob guard",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+    stage_forb = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        execution_drivers=ExecutionDriversConfig.resolve(worker_driver="scripted"),
+        driver_registry=DriverRegistry(
+            {
+                "scripted": _ScriptedDriver(
+                    lambda req: (
+                        (req.workspace_path / "test_app.py").write_text("# tampered\n", "utf-8"),
+                        "touched forbidden file",
+                    )[1]
+                )
+            }
+        ),
+    )
+    with pytest.raises(CraftPause, match="forbidden"):
+        stage_forb.build_direct(
+            run_id=run_id_forb,
+            raw_input="Update app",
+            state={"architect_sketch": json.loads(_sample_sketch())},
+            strict_scope=False,
+            max_diff_gate_retries=1,
+            max_steps=None,
+        )
+
+    # 5. _run_argv_command strips inherited host VIRTUAL_ENV and PYTHONHOME.
+    captured_env: dict[str, str] = {}
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        captured_env.update(kwargs.get("env") or {})
+        return _FakeProc()
+
+    monkeypatch.setenv("VIRTUAL_ENV", "/opt/olympus-control-plane/.venv")
+    monkeypatch.setenv("PYTHONHOME", "/opt/olympus-control-plane/python")
+    monkeypatch.setattr(craft_mod, "_probe_bwrap", lambda: None)
+    monkeypatch.setattr(craft_mod.subprocess, "run", _fake_run)
+    code, _ = craft_mod._run_argv_command(
+        ["/usr/bin/python3", "-m", "unittest"],
+        cwd=repo,
+        host_root=repo,
+        require_fs_isolation=False,
+    )
+    assert code == 0
+    assert "VIRTUAL_ENV" not in captured_env
+    assert "PYTHONHOME" not in captured_env
