@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -1962,3 +1963,360 @@ def test_pstack_craft_workflow_native_hardening_and_degraded_verify(
     assert bw_out["surface_verification"]["passed"] is False
     assert bw_out["surface_verification"]["checks"][0]["status"] == "inconclusive"
     assert "return a + b" in (bwrap_repo / "app.py").read_text("utf-8")
+
+
+def test_hygiene_pass_cleans_self_created_temp_and_summary_files_under_relaxed_scope(
+    tmp_path: Path,
+) -> None:
+    """Under strict_scope=False, hygiene_pass prompts on and deterministically removes
+    unrequested self-created notes, summaries, and temp/debug/backup scripts while preserving
+    legitimate newly created code, tests, docs, and fixtures."""
+    repo = tmp_path / "repo"
+    _init_demo_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Hygiene relaxed-scope temp cleanup",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+
+    seen_requests: list[DriverTurnRequest] = []
+
+    def _noop_hygiene(req: DriverTurnRequest) -> str:
+        assert req.actor == "hephaestus:hygiene"
+        seen_requests.append(req)
+        return "Looks clean; zero edits."
+
+    stage = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="scripted",
+            reviewer_driver="auto",
+        ),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(_noop_hygiene)}),
+    )
+    handle, _ = stage._ensure_sandbox(run_id)
+    ws = handle.workspace_path
+
+    # Legitimate edits & newly created files outside write_scope.
+    (ws / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", "utf-8")
+    (ws / "helper.py").write_text("VALUE = 1\n", "utf-8")
+    (ws / "tests").mkdir()
+    (ws / "tests" / "test_temp_helper.py").write_text("def test_ok(): assert True\n", "utf-8")
+    (ws / "tests" / "fixtures").mkdir()
+    (ws / "tests" / "fixtures" / "notes.txt").write_text("fixture input\n", "utf-8")
+    (ws / "docs").mkdir()
+    (ws / "docs" / "guide.md").write_text("# Usage Guide\n", "utf-8")
+    (ws / "docs" / "changes.md").write_text("# Docs Changes\n", "utf-8")
+    (ws / "CHANGELOG.md").write_text("# Changelog\n", "utf-8")
+    (ws / "src").mkdir()
+    (ws / "src" / "temperature.py").write_text("def to_c(f: float) -> float: return f\n", "utf-8")
+
+    # Unsolicited self-created notes, summaries, and temporary/debug/backup scripts.
+    (ws / "IMPLEMENTATION_SUMMARY.md").write_text(
+        "# Summary\nRefers to temp_original.py\n", "utf-8"
+    )
+    (ws / "CHANGES.md").write_text("# Changes\n", "utf-8")
+    (ws / "notes").mkdir()
+    (ws / "notes" / "FIX_SUMMARY.md").write_text("# Fix summary\n", "utf-8")
+    (ws / "temp_original.py").write_text("def add(a, b): return a - b\n", "utf-8")
+    (ws / "debug_repro.py").write_text("print('debug')\n", "utf-8")
+    (ws / "app.py.bak").write_text("backup\n", "utf-8")
+    (ws / "app.py.orig").write_text("orig\n", "utf-8")
+    (ws / "app.orig.py").write_text("orig copy\n", "utf-8")
+
+    # Stage temp_original.py to verify staged junk is also cleanly removed from git index.
+    subprocess.run(["git", "add", "temp_original.py"], cwd=ws, check=True)
+
+    out = stage.hygiene_pass(
+        run_id=run_id,
+        state={
+            "raw_input": "Fix app.add and keep helper modular",
+            "architect_sketch": json.loads(_sample_sketch()),
+        },
+        strict_scope=False,
+    )
+
+    assert out["route"] == "clean"
+    assert len(seen_requests) == 1
+    req = seen_requests[0]
+    assert "IMPLEMENTATION_SUMMARY.md" in req.system_prompt
+    assert "temp_*.py" in req.system_prompt
+    assert "Newly created files in sandbox:" in req.user_prompt
+    assert "Suspected self-created temporary/summary files to remove" in req.user_prompt
+    assert "IMPLEMENTATION_SUMMARY.md" in req.user_prompt
+    assert "temp_original.py" in req.user_prompt
+
+    # All unsolicited temporary/summary artifacts removed and empty notes/ dir pruned.
+    for junk in (
+        "IMPLEMENTATION_SUMMARY.md",
+        "CHANGES.md",
+        "notes/FIX_SUMMARY.md",
+        "temp_original.py",
+        "debug_repro.py",
+        "app.py.bak",
+        "app.py.orig",
+        "app.orig.py",
+    ):
+        assert not (ws / junk).exists(), f"Expected junk file removed: {junk}"
+        assert junk not in out["craft_changed_paths"]
+        assert junk not in out["craft_diff"]
+    assert not (ws / "notes").exists()
+
+    # Staged temp_original.py must not linger in git status.
+    status_proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "temp_original.py" not in status_proc.stdout
+
+    # Legitimate newly created business/test/doc/fixture files remain intact.
+    expected_kept = {
+        "app.py",
+        "helper.py",
+        "tests/test_temp_helper.py",
+        "tests/fixtures/notes.txt",
+        "docs/guide.md",
+        "docs/changes.md",
+        "CHANGELOG.md",
+        "src/temperature.py",
+    }
+    assert set(out["craft_changed_paths"]) == expected_kept
+    for rel in expected_kept:
+        assert (ws / rel).is_file()
+
+    hygiene_ev = next(
+        ev for ev in store.list_events(run_id) if ev.event_type == "craft.hygiene_completed"
+    )
+    cleaned = set(hygiene_ev.payload["cleaned_temp_paths"])
+    assert {
+        "IMPLEMENTATION_SUMMARY.md",
+        "CHANGES.md",
+        "notes/FIX_SUMMARY.md",
+        "temp_original.py",
+        "debug_repro.py",
+        "app.py.bak",
+        "app.py.orig",
+        "app.orig.py",
+    } <= cleaned
+
+
+def test_hygiene_pass_protects_preexisting_requested_scoped_and_referenced_files(
+    tmp_path: Path,
+) -> None:
+    """Preexisting files, task-requested docs, explicitly scoped files, and referenced code
+    modules are never deleted under strict_scope=False."""
+    repo = tmp_path / "repo"
+    _init_demo_repo(repo)
+    # Preexisting root CHANGES.md committed in base repo.
+    (repo / "CHANGES.md").write_text("# Preexisting Changes\n", "utf-8")
+    subprocess.run(["git", "add", "CHANGES.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "add preexisting changes"], cwd=repo, check=True)
+
+    store = RunStore(tmp_path / "olympus.sqlite")
+    run_id = store.create_run(
+        title="Hygiene false-positive protections",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+
+    stage = CraftStage(
+        store=store,
+        workspace_root=repo,
+        artifacts_root=tmp_path / "artifacts",
+        sandbox_root=tmp_path / "sandboxes",
+        provider=_mock_provider([]),
+        execution_drivers=ExecutionDriversConfig.resolve(
+            stage_driver="auto",
+            worker_driver="scripted",
+            reviewer_driver="auto",
+        ),
+        driver_registry=DriverRegistry({"scripted": _ScriptedDriver(lambda _req: "no edits")}),
+    )
+    handle, _ = stage._ensure_sandbox(run_id)
+    ws = handle.workspace_path
+
+    # 1. Preexisting CHANGES.md modified -> must be preserved.
+    (ws / "CHANGES.md").write_text("# Preexisting Changes\n- Fixed add()\n", "utf-8")
+    # 2. Explicitly requested in raw_input -> must be preserved.
+    (ws / "IMPLEMENTATION_SUMMARY.md").write_text("# Requested Summary\n", "utf-8")
+    # 3. Explicitly listed in sketch.write_scope -> must be preserved.
+    (ws / "NOTES.md").write_text("# Scoped Notes\n", "utf-8")
+    # 4. debug_hooks.py imported by app.py -> must be preserved.
+    (ws / "debug_hooks.py").write_text("def trace(x: int) -> int:\n    return x\n", "utf-8")
+    (ws / "app.py").write_text(
+        "from debug_hooks import trace\n\n"
+        "def add(a: int, b: int) -> int:\n"
+        "    return trace(a + b)\n",
+        "utf-8",
+    )
+    # 5. Unrequested junk mentioning each other -> both must still be deleted.
+    (ws / "WORK_SUMMARY.md").write_text("Saved backup in temp_original.py\n", "utf-8")
+    (ws / "temp_original.py").write_text("old = 1\n", "utf-8")
+
+    sketch = ArchitectSketch(
+        candidate_shapes=[
+            CandidateShape(name="A", data_flow="direct", tradeoffs="simple"),
+            CandidateShape(name="B", data_flow="layered", tradeoffs="extra indirection"),
+        ],
+        chosen_shape="A",
+        rationale="Keep direct path",
+        write_scope=["app.py", "NOTES.md"],
+        forbidden_globs=["secrets/*"],
+        verification_plan=[f"{sys.executable} -m unittest test_app.py"],
+    )
+
+    out = stage.hygiene_pass(
+        run_id=run_id,
+        state={
+            "raw_input": "Fix app.add and document the work in IMPLEMENTATION_SUMMARY.md.",
+            "architect_sketch": sketch.model_dump(mode="json"),
+        },
+        strict_scope=False,
+    )
+
+    assert out["route"] == "clean"
+    assert set(out["craft_changed_paths"]) == {
+        "CHANGES.md",
+        "IMPLEMENTATION_SUMMARY.md",
+        "NOTES.md",
+        "app.py",
+        "debug_hooks.py",
+    }
+    assert (ws / "CHANGES.md").is_file()
+    assert (ws / "IMPLEMENTATION_SUMMARY.md").is_file()
+    assert (ws / "NOTES.md").is_file()
+    assert (ws / "debug_hooks.py").is_file()
+    assert not (ws / "WORK_SUMMARY.md").exists()
+    assert not (ws / "temp_original.py").exists()
+
+
+def test_hygiene_pass_preserves_locked_red_tests_forbidden_globs_and_strict_scope(
+    tmp_path: Path,
+) -> None:
+    """hygiene_pass never touches hygiene_locked_paths or forbidden_globs, and keeps
+    strict_scope=True DiffGate rejection intact."""
+    repo = tmp_path / "repo"
+    _init_demo_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+
+    def _make_stage(tag: str) -> CraftStage:
+        return CraftStage(
+            store=store,
+            workspace_root=repo,
+            artifacts_root=tmp_path / f"artifacts_{tag}",
+            sandbox_root=tmp_path / f"sandboxes_{tag}",
+            provider=_mock_provider([]),
+            execution_drivers=ExecutionDriversConfig.resolve(
+                stage_driver="auto",
+                worker_driver="scripted",
+                reviewer_driver="auto",
+            ),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(lambda _req: "no edits")}),
+        )
+
+    # 1. Locked red-test file matching temp_* pattern must never be deleted.
+    run_locked = store.create_run(
+        title="Hygiene locked red test",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+    stage_locked = _make_stage("locked")
+    handle_locked, _ = stage_locked._ensure_sandbox(run_locked)
+    ws_locked = handle_locked.workspace_path
+    (ws_locked / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n", "utf-8"
+    )
+    red_content = "def test_red_locked():\n    assert True\n"
+    red_path = ws_locked / "temp_red_repro.py"
+    red_path.write_text(red_content, "utf-8")
+    red_hash = hashlib.sha256(red_content.encode("utf-8")).hexdigest()
+    stage_locked._save_persisted(
+        run_locked,
+        {
+            "red_test_receipt": {
+                "red_test_file_hashes": {"temp_red_repro.py": red_hash},
+                "red_test_def_names": {"temp_red_repro.py": ["test_red_locked"]},
+            }
+        },
+    )
+    (ws_locked / "IMPLEMENTATION_SUMMARY.md").write_text("# Unsolicited\n", "utf-8")
+
+    locked_out = stage_locked.hygiene_pass(
+        run_id=run_locked,
+        state={
+            "raw_input": "Fix app.add",
+            "architect_sketch": json.loads(_sample_sketch()),
+        },
+        strict_scope=False,
+    )
+    assert locked_out["route"] == "clean"
+    assert red_path.is_file()
+    assert "temp_red_repro.py" in locked_out["craft_changed_paths"]
+    assert not (ws_locked / "IMPLEMENTATION_SUMMARY.md").exists()
+
+    # 2. Forbidden path matching temp_* must NOT be silently stripped; DiffGate must block.
+    run_forbidden = store.create_run(
+        title="Hygiene forbidden temp path",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+    stage_forbidden = _make_stage("forbidden")
+    handle_forbidden, _ = stage_forbidden._ensure_sandbox(run_forbidden)
+    ws_forbidden = handle_forbidden.workspace_path
+    (ws_forbidden / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n", "utf-8"
+    )
+    (ws_forbidden / "secrets").mkdir()
+    (ws_forbidden / "secrets" / "temp_dump.py").write_text("SECRET = 1\n", "utf-8")
+    forbidden_sketch = json.loads(_sample_sketch())
+    forbidden_sketch["forbidden_globs"] = ["secrets/*"]
+    with pytest.raises(CraftPause) as exc_forbidden:
+        stage_forbidden.hygiene_pass(
+            run_id=run_forbidden,
+            state={
+                "raw_input": "Fix app.add",
+                "architect_sketch": forbidden_sketch,
+            },
+            strict_scope=False,
+        )
+    assert exc_forbidden.value.state_updates["route"] == "blocked"
+    assert (ws_forbidden / "secrets" / "temp_dump.py").is_file()
+
+    # 3. strict_scope=True must keep rejecting out-of-scope IMPLEMENTATION_SUMMARY.md via DiffGate.
+    run_strict = store.create_run(
+        title="Hygiene strict_scope rejection",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+    stage_strict = _make_stage("strict")
+    handle_strict, _ = stage_strict._ensure_sandbox(run_strict)
+    ws_strict = handle_strict.workspace_path
+    (ws_strict / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n", "utf-8"
+    )
+    (ws_strict / "IMPLEMENTATION_SUMMARY.md").write_text("# Out of scope\n", "utf-8")
+    with pytest.raises(CraftPause) as exc_strict:
+        stage_strict.hygiene_pass(
+            run_id=run_strict,
+            state={
+                "raw_input": "Fix app.add",
+                "architect_sketch": json.loads(_sample_sketch()),
+            },
+            strict_scope=True,
+        )
+    assert exc_strict.value.state_updates["route"] == "blocked"
+    assert (ws_strict / "IMPLEMENTATION_SUMMARY.md").is_file()
