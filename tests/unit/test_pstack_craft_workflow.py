@@ -2320,3 +2320,135 @@ def test_hygiene_pass_preserves_locked_red_tests_forbidden_globs_and_strict_scop
         )
     assert exc_strict.value.state_updates["route"] == "blocked"
     assert (ws_strict / "IMPLEMENTATION_SUMMARY.md").is_file()
+
+
+def test_hygiene_pass_r1_protects_scoped_backups_relative_links_transitive_imports_and_docs_tests(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for Codex R1 P1s under strict_scope=False:
+    1. Explicit write_scope backups (release.bak) survive and forbidden backups
+       (secrets/forbidden.orig) still trip DiffGate instead of being silently deleted.
+    2. Relative doc links (../reports/IMPLEMENTATION_SUMMARY.md) and transitive imports
+       from protected candidates (debug_cli.py -> debug_formatter.py) preserve targets.
+    3. Real docs (docs/walkthrough.md) and suffix-named tests (tests/debug_endpoint_test.py)
+       are preserved while unsolicited temp/summary artifacts are still cleaned."""
+    repo = tmp_path / "repo"
+    _init_demo_repo(repo)
+    store = RunStore(tmp_path / "olympus.sqlite")
+
+    def _make_stage(tag: str) -> CraftStage:
+        return CraftStage(
+            store=store,
+            workspace_root=repo,
+            artifacts_root=tmp_path / f"artifacts_{tag}",
+            sandbox_root=tmp_path / f"sandboxes_{tag}",
+            provider=_mock_provider([]),
+            execution_drivers=ExecutionDriversConfig.resolve(
+                stage_driver="auto",
+                worker_driver="scripted",
+                reviewer_driver="auto",
+            ),
+            driver_registry=DriverRegistry({"scripted": _ScriptedDriver(lambda _req: "no edits")}),
+        )
+
+    # Case 1: scoped backup, relative doc link, transitive protected import, docs & *_test.py.
+    run_safe = store.create_run(
+        title="Hygiene R1 protected deliverables",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+    stage_safe = _make_stage("safe")
+    handle_safe, _ = stage_safe._ensure_sandbox(run_safe)
+    ws = handle_safe.workspace_path
+
+    (ws / "release.bak").write_text("signed release backup\n", "utf-8")
+    (ws / "docs" / "guides").mkdir(parents=True)
+    (ws / "docs" / "reports").mkdir(parents=True)
+    (ws / "docs" / "guides" / "setup.md").write_text(
+        "See [Summary](../reports/IMPLEMENTATION_SUMMARY.md) for details.\n",
+        "utf-8",
+    )
+    (ws / "docs" / "reports" / "IMPLEMENTATION_SUMMARY.md").write_text("# Linked\n", "utf-8")
+    (ws / "docs" / "walkthrough.md").write_text("# Installation Walkthrough\n", "utf-8")
+    (ws / "tests").mkdir()
+    (ws / "tests" / "debug_endpoint_test.py").write_text(
+        "def test_diag_endpoint():\n    assert True\n", "utf-8"
+    )
+    (ws / "debug_cli.py").write_text(
+        "from debug_formatter import format_diag\n\ndef main() -> str:\n    return format_diag()\n",
+        "utf-8",
+    )
+    (ws / "debug_formatter.py").write_text(
+        "def format_diag() -> str:\n    return 'ok'\n", "utf-8"
+    )
+    # Unsolicited junk that MUST still be removed in the same run.
+    (ws / "IMPLEMENTATION_SUMMARY.md").write_text("# Unsolicited root summary\n", "utf-8")
+    (ws / "temp_original.py").write_text("old = 1\n", "utf-8")
+    (ws / "app.py.bak").write_text("unsolicited backup\n", "utf-8")
+
+    sketch_safe = ArchitectSketch(
+        candidate_shapes=[
+            CandidateShape(name="A", data_flow="direct", tradeoffs="simple"),
+            CandidateShape(name="B", data_flow="layered", tradeoffs="extra indirection"),
+        ],
+        chosen_shape="A",
+        rationale="Deliver docs, diagnostic CLI, and tests",
+        write_scope=["release.bak", "debug_cli.py", "docs/**", "tests/**"],
+        forbidden_globs=["secrets/*"],
+        verification_plan=[f"{sys.executable} -m unittest test_app.py"],
+    )
+
+    out_safe = stage_safe.hygiene_pass(
+        run_id=run_safe,
+        state={
+            "raw_input": "Write installation guide and cover diagnostic endpoints.",
+            "architect_sketch": sketch_safe.model_dump(mode="json"),
+        },
+        strict_scope=False,
+    )
+    assert out_safe["route"] == "clean"
+    expected_preserved = {
+        "release.bak",
+        "docs/guides/setup.md",
+        "docs/reports/IMPLEMENTATION_SUMMARY.md",
+        "docs/walkthrough.md",
+        "tests/debug_endpoint_test.py",
+        "debug_cli.py",
+        "debug_formatter.py",
+    }
+    assert set(out_safe["craft_changed_paths"]) == expected_preserved
+    for rel in expected_preserved:
+        assert (ws / rel).is_file(), f"Expected protected deliverable preserved: {rel}"
+    for junk in ("IMPLEMENTATION_SUMMARY.md", "temp_original.py", "app.py.bak"):
+        assert not (ws / junk).exists(), f"Expected junk removed: {junk}"
+
+    # Case 2: forbidden backup file must NOT be cleaned before DiffGate.
+    run_forb = store.create_run(
+        title="Hygiene R1 forbidden backup",
+        mode=RunMode.EXECUTION,
+        workflow_name="pstack_craft",
+        workspace_root=repo,
+    )
+    stage_forb = _make_stage("forb")
+    handle_forb, _ = stage_forb._ensure_sandbox(run_forb)
+    ws_forb = handle_forb.workspace_path
+    (ws_forb / "app.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n", "utf-8"
+    )
+    (ws_forb / "secrets").mkdir()
+    (ws_forb / "secrets" / "forbidden.orig").write_text("SECRET=1\n", "utf-8")
+
+    sketch_forb = json.loads(_sample_sketch())
+    sketch_forb["forbidden_globs"] = ["secrets/*"]
+    with pytest.raises(CraftPause) as exc_forb:
+        stage_forb.hygiene_pass(
+            run_id=run_forb,
+            state={
+                "raw_input": "Fix app.add",
+                "architect_sketch": sketch_forb,
+            },
+            strict_scope=False,
+        )
+    assert exc_forb.value.state_updates["route"] == "blocked"
+    assert (ws_forb / "secrets" / "forbidden.orig").is_file()
