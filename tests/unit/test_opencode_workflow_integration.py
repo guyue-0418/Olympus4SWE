@@ -503,7 +503,7 @@ def test_opencode_pstack_craft_e2e_repair_diff_gate_and_budget_guard(
         "fake/interrogator",
     ]
     # Explorer/architect/interrogator must receive strict read-only permissions; builder/hygiene
-    # receive scoped edit/write rules allowing app.py and denying *.
+    # run under pstack_craft's relaxed scope (strict_scope=False) with edit/write allowed.
     for row in invocations:
         perms = row["permissions"]
         if row["model"] in ("fake/explorer", "fake/architect", "fake/interrogator"):
@@ -512,8 +512,8 @@ def test_opencode_pstack_craft_e2e_repair_diff_gate_and_budget_guard(
             assert "write" not in perms
             assert "bash" not in perms
         else:
-            assert perms["edit"]["*"] == "deny"
-            assert perms["edit"]["app.py"] == "allow"
+            assert perms["edit"]["*"] == "allow"
+            assert perms["write"]["*"] == "allow"
 
     # OpenCodeDriver sets records_usage_internally=True: verify exact ledger settlement
     # with zero double-counting across all 8 turns (sum = 250 tokens, 8 calls).

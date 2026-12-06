@@ -1736,23 +1736,26 @@ def test_pstack_craft_workflow_native_hardening_and_degraded_verify(
         build_graph(load_workflow("pstack_craft")),
         {
             "run_id": run_id,
-            "raw_input": "Implement feature across app and helper",
+            "raw_input": f"Implement feature in {repo.as_posix()}/app.py and helper",
             "_runtime": runtime,
         },
     )
 
     assert "_paused_node" not in result
-    # Build ran uncapped (max_steps=None) and nudged once after empty-diff attempt.
+    # Build ran uncapped (max_steps=None), remapped host paths to sandbox, and nudged once.
     assert seen_build_max_steps == [None, None]
     assert len(seen_build_prompts) == 2
+    assert f"{repo.as_posix()}/app.py" not in seen_build_prompts[0]
+    assert "/app.py" in seen_build_prompts[0]
     assert "NO WORKSPACE CHANGES DETECTED" in seen_build_prompts[1]
     # Architect normalized both write_scope and verification_plan to relative paths.
     assert result["architect_sketch"]["write_scope"] == ["app.py"]
     assert result["architect_sketch"]["verification_plan"] == [
         f"{sys.executable} -m pytest tests/test_hidden.py"
     ]
-    # Interrogate received EvidenceBrief summary + assumptions.
+    # Interrogate received EvidenceBrief summary + assumptions with host paths remapped.
     assert seen_interrogate_prompts
+    assert f"{repo.as_posix()}/app.py" not in seen_interrogate_prompts[0]
     assert "Hidden F2P test is injected post-run." in seen_interrogate_prompts[0]
     # verify_surface truthfully records command failure while degraded-promoting valid diff.
     assert result["surface_verification"]["passed"] is False

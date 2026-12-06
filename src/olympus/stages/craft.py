@@ -864,6 +864,44 @@ def _normalize_plan_command(command: str, workspace_root: Path) -> str:
     return shlex.join(rewritten) if changed else cleaned
 
 
+def _remap_host_workspace_paths(text: str, host_root: Path, target_root: Path) -> str:
+    """Rewrite literal host workspace path references to the isolated worktree root."""
+    if not text:
+        return text
+    resolved_host = host_root.resolve()
+    resolved_target = target_root.resolve()
+    if resolved_host == resolved_target:
+        return text
+    target_str = str(target_root).rstrip("/\\") or str(target_root)
+    target_prefixes: list[str] = []
+    for root in (target_root, resolved_target):
+        raw = str(root).rstrip("/\\")
+        if raw and raw not in ("/", "\\") and raw not in target_prefixes:
+            target_prefixes.append(raw)
+    candidates: list[str] = []
+    for root in (host_root, resolved_host):
+        raw = str(root).rstrip("/\\")
+        if raw and raw not in ("/", "\\") and raw not in candidates:
+            candidates.append(raw)
+    if not candidates:
+        return text
+    target_set = set(target_prefixes)
+    all_prefixes = sorted(
+        dict.fromkeys([*target_prefixes, *candidates]),
+        key=len,
+        reverse=True,
+    )
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_.\-/\\])("
+        + "|".join(re.escape(item) for item in all_prefixes)
+        + r")(?=(?:[/\\]|[^A-Za-z0-9_.\-]|$))"
+    )
+    return pattern.sub(
+        lambda match: match.group(0) if match.group(1) in target_set else target_str,
+        text,
+    )
+
+
 def _run_argv_command(
     argv: Sequence[str],
     *,
@@ -2011,8 +2049,9 @@ class CraftStage:
             "You are Athena (Lightweight Architect). Compare at least two candidate shapes and "
             "return ONLY valid ArchitectSketch JSON with a tight write_scope of workspace-relative "
             "paths (never absolute paths or leading workspace-directory prefixes like "
-            f"`{self.workspace_root.name}/...`) and concrete direct allowlisted verification_plan "
-            "commands targeting existing repository tests using workspace-relative paths.\n"
+            f"`{self.workspace_root.name}/...`) and concrete targeted allowlisted "
+            "verification_plan commands targeting affected repository test files or modules "
+            "(avoid bare whole-repo `pytest -q` that can time out in large codebases).\n"
             f"{_SANDBOXED_COMMAND_RULES}",
             skill_refs,
         )
@@ -2535,14 +2574,16 @@ class CraftStage:
                 if brief is not None and brief.summary
                 else ""
             )
-            base_user_prompt = (
+            base_user_prompt = _remap_host_workspace_paths(
                 f"Goal:\n{raw_input}\n\n"
                 f"{scope_line}"
                 f"{sketch_context}"
                 f"{brief_context}"
                 f"{red_context}"
                 f"Fix ONLY these run-proven blocking findings from Momus interrogation:\n"
-                f"{findings_json}\n\nCurrent diff:\n```diff\n{current_diff}\n```"
+                f"{findings_json}\n\nCurrent diff:\n```diff\n{current_diff}\n```",
+                self.workspace_root,
+                handle.workspace_path,
             )
         elif sketch is not None:
             brief_block = (
@@ -2560,13 +2601,15 @@ class CraftStage:
                     "before finishing."
                 )
             )
-            base_user_prompt = (
+            base_user_prompt = _remap_host_workspace_paths(
                 f"Goal:\n{raw_input}\n\n"
                 f"ArchitectSketch:\n"
                 f"{json.dumps(sketch.model_dump(mode='json'), ensure_ascii=False, indent=2)}\n\n"
                 f"EvidenceBrief:\n{brief_block}\n\n"
                 f"{red_context}"
-                f"{build_instruction}"
+                f"{build_instruction}",
+                self.workspace_root,
+                handle.workspace_path,
             )
         else:
             raw_constraints = state.get("constraints", [])
@@ -2593,11 +2636,13 @@ class CraftStage:
                 if effective_write_scope
                 else ""
             )
-            base_user_prompt = (
+            base_user_prompt = _remap_host_workspace_paths(
                 f"Goal:\n{raw_input}\n"
                 f"{constraints_block}{scope_hint}\n"
                 "Inspect the repository, reproduce/verify the issue, implement the minimal "
-                "root-cause fix with targeted regression tests, and leave the diff clean."
+                "root-cause fix with targeted regression tests, and leave the diff clean.",
+                self.workspace_root,
+                handle.workspace_path,
             )
 
         user_prompt = base_user_prompt
@@ -2863,10 +2908,12 @@ class CraftStage:
             skill_refs,
         )
         scope_header = "Authorized write_scope" if strict_scope else "Suggested focus scope"
-        user_prompt = (
+        user_prompt = _remap_host_workspace_paths(
             f"{scope_header}: {json.dumps(sketch.write_scope)}\n"
             f"Inspect and clean only the diff below:\n```diff\n"
-            f"{_trim_output(diff, _MAX_DIFF_PROMPT_CHARS)}\n```"
+            f"{_trim_output(diff, _MAX_DIFF_PROMPT_CHARS)}\n```",
+            self.workspace_root,
+            handle.workspace_path,
         )
         persisted_red = self._load_persisted(run_id).get("red_test_receipt")
         hygiene_locked_paths = (
@@ -3026,12 +3073,14 @@ class CraftStage:
                 f"EvidenceBrief summary:\n"
                 f"{json.dumps(brief_summary, ensure_ascii=False, indent=2)}\n\n"
             )
-        user_prompt = (
+        user_prompt = _remap_host_workspace_paths(
             f"Original Goal:\n{raw_input}\n\nArchitectSketch:\n{sketch_block}\n\n"
             f"{brief_section}"
             f"Diff to interrogate:\n```diff\n{_trim_output(diff, _MAX_DIFF_PROMPT_CHARS)}\n```\n\n"
             f"Return JSON matching schema:\n"
-            f"{json.dumps(InterrogateReport.model_json_schema(), ensure_ascii=False)}"
+            f"{json.dumps(InterrogateReport.model_json_schema(), ensure_ascii=False)}",
+            self.workspace_root,
+            handle.workspace_path,
         )
         raw_report, resolved_spec = self._run_structured(
             run_id=run_id,
