@@ -49,6 +49,7 @@ from olympus.harness.driver import (
     DriverRegistry,
     DriverTurnRequest,
     ExecutionDriversConfig,
+    IsolationProfile,
     TurnOutcome,
     default_driver_factories,
     resolve_driver_spec,
@@ -1763,6 +1764,9 @@ class CraftStage:
         user_prompt: str,
         max_steps: int | None,
         trace_name: str,
+        isolation_profile: IsolationProfile = "hermetic",
+        session_dir: Path | None = None,
+        session_id: str | None = None,
     ) -> tuple[TurnOutcome, str]:
         active_driver, driver_model, resolved_spec = self._resolve_role_driver(
             run_id=run_id,
@@ -1784,6 +1788,9 @@ class CraftStage:
             max_steps=max_steps,
             trace_path=trace_path,
             model=driver_model,
+            isolation_profile=isolation_profile,
+            session_dir=session_dir,
+            session_id=session_id,
         )
         outcome = active_driver.run_turn(request, on_handle=self.on_driver_handle)
         return outcome, resolved_spec
@@ -2861,6 +2868,253 @@ class CraftStage:
         )
         return receipt
 
+    @staticmethod
+    def _has_native_session_state(session_dir: Path | None) -> bool:
+        if session_dir is None or not session_dir.is_dir():
+            return False
+        for item in session_dir.rglob("*"):
+            if item.is_file():
+                try:
+                    if item.stat().st_size > 0:
+                        return True
+                except OSError:
+                    continue
+        return False
+
+    @staticmethod
+    def _collect_shared_workspace_diff(workspace_root: Path) -> tuple[list[str], str]:
+        try:
+            status_proc = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=all"],
+                cwd=str(workspace_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            return [], ""
+        if status_proc.returncode != 0:
+            return [], ""
+        changed: list[str] = []
+        for line in status_proc.stdout.splitlines():
+            if not line.strip():
+                continue
+            payload = line[3:].strip() if len(line) > 3 else ""
+            if " -> " in payload:
+                payload = payload.split(" -> ", 1)[1]
+            payload = payload.strip().strip('"')
+            if payload:
+                changed.append(payload)
+        diff_text = ""
+        try:
+            diff_proc = subprocess.run(
+                ["git", "diff", "HEAD"],
+                cwd=str(workspace_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if diff_proc.returncode == 0:
+                diff_text = diff_proc.stdout
+        except OSError:
+            diff_text = ""
+        return sorted(dict.fromkeys(changed)), diff_text
+
+    def _load_direct_turns(self, run_id: str) -> list[dict[str, Any]]:
+        turns_path = self._craft_dir(run_id) / "turns.jsonl"
+        if not turns_path.is_file():
+            return []
+        entries: list[dict[str, Any]] = []
+        for line in turns_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                entries.append(parsed)
+        return entries
+
+    def _run_direct_general(
+        self,
+        *,
+        run_id: str,
+        raw_input: str,
+        state: Mapping[str, Any],
+        node_name: str,
+        role: str,
+        skill_refs: Sequence[str],
+        isolation_profile: IsolationProfile,
+        workspace_isolation: Literal["worktree", "shared"],
+        enable_driver_session: bool,
+        max_steps: int | None,
+    ) -> dict[str, Any]:
+        handle: SandboxHandle | None = None
+        baseline: SandboxBaseline | None = None
+        if workspace_isolation == "shared":
+            workspace_path = self.workspace_root
+        else:
+            handle, baseline = self._ensure_sandbox(run_id)
+            raw_base_ref = state.get("base_ref")
+            base_ref = (
+                raw_base_ref.strip()
+                if isinstance(raw_base_ref, str) and raw_base_ref.strip()
+                else None
+            )
+            if base_ref and not handle.reused and handle.is_git_worktree:
+                new_head = _checkout_base_ref(self.workspace_root, handle.workspace_path, base_ref)
+                handle = replace(handle, base_commit=new_head)
+                baseline = snapshot_sandbox_state(handle)
+                save_sandbox_baseline(handle, baseline)
+            workspace_path = handle.workspace_path
+
+        base_sys = (
+            f"Active isolated git worktree: `{workspace_path}`. Perform file edits and shell "
+            f"commands inside this worktree rather than modifying `{self.workspace_root}` directly."
+            if workspace_isolation == "worktree"
+            else ""
+        )
+        system_prompt = _compose_system_prompt(base_sys, skill_refs) if skill_refs else base_sys
+
+        prior_turns = self._load_direct_turns(run_id)
+        turn_index = len(prior_turns) + 1
+        session_dir: Path | None = (
+            self._craft_dir(run_id) / "driver_session" if enable_driver_session else None
+        )
+        session_id: str | None = f"olympus-{run_id}" if enable_driver_session else None
+        has_native_session = self._has_native_session_state(session_dir)
+
+        raw_followup = state.get("latest_followup")
+        latest_instruction = (
+            str(raw_followup).strip()
+            if isinstance(raw_followup, str) and raw_followup.strip()
+            else raw_input.strip()
+        )
+        if turn_index == 1:
+            raw_constraints = state.get("constraints", [])
+            constraint_items = (
+                [str(c) for c in raw_constraints if str(c).strip()]
+                if isinstance(raw_constraints, list)
+                else []
+            )
+            constraints_block = (
+                "\n\nConstraints:\n- " + "\n- ".join(constraint_items)
+                if constraint_items
+                else ""
+            )
+            user_prompt = f"{latest_instruction}{constraints_block}"
+        elif has_native_session:
+            user_prompt = latest_instruction
+        else:
+            recap_lines: list[str] = ["Previous turns in this session:"]
+            for prev in prior_turns[-4:]:
+                t_num = prev.get("turn", "?")
+                t_user = _trim_output(str(prev.get("user") or ""), 400)
+                t_reply = _trim_output(str(prev.get("assistant_reply") or ""), 600)
+                t_files = prev.get("changed_paths") or []
+                recap_lines.append(f"- Turn {t_num} user: {t_user}")
+                if t_reply:
+                    recap_lines.append(f"  assistant: {t_reply}")
+                if t_files:
+                    recap_lines.append(f"  changed_files: {json.dumps(t_files)}")
+            recap_lines.append(f"\nFollow-up instruction:\n{latest_instruction}")
+            user_prompt = "\n".join(recap_lines)
+
+        if workspace_isolation == "worktree":
+            user_prompt = _remap_host_workspace_paths(
+                user_prompt,
+                self.workspace_root,
+                workspace_path,
+            )
+
+        outcome, _ = self._run_worker_turn(
+            run_id=run_id,
+            node_name=node_name,
+            role=role,
+            actor="hephaestus:direct",
+            workspace_path=workspace_path,
+            write_scope=[],
+            forbidden_globs=[],
+            strict_scope=False,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            max_steps=max_steps,
+            trace_name=f"direct_turn_{turn_index}",
+            isolation_profile=isolation_profile,
+            session_dir=session_dir,
+            session_id=session_id,
+        )
+
+        if handle is not None and baseline is not None:
+            changed_paths = sorted(collect_sandbox_changes(handle, baseline))
+            diff = capture_sandbox_diff(handle, baseline)
+        else:
+            changed_paths, diff = self._collect_shared_workspace_diff(self.workspace_root)
+
+        reply_text = (outcome.final_content or "").strip()
+        if not outcome.completed and not reply_text and not changed_paths:
+            raise CraftPause(
+                node_name,
+                f"Direct agent turn did not complete ({outcome.stop_reason})",
+                route="blocked",
+                pause_kind="blocked",
+            )
+
+        craft_dir = self._craft_dir(run_id)
+        (craft_dir / "diff.patch").write_text(diff, encoding="utf-8")
+        (craft_dir / "last_reply.md").write_text(reply_text, encoding="utf-8")
+        turn_record = {
+            "turn": turn_index,
+            "user": latest_instruction,
+            "assistant_reply": reply_text,
+            "changed_paths": changed_paths,
+            "workspace_path": str(workspace_path),
+            "workspace_isolation": workspace_isolation,
+            "driver": outcome.driver_name,
+            "stop_reason": outcome.stop_reason,
+            "completed": outcome.completed,
+        }
+        with (craft_dir / "turns.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(turn_record, ensure_ascii=False) + "\n")
+
+        self._save_persisted(
+            run_id,
+            {
+                "craft_changed_paths": changed_paths,
+                "sandbox_path": str(workspace_path),
+                "workspace_isolation": workspace_isolation,
+                "strict_scope": False,
+                "direct_mode": "general",
+                "assistant_reply": reply_text,
+                "turn_index": turn_index,
+            },
+        )
+        self.store.append_event(
+            run_id=run_id,
+            stage="craft",
+            event_type="craft.build_completed",
+            actor="hephaestus",
+            payload={
+                "changed_paths": changed_paths,
+                "diff_bytes": len(diff.encode("utf-8")),
+                "failing_test_first": False,
+                "direct_mode": "general",
+                "workspace_isolation": workspace_isolation,
+                "workspace_path": str(workspace_path),
+                "turn_index": turn_index,
+                "assistant_reply": _trim_output(reply_text, 4000),
+            },
+        )
+        return {
+            "craft_diff": diff,
+            "craft_changed_paths": changed_paths,
+            "assistant_reply": reply_text,
+            "workspace_path": str(workspace_path),
+            "route": "built",
+        }
+
     def build_direct(
         self,
         *,
@@ -2875,7 +3129,25 @@ class CraftStage:
         require_sketch: bool = True,
         max_diff_gate_retries: int = 2,
         max_steps: int | None = 24,
+        direct_mode: Literal["bugfix", "general"] = "bugfix",
+        isolation_profile: IsolationProfile = "hermetic",
+        workspace_isolation: Literal["worktree", "shared"] = "worktree",
+        skip_diff_gate: bool = False,
+        enable_driver_session: bool = False,
     ) -> dict[str, Any]:
+        if direct_mode == "general" and skip_diff_gate:
+            return self._run_direct_general(
+                run_id=run_id,
+                raw_input=raw_input,
+                state=state,
+                node_name=node_name,
+                role=role,
+                skill_refs=skill_refs,
+                isolation_profile=isolation_profile,
+                workspace_isolation=workspace_isolation,
+                enable_driver_session=enable_driver_session,
+                max_steps=max_steps,
+            )
         sketch = self._hydrate_model(run_id, state, "architect_sketch", ArchitectSketch)
         if sketch is None and require_sketch:
             raise CraftPause(

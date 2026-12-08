@@ -133,6 +133,14 @@ Olympus4SWE.
    - **Competitive race (`pstack_arena`)**: Multi-worktree competitive race has very high cost.
      Dispatch ONLY when the user explicitly asks for competing approaches, architectural bake-offs,
      or grafting ideas across implementations; otherwise prefer `pstack_craft` or ask first.
+   - **Last-resort direct agent (`direct_agent`)**: Match the 9 specialized workflows first, and
+     ask ONE concise clarifying question (`CLARIFY`) whenever read-only vs. code-mutation intent
+     is ambiguous. Dispatch `direct_agent` ONLY when (a) the user explicitly asks to bypass
+     structured workflows/pipelines and run a raw/freeform coding agent directly, OR (b) the
+     request is a non-SDLC ad-hoc chore, one-off script, data wrangling, environment experiment,
+     or open-ended scratchpad that fits none of the 9 specialized workflows. NEVER route bug fixes,
+     localized patches, scoped features/refactors, read-only Q&A, blueprints, greenfield TDD,
+     scalar benchmarks, or ambiguous read-only vs. mutation requests to `direct_agent`.
 5. Dispatch modes come dynamically from each workflow's manifest (`mode=autonomous` vs
    `mode=collaborative`):
    - For `mode=autonomous` workflows: pack exact `scope_paths`, root-cause clues, and verification
@@ -280,7 +288,11 @@ def summarize_workflow_catalog(
 ) -> list[dict[str, Any]]:
     """Render deterministic manifest metadata exposed to Zeus and Web/CLI callers."""
     entries: list[dict[str, Any]] = []
-    for name in sorted(catalog):
+    ordered_names = sorted(
+        catalog,
+        key=lambda wf_name: (1 if catalog[wf_name].family == "direct" else 0, wf_name),
+    )
+    for name in ordered_names:
         definition = catalog[name]
         entries.append(
             {
@@ -547,6 +559,11 @@ def _extract_receipt_evidence(snap: Mapping[str, Any], events: Sequence[Any]) ->
                 "stopped_reason",
                 "winner",
                 "workflow",
+                "message",
+                "assistant_reply",
+                "workspace_path",
+                "workspace_isolation",
+                "turn_index",
             )
             if k in payload
         }
@@ -566,11 +583,20 @@ def _extract_receipt_evidence(snap: Mapping[str, Any], events: Sequence[Any]) ->
                 "summary": summary,
             }
         elif ev.event_type in ("session.completed", "craft.build_completed"):
+            merged_summary = dict(summary)
+            if (
+                ev.event_type == "session.completed"
+                and latest_completion is not None
+                and latest_completion.get("event_type") == "craft.build_completed"
+                and isinstance(latest_completion.get("summary"), Mapping)
+            ):
+                for key, value in latest_completion["summary"].items():
+                    merged_summary.setdefault(key, value)
             latest_completion = {
                 "event_type": ev.event_type,
                 "stage": ev.stage,
                 "seq": ev.event_seq,
-                "summary": summary,
+                "summary": merged_summary,
             }
         elif ev.event_type in ("session.paused", "session.awaiting_human", "graph.paused"):
             gate_name = payload.get("gate") or payload.get("pause_gate")

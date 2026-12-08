@@ -143,12 +143,14 @@ def test_zeus_store_workspace_scoped_threads_and_messages(tmp_path: Path) -> Non
         store.reset_zeus_thread("zeus-missing")
 
 
-def test_investigate_manifest_is_read_only_and_catalog_exposes_all_9_workflows() -> None:
+def test_investigate_manifest_is_read_only_and_catalog_exposes_all_10_workflows() -> None:
     investigate = load_workflow("investigate")
     assert investigate.autonomy == "read_only"
 
     catalog = load_workflow_catalog()
-    summary = {entry["name"]: entry for entry in summarize_workflow_catalog(catalog)}
+    ordered_summary = summarize_workflow_catalog(catalog)
+    assert ordered_summary[-1]["name"] == "direct_agent"
+    summary = {entry["name"]: entry for entry in ordered_summary}
     assert set(summary) == {
         "full_sdlc_tdd",
         "product_blueprint",
@@ -159,7 +161,12 @@ def test_investigate_manifest_is_read_only_and_catalog_exposes_all_9_workflows()
         "pstack_craft",
         "pstack_arena",
         "pstack_hillclimb",
+        "direct_agent",
     }
+    assert summary["direct_agent"]["family"] == "direct"
+    assert summary["direct_agent"]["mutates_workspace"] is True
+    assert summary["direct_agent"]["dispatch_mode"] == "autonomous"
+    assert summary["direct_agent"]["default_scope_enforcement"] == "advisory"
     assert summary["investigate"]["mutates_workspace"] is False
     assert summary["investigate"]["autonomy"] == "read_only"
     assert summary["investigate"]["cost_tier"] == "low"

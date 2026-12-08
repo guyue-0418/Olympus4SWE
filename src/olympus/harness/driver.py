@@ -8,7 +8,7 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
 
 from pydantic import Field, StringConstraints, field_validator
 
@@ -94,6 +94,9 @@ VALID_THINKING_LEVELS = frozenset(
 _VALID_THINKING_LEVELS = VALID_THINKING_LEVELS
 
 
+IsolationProfile = Literal["hermetic", "native"]
+
+
 class DriverTurnRequest(StrictModel):
     workspace_path: Path
     env_root: Path
@@ -113,6 +116,9 @@ class DriverTurnRequest(StrictModel):
     pi_provider: str | None = None
     thinking_level: str | None = None
     context_window: int | None = Field(default=None, ge=1024)
+    isolation_profile: IsolationProfile = "hermetic"
+    session_dir: Path | None = None
+    session_id: str | None = None
 
 
 @dataclass(frozen=True)

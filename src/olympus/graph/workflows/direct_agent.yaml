@@ -1,0 +1,51 @@
+name: direct_agent
+family: direct
+autonomy: autonomous_hard_stops
+cost_tier: low
+stop_after: execute
+topology: single_node
+continuation_mode: conversational
+description: >
+  Direct, zero-boundary external AgentDriver lane for ad-hoc chores, open-ended
+  exploration, or explicit user requests to bypass structured SWE workflows.
+  Runs the external agent natively (preserving local MCP, skills, extensions,
+  and session resume) inside an isolated git worktree by default.
+routing_cue: >
+  Last-resort direct external-agent lane ONLY when (1) the user explicitly asks
+  to bypass structured pipelines and run a raw/freeform coding agent directly,
+  OR (2) the task is a non-SDLC ad-hoc chore, one-off script, data wrangling,
+  environment experimentation, or open-ended scratchpad that fits none of the 9
+  specialized workflows.
+applicable_scenarios:
+  - User explicitly requests bypassing structured workflows/pipelines to run a direct coding agent interactively
+  - Non-SDLC ad-hoc chores such as one-off data conversion scripts, batch file cleanup, or local tooling/environment experiments
+  - Open-ended exploratory scratchpad sessions with multi-turn follow-up where no spec, bugfix, or benchmark pipeline applies
+anti_patterns:
+  - Known bug fixes, localized code patches, scoped feature implementation, or refactoring (use pstack_bugfix, repo_fast_patch, or pstack_craft)
+  - Read-only code Q&A/analysis (use investigate), ambiguous read-only vs. code-mutation requests (ask CLARIFY first), greenfield TDD/specs/blueprints (use full_sdlc_tdd, product_blueprint, or deliberative_blueprint), scalar benchmarks (use pstack_hillclimb), or competitive bake-offs (use pstack_arena)
+
+nodes:
+  - name: direct_turn
+    type: build_direct
+    god: hephaestus
+    phase: execute
+    role: builder
+    params:
+      direct_mode: general
+      isolation_profile: native
+      workspace_isolation: worktree
+      require_sketch: false
+      strict_scope: false
+      failing_test_first: false
+      skip_diff_gate: true
+      enable_driver_session: true
+      max_diff_gate_retries: 1
+      max_steps: null
+
+edges:
+  - source: START
+    target: direct_turn
+  - source: direct_turn
+    target: END
+routers: []
+gates: {}

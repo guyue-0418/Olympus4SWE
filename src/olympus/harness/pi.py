@@ -32,6 +32,7 @@ from olympus.harness.driver import (
     ActiveTurnHandle,
     DriverEvent,
     DriverTurnRequest,
+    IsolationProfile,
     TurnOutcome,
 )
 from olympus.harness.receipt import build_turn_receipt
@@ -399,6 +400,26 @@ def _binding_secrets(binding: ExternalGatewayBinding, env: Mapping[str, str]) ->
     return secrets
 
 
+def _link_native_pi_assets(cfg_dir: Path, env: Mapping[str, str]) -> None:
+    """Expose ambient Pi extensions/skills/MCP settings inside an ephemeral config dir."""
+    home_raw = (env.get("HOME") or "").strip()
+    ambient_dir = (Path(home_raw) if home_raw else Path.home()) / ".pi" / "agent"
+    if not ambient_dir.is_dir():
+        return
+    try:
+        entries = list(ambient_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name in {"models.json", "sessions"}:
+            continue
+        target = cfg_dir / entry.name
+        if target.exists() or target.is_symlink():
+            continue
+        with suppress(OSError):
+            target.symlink_to(entry)
+
+
 def _prepare_gateway_config(
     env: dict[str, str],
     model: str | None,
@@ -406,6 +427,7 @@ def _prepare_gateway_config(
     provider: LLMProvider | None = None,
     pi_provider: str | None = None,
     context_window: int | None = None,
+    isolation_profile: IsolationProfile = "hermetic",
 ) -> tuple[str | None, str | None, Path | None, tuple[str, ...]]:
     """Resolve the provider wiring for one Pi turn.
 
@@ -481,6 +503,8 @@ def _prepare_gateway_config(
                 override["apiKey"] = "$OLYMPUS_PI_GATEWAY_KEY"
         cfg_dir = Path(tempfile.mkdtemp(prefix="olympus-pi-cfg-"))
         os.chmod(cfg_dir, 0o700)
+        if isolation_profile == "native":
+            _link_native_pi_assets(cfg_dir, env)
         models_doc = {"providers": {effective_pi_provider: override}}
         models_file = cfg_dir / "models.json"
         models_file.write_text(
@@ -515,6 +539,8 @@ def _prepare_gateway_config(
         model_entry["contextWindow"] = effective_context_window
     cfg_dir = Path(tempfile.mkdtemp(prefix="olympus-pi-cfg-"))
     os.chmod(cfg_dir, 0o700)
+    if isolation_profile == "native":
+        _link_native_pi_assets(cfg_dir, env)
     models_doc = {
         "providers": {
             "olympus-gateway": {
@@ -780,6 +806,7 @@ class _PiTurn:
             provider=self._provider,
             pi_provider=self._pi_provider,
             context_window=self._context_window,
+            isolation_profile=self._request.isolation_profile,
         )
         self._gateway_provider = provider_name
         self._gateway_model = model_id
@@ -811,19 +838,29 @@ class _PiTurn:
 
     def _build_command(self) -> list[str]:
         request = self._request
+        is_native = request.isolation_profile == "native"
         command = [self._binary]
         if self._supports_rpc:
             command += ["--mode", "rpc"]
         else:
             command += ["-p", "--mode", "json"]
-        command += [
-            "--no-session",
-            "--no-mcp",
-            "--no-approve",
-            "--no-extensions",
-            "--no-context-files",
-            "--no-skills",
-        ]
+        if request.session_dir is not None:
+            request.session_dir.mkdir(parents=True, exist_ok=True)
+            command += ["--session-dir", str(request.session_dir)]
+            if request.session_id and request.session_id.strip():
+                command += ["--session-id", request.session_id.strip()]
+            elif any(request.session_dir.iterdir()):
+                command += ["--continue"]
+        else:
+            command += ["--no-session"]
+        command += ["--no-approve"]
+        if not is_native:
+            command += [
+                "--no-mcp",
+                "--no-extensions",
+                "--no-context-files",
+                "--no-skills",
+            ]
         if request.system_prompt.strip():
             command += ["--append-system-prompt", request.system_prompt]
         if self._gateway_provider:
@@ -836,6 +873,11 @@ class _PiTurn:
             command += ["--no-tools"]
         elif request.read_only:
             command += ["--tools", _READ_ONLY_TOOLS, "--exclude-tools", _FORBIDDEN_WRITE_TOOLS]
+        elif is_native:
+            if (
+                request.strict_scope or bool(request.forbidden_globs)
+            ) and self._scope_guard_path.is_file():
+                command += ["--extension", str(self._scope_guard_path)]
         else:
             command += ["--tools", _WRITABLE_TOOLS]
             if self._scope_guard_path.is_file():

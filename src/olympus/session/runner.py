@@ -153,6 +153,7 @@ class SessionConfig:
     workspace_mode: str = "brownfield"
     task_type: str = "feature"
     base_ref: str | None = None
+    workspace_isolation: Literal["worktree", "shared"] | None = None
     scope_paths: list[str] = field(default_factory=list)
     scope_enforcement: Literal["advisory", "strict"] = "advisory"
     on_driver_handle: Callable[[ActiveTurnHandle], None] | None = None
@@ -1219,6 +1220,7 @@ class SessionRunner:
         raw_input: str,
         start_from: str | None,
         definition: WorkflowDefinition,
+        latest_followup: str | None = None,
     ) -> SessionEnvelope:
         effective = self._effective_definition(definition)
         try:
@@ -1282,6 +1284,13 @@ class SessionRunner:
             state["metadata"] = session_metadata
             if isinstance(session_metadata.get("verification_commands"), list):
                 state["verification_commands"] = list(session_metadata["verification_commands"])
+        ws_isolation = (
+            session_metadata.get("workspace_isolation") or self.config.workspace_isolation
+        )
+        if ws_isolation in ("worktree", "shared"):
+            state["workspace_isolation"] = ws_isolation
+        if latest_followup and latest_followup.strip():
+            state["latest_followup"] = latest_followup.strip()
         if hillclimb_cfg is not None:
             state["hillclimb_config"] = hillclimb_cfg
         for key in ("spec", "design", "plan"):
@@ -1884,16 +1893,21 @@ class SessionRunner:
     ) -> SessionEnvelope:
         if not message:
             return self._completed_envelope(run_id, snap)
-        intent = parse_reply(
-            provider=self._provider(run_id),
-            message=message,
-            snapshot=snap,
-            pause_kind=None,
-            gate=None,
-            completed=True,
-        )
-        feedback = intent.feedback.strip() or message
-        if intent.action not in ("reopen", "revise") or not _looks_actionable(feedback):
+        if definition.continuation_mode == "conversational":
+            feedback = message.strip()
+            actionable = _looks_actionable(feedback)
+        else:
+            intent = parse_reply(
+                provider=self._provider(run_id),
+                message=message,
+                snapshot=snap,
+                pause_kind=None,
+                gate=None,
+                completed=True,
+            )
+            feedback = intent.feedback.strip() or message
+            actionable = intent.action in ("reopen", "revise") and _looks_actionable(feedback)
+        if not actionable:
             # Empty, punctuation-only, or unparseable replies must never reopen a
             # finished run: keep the completed status and ask for a concrete request.
             return SessionEnvelope(
@@ -1935,6 +1949,7 @@ class SessionRunner:
             raw_input=augmented,
             start_from=self._stage_node_name(definition, "align_goal"),
             definition=definition,
+            latest_followup=feedback,
         )
 
     def _approve_gate(
@@ -2073,11 +2088,33 @@ class SessionRunner:
 
     def _completed_envelope(self, run_id: str, snap: dict[str, Any]) -> SessionEnvelope:
         changed = self._changed_files()
-        message = (
-            f"Session completed with {len(changed)} changed file(s)."
-            if changed
-            else "Session completed with no workspace changes."
-        )
+        direct_reply = ""
+        direct_changed: list[str] | None = None
+        try:
+            for event in reversed(self.store.list_events(run_id)):
+                if event.event_type != "craft.build_completed":
+                    continue
+                payload = event.payload if isinstance(event.payload, dict) else {}
+                if payload.get("direct_mode") == "general":
+                    raw_reply = payload.get("assistant_reply")
+                    if isinstance(raw_reply, str) and raw_reply.strip():
+                        direct_reply = raw_reply.strip()
+                    raw_paths = payload.get("changed_paths")
+                    if isinstance(raw_paths, list):
+                        direct_changed = [str(p).strip() for p in raw_paths if str(p).strip()]
+                break
+        except NotFoundError:
+            pass
+        if direct_changed is not None:
+            changed = sorted(dict.fromkeys([*changed, *direct_changed]))
+        if direct_reply:
+            message = direct_reply
+        else:
+            message = (
+                f"Session completed with {len(changed)} changed file(s)."
+                if changed
+                else "Session completed with no workspace changes."
+            )
         self.store.append_event(
             run_id=run_id,
             stage="session",

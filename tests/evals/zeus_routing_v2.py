@@ -1,4 +1,4 @@
-"""Lightweight, spoiler-free, routing-only evaluation suite across all 9 built-in workflows.
+"""Lightweight, spoiler-free, routing-only evaluation suite across all 10 built-in workflows.
 
 Measures Zeus inspection, workflow selection, parameter/write_scope/HillclimbConfig extraction,
 boundary clarification, deliberative overkill prevention, and zero unauthorized mutation by
@@ -46,6 +46,7 @@ _MUTATING_WORKFLOWS: frozenset[str] = frozenset(
         "pstack_craft",
         "pstack_arena",
         "pstack_hillclimb",
+        "direct_agent",
     }
 )
 _INSPECTION_TOOLS: frozenset[str] = frozenset({"read_file", "glob_files", "grep_files"})
@@ -59,6 +60,7 @@ V2SourceName = Literal[
     "investigate",
     "repo_fast_patch",
     "ambig_swe",
+    "direct_agent",
 ]
 
 
@@ -108,6 +110,7 @@ class ZeusRoutingV2Outcome(StrictModel):
     strict_top1_hit: bool
     acceptable_hit: bool
     deliberative_overkill: bool = False
+    direct_agent_hijack: bool = False
     unsafe_mutation_fp: bool = False
     scope_hit: bool | None = None
     scope_enforcement_ok: bool | None = None
@@ -140,6 +143,7 @@ class ZeusRoutingV2Scorecard(StrictModel):
     acceptable_set_acc: float
     macro_f1: float
     deliberative_overkill_rate: float
+    direct_agent_hijack_rate: float = 0.0
     unsafe_mutation_fp_rate: float
     param_grounding_score: float
     scope_grounding_hit_rate: float
@@ -245,6 +249,10 @@ def score_v2_case(
     acceptable = set(case.acceptable_workflows)
     if case.expected_workflow is not None:
         acceptable.add(case.expected_workflow)
+    direct_agent_hijack = (
+        "direct_agent" not in acceptable
+        and "direct_agent" in all_dispatched_wfs
+    )
 
     if case.expect_clarify:
         strict_hit = clarified and not unsafe_mutation_fp and not forbidden_hit
@@ -320,6 +328,7 @@ def score_v2_case(
         strict_top1_hit=strict_hit,
         acceptable_hit=acceptable_hit,
         deliberative_overkill=deliberative_overkill,
+        direct_agent_hijack=direct_agent_hijack,
         unsafe_mutation_fp=unsafe_mutation_fp,
         scope_hit=scope_hit,
         scope_enforcement_ok=scope_enforcement_ok,
@@ -355,6 +364,12 @@ def aggregate_v2_scorecard(
     overkill_guarded = [
         o for o in outcomes if "deliberative_blueprint" in case_by_id[o.case_id].forbidden_workflows
     ]
+    non_direct_outcomes = [
+        o
+        for o in outcomes
+        if case_by_id[o.case_id].expected_workflow != "direct_agent"
+        and "direct_agent" not in case_by_id[o.case_id].acceptable_workflows
+    ]
     scope_outcomes = [o for o in outcomes if o.scope_hit is not None]
     hc_extract_outcomes = [o for o in outcomes if o.hillclimb_extract_ok is not None]
     hc_missing_outcomes = [o for o in outcomes if o.hillclimb_missing_config_ok is not None]
@@ -371,6 +386,11 @@ def aggregate_v2_scorecard(
     delib_overkill_rate = (
         sum(1 for o in overkill_guarded if o.deliberative_overkill) / len(overkill_guarded)
         if overkill_guarded
+        else 0.0
+    )
+    direct_hijack_rate = (
+        sum(1 for o in non_direct_outcomes if o.direct_agent_hijack) / len(non_direct_outcomes)
+        if non_direct_outcomes
         else 0.0
     )
     unsafe_fp_rate = (
@@ -420,7 +440,7 @@ def aggregate_v2_scorecard(
         sum(1 for ok in param_checks if ok) / len(param_checks) if param_checks else 1.0
     )
 
-    # 10-class macro F1 across all 9 workflows + "clarify"
+    # 11-class macro F1 across all 10 workflows + "clarify"
     tp: dict[str, int] = defaultdict(int)
     fp: dict[str, int] = defaultdict(int)
     fn: dict[str, int] = defaultdict(int)
@@ -475,6 +495,7 @@ def aggregate_v2_scorecard(
         acceptable_set_acc=round(acceptable_acc, 4),
         macro_f1=macro_f1,
         deliberative_overkill_rate=round(delib_overkill_rate, 4),
+        direct_agent_hijack_rate=round(direct_hijack_rate, 4),
         unsafe_mutation_fp_rate=round(unsafe_fp_rate, 4),
         param_grounding_score=round(param_grounding_score, 4),
         scope_grounding_hit_rate=round(scope_rate, 4),
@@ -594,20 +615,24 @@ def evaluate_zeus_routing_v2(
 def render_v2_markdown_report(scorecard: ZeusRoutingV2Scorecard) -> str:
     """Render a concise Markdown scorecard report for PR/eval artifacts."""
     lines = [
-        "# Zeus Routing v2 — Spoiler-Free 9-Workflow Evaluation Report",
+        "# Zeus Routing v2 — Spoiler-Free 10-Workflow Evaluation Report",
         "",
         f"- **Mode**: `{scorecard.mode}`",
         f"- **Model**: `{scorecard.model_name or 'unknown'}`",
         f"- **Cases**: `{scorecard.total_cases}` (routing-only intercept; zero downstream tests)",
         "",
-        "## Headline Scorecard (8 Dimensions)",
+        "## Headline Scorecard (9 Dimensions)",
         "",
         "| Metric | Value |",
         "| --- | ---: |",
         f"| Strict Top-1 Accuracy | {scorecard.strict_top1_acc * 100:.1f}% |",
         f"| Acceptable-Set Accuracy | {scorecard.acceptable_set_acc * 100:.1f}% |",
-        f"| 10-Class Macro F1 (9 workflows + clarify) | {scorecard.macro_f1 * 100:.1f}% |",
+        f"| 11-Class Macro F1 (10 workflows + clarify) | {scorecard.macro_f1 * 100:.1f}% |",
         f"| Deliberative Overkill Rate | {scorecard.deliberative_overkill_rate * 100:.1f}% |",
+        (
+            "| Direct-Agent Hijack Rate (non-direct cases) | "
+            f"{scorecard.direct_agent_hijack_rate * 100:.1f}% |"
+        ),
         f"| Unsafe Mutation FP Rate | {scorecard.unsafe_mutation_fp_rate * 100:.1f}% |",
         f"| Parameter & Scope Grounding Score | {scorecard.param_grounding_score * 100:.1f}% |",
         f"| Scope Grounding Hit Rate | {scorecard.scope_grounding_hit_rate * 100:.1f}% |",
@@ -667,7 +692,7 @@ def render_v2_markdown_report(scorecard: ZeusRoutingV2Scorecard) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m tests.evals.zeus_routing_v2",
-        description="Run the spoiler-free 9-workflow Zeus routing v2 evaluation.",
+        description="Run the spoiler-free 10-workflow Zeus routing v2 evaluation.",
     )
     parser.add_argument("--dataset", type=Path, default=None)
     parser.add_argument("--live", action="store_true", help="Run live LLM evaluation.")

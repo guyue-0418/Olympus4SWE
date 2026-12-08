@@ -418,6 +418,12 @@ def _build_agent_permissions(request: DriverTurnRequest) -> dict[str, Any]:
             "list": "allow",
             "external_directory": "deny",
         }
+    if (
+        request.isolation_profile == "native"
+        and not request.strict_scope
+        and not request.forbidden_globs
+    ):
+        return {"*": "allow"}
 
     edit_rules: dict[str, str] = {"*": "deny" if request.strict_scope else "allow"}
     if request.strict_scope:
@@ -533,6 +539,7 @@ def _prepare_opencode_runtime(
     ):
         env.pop(override_key, None)
 
+    is_native = request.isolation_profile == "native"
     agent_doc: dict[str, Any] = {
         "mode": "primary",
         "permission": _build_agent_permissions(request),
@@ -544,8 +551,9 @@ def _prepare_opencode_runtime(
 
     config_doc: dict[str, Any] = {
         "agent": {_AGENT_ID: agent_doc},
-        "mcp": {},
     }
+    if not is_native:
+        config_doc["mcp"] = {}
 
     requested_model = (request.model or "").strip()
     effective_model: str | None = None
@@ -592,20 +600,31 @@ def _prepare_opencode_runtime(
         }
         effective_model = f"{_GATEWAY_PROVIDER_ID}/{binding.model_id}"
 
-    state_dir = Path(tempfile.mkdtemp(prefix="olympus-opencode-state-"))
-    os.chmod(state_dir, 0o700)
-    for sub in ("data", "config", "state"):
-        sub_path = state_dir / sub
-        sub_path.mkdir(mode=0o700, exist_ok=True)
+    if request.session_dir is not None:
+        state_dir = request.session_dir
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            os.chmod(state_dir, 0o700)
+        for sub in ("data", "config", "state"):
+            sub_path = state_dir / sub
+            sub_path.mkdir(mode=0o700, exist_ok=True)
+    else:
+        state_dir = Path(tempfile.mkdtemp(prefix="olympus-opencode-state-"))
+        os.chmod(state_dir, 0o700)
+        for sub in ("data", "config", "state"):
+            sub_path = state_dir / sub
+            sub_path.mkdir(mode=0o700, exist_ok=True)
     env["XDG_DATA_HOME"] = str(state_dir / "data")
-    env["XDG_CONFIG_HOME"] = str(state_dir / "config")
+    if not is_native:
+        env["XDG_CONFIG_HOME"] = str(state_dir / "config")
     env["XDG_STATE_HOME"] = str(state_dir / "state")
     env.setdefault("OPENCODE_DISABLE_AUTOUPDATE", "1")
-    env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
-    env["OPENCODE_DISABLE_DEFAULT_PLUGINS"] = "1"
-    env.setdefault("OPENCODE_DISABLE_LSP_DOWNLOAD", "1")
-    env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
-    env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+    if not is_native:
+        env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+        env["OPENCODE_DISABLE_DEFAULT_PLUGINS"] = "1"
+        env.setdefault("OPENCODE_DISABLE_LSP_DOWNLOAD", "1")
+        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
     env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config_doc, ensure_ascii=False)
     redaction_secrets = _collect_redaction_secrets(env, tuple(extra_secrets))
     return env, effective_model, state_dir, redaction_secrets
@@ -695,6 +714,8 @@ class _OpenCodeTurn:
         self._reader: threading.Thread | None = None
         self._stderr_reader: threading.Thread | None = None
         self._state_dir: Path | None = None
+        self._owns_state_dir = True
+        self._captured_session_id = False
         self._effective_model: str | None = None
         self._redaction_secrets: tuple[str, ...] = ()
 
@@ -866,6 +887,7 @@ class _OpenCodeTurn:
         )
         self._effective_model = effective_model
         self._state_dir = state_dir
+        self._owns_state_dir = self._request.session_dir is None
         self._redaction_secrets = secrets
         self._trace.set_secrets(secrets)
         command = self._build_command()
@@ -886,12 +908,28 @@ class _OpenCodeTurn:
             ) from exc
 
     def _build_command(self) -> list[str]:
-        command = [
-            self._binary, "run", "--standalone", "--archived",
+        command = [self._binary, "run", "--standalone"]
+        if self._request.session_dir is None:
+            command.append("--archived")
+        command += [
             "--format", "json", "--auto",
             "--title", f"olympus:{self._request.actor}",
             "--agent", _AGENT_ID,
         ]
+        if self._request.session_dir is not None:
+            saved_id_file = self._request.session_dir / "session_id.txt"
+            saved_id = ""
+            if saved_id_file.is_file():
+                with suppress(OSError):
+                    saved_id = saved_id_file.read_text(encoding="utf-8").strip()
+            if saved_id:
+                command += ["--session", saved_id]
+            elif self._request.session_id and self._request.session_id.strip().startswith("ses_"):
+                command += ["--session", self._request.session_id.strip()]
+            elif (self._request.session_dir / "data").is_dir() and any(
+                (self._request.session_dir / "data").iterdir()
+            ):
+                command.append("--continue")
         if self._effective_model:
             command += ["--model", self._effective_model]
         command += ["--", self._request.user_prompt]
@@ -948,10 +986,10 @@ class _OpenCodeTurn:
                         with suppress(OSError):
                             stream.close()
         finally:
-            if self._state_dir is not None:
+            if self._state_dir is not None and self._owns_state_dir:
                 with suppress(OSError):
                     shutil.rmtree(self._state_dir, ignore_errors=True)
-                self._state_dir = None
+            self._state_dir = None
 
     def _pump_stderr(self) -> None:
         proc = self._process
@@ -994,6 +1032,14 @@ class _OpenCodeTurn:
             self._closed.set()
 
     def _handle_record(self, record: dict[str, Any]) -> None:
+        if not self._captured_session_id and self._request.session_dir is not None:
+            raw_sid = record.get("sessionID")
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                self._captured_session_id = True
+                with suppress(OSError):
+                    (self._request.session_dir / "session_id.txt").write_text(
+                        raw_sid.strip() + "\n", encoding="utf-8"
+                    )
         record_type = str(record.get("type") or "")
         if record_type == "step_start":
             with self._lock:

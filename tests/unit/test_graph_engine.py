@@ -180,6 +180,7 @@ def test_all_builtin_workflows_load_and_describe() -> None:
         "pstack_bugfix",
         "investigate",
         "pstack_hillclimb",
+        "direct_agent",
     }
 
     blueprint = load_workflow("product_blueprint")

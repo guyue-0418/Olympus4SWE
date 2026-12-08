@@ -44,6 +44,7 @@ _MUTATING_WORKFLOWS: frozenset[str] = frozenset(
         "pstack_craft",
         "pstack_arena",
         "pstack_hillclimb",
+        "direct_agent",
     }
 )
 

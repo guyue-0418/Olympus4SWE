@@ -71,6 +71,7 @@ WorkflowAutonomy = Literal["gated", "autonomous_hard_stops", "read_only"]
 WorkflowStopAfter = Literal["goal", "design", "plan", "execute", "verify", "report"]
 WorkflowGod = Literal["prometheus", "athena", "hephaestus", "momus", "argus"]
 WorkflowCostTier = Literal["low", "medium", "high", "very_high"]
+WorkflowContinuationMode = Literal["structured", "conversational"]
 
 # Grandfathered builtin workflow hashes kept resumable across deliberate topology slimming.
 _LEGACY_COMPATIBLE_WORKFLOW_HASHES: dict[str, frozenset[str]] = {
@@ -98,6 +99,10 @@ def _is_default_family(value: object) -> bool:
 
 def _is_default_autonomy(value: object) -> bool:
     return value == "gated"
+
+
+def _is_default_continuation_mode(value: object) -> bool:
+    return value == "structured"
 
 
 class WorkflowNodeDef(StrictModel):
@@ -179,6 +184,9 @@ class WorkflowDefinition(StrictModel):
     anti_patterns: list[str] = Field(default_factory=list, exclude_if=_is_empty_seq)
     stop_after: WorkflowStopAfter = "plan"
     topology: str = "modular_product"
+    continuation_mode: WorkflowContinuationMode = Field(
+        default="structured", exclude_if=_is_default_continuation_mode
+    )
     nodes: list[WorkflowNodeDef] = Field(min_length=1)
     edges: list[WorkflowEdgeDef] = Field(default_factory=list)
     routers: list[WorkflowRouterDef] = Field(default_factory=list)
@@ -1004,8 +1012,24 @@ def _node_build_direct(state: dict[str, Any], params: Mapping[str, Any]) -> dict
     runtime = _runtime(state)
     run_id = _run_id(state)
     node_name = str(params.get("_node_name") or "build")
+    skip_diff_gate = bool(params.get("skip_diff_gate", False))
+    direct_mode_raw = str(params.get("direct_mode") or "bugfix").strip()
+    direct_mode: Literal["bugfix", "general"] = (
+        "general" if direct_mode_raw == "general" else "bugfix"
+    )
+    iso_raw = str(params.get("isolation_profile") or "hermetic").strip()
+    isolation_profile: Literal["hermetic", "native"] = (
+        "native" if iso_raw == "native" else "hermetic"
+    )
+    ws_iso_raw = str(
+        state.get("workspace_isolation") or params.get("workspace_isolation") or "worktree"
+    ).strip()
+    workspace_isolation: Literal["worktree", "shared"] = (
+        "shared" if ws_iso_raw == "shared" else "worktree"
+    )
+    enable_driver_session = bool(params.get("enable_driver_session", False))
     existing_scope = _extract_sketch_scope(state)
-    if existing_scope is not None:
+    if existing_scope is not None and not skip_diff_gate:
         _enforce_strict_write_scope(node_name, "ArchitectSketch", existing_scope, state)
     try:
         result = _craft_stage(runtime).build_direct(
@@ -1015,20 +1039,26 @@ def _node_build_direct(state: dict[str, Any], params: Mapping[str, Any]) -> dict
             node_name=node_name,
             role=str(params.get("_node_role") or "builder"),
             skill_refs=tuple(params.get("_node_skill_refs") or ()),
-            strict_scope=_strict_scope_enabled(state, params),
+            strict_scope=False if skip_diff_gate else _strict_scope_enabled(state, params),
             failing_test_first=bool(params.get("failing_test_first", False)),
             require_sketch=bool(params.get("require_sketch", True)),
             max_diff_gate_retries=int(params.get("max_diff_gate_retries", 2)),
             max_steps=_optional_craft_step_budget(params, runtime, 24, use_worker_steps=True),
+            direct_mode=direct_mode,
+            isolation_profile=isolation_profile,
+            workspace_isolation=workspace_isolation,
+            skip_diff_gate=skip_diff_gate,
+            enable_driver_session=enable_driver_session,
         )
     except CraftPause as paused:
         raise GraphPaused(paused.node_name, paused.reason, paused.state_updates) from paused
-    returned_scope = _extract_sketch_scope(result)
-    if returned_scope is not None:
-        _enforce_strict_write_scope(node_name, "ArchitectSketch", returned_scope, state)
-    changed_paths = _extract_changed_paths(result)
-    if changed_paths is not None:
-        _enforce_strict_write_scope(node_name, "BuildResult", changed_paths, state)
+    if not skip_diff_gate:
+        returned_scope = _extract_sketch_scope(result)
+        if returned_scope is not None:
+            _enforce_strict_write_scope(node_name, "ArchitectSketch", returned_scope, state)
+        changed_paths = _extract_changed_paths(result)
+        if changed_paths is not None:
+            _enforce_strict_write_scope(node_name, "BuildResult", changed_paths, state)
     return result
 
 

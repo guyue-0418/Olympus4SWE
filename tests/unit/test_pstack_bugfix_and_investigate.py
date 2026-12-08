@@ -219,6 +219,7 @@ def test_all_six_builtin_workflows_have_complete_non_overlapping_manifests() -> 
         "pstack_bugfix": ("pstack", "autonomous_hard_stops", "verify"),
         "investigate": ("pstack", "read_only", "report"),
         "pstack_hillclimb": ("pstack", "autonomous_hard_stops", "verify"),
+        "direct_agent": ("direct", "autonomous_hard_stops", "execute"),
     }
     assert set(list_builtin_workflows()) == set(expected)
 

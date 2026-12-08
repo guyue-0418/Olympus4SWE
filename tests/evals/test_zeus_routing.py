@@ -270,15 +270,40 @@ def test_zeus_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_
     assert out_algo.hillclimb_extract_ok is True
     assert out_algo.scope_enforcement_ok is True
 
-    # 4. Scorecard aggregation and Markdown report render cleanly.
+    # 4. Direct-agent hijack and unsafe mutation FP detectors catch misuse on non-direct cases.
+    hijack_case = by_id["V2-DA-10"]
+    out_hijack = score_v2_case(
+        hijack_case,
+        dispatched_requests=[
+            ZeusDispatchRequest(
+                workflow_name="direct_agent",
+                title="Direct hijack",
+                raw_input="Check webhook",
+                scope_paths=["src/payments/webhook.py"],
+            )
+        ],
+        assistant_reply="Dispatched direct_agent",
+        steps_taken=2,
+        elapsed_s=0.2,
+        input_tokens=90,
+        output_tokens=20,
+        tool_trace=[{"tool": "read_file", "ok": True}, {"tool": "dispatch_run", "ok": True}],
+    )
+    assert out_hijack.direct_agent_hijack is True
+    assert out_hijack.unsafe_mutation_fp is True
+    assert out_hijack.acceptable_hit is False
+
+    # 5. Scorecard aggregation and Markdown report render cleanly.
     board = aggregate_v2_scorecard(
-        [anti_overkill, fb_case, algo_case],
-        [out_overkill, out_fb_arena, out_algo],
+        [anti_overkill, fb_case, algo_case, hijack_case],
+        [out_overkill, out_fb_arena, out_algo, out_hijack],
         mode="scorer_contract_test",
         model_name="contract-test",
     )
     assert board.deliberative_overkill_rate == round(1 / 3, 4)
+    assert board.direct_agent_hijack_rate == 0.25
     assert board.hillclimb_extract_rate == 1.0
     md = render_v2_markdown_report(board)
     assert "Zeus Routing v2" in md
     assert "Deliberative Overkill Rate" in md
+    assert "Direct-Agent Hijack Rate" in md
