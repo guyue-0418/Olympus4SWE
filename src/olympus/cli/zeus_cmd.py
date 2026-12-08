@@ -9,12 +9,19 @@ from typing import Annotated
 import typer
 
 from olympus.cli.session_cmd import build_session_provider
+from olympus.core.contracts import WorkspaceModeName
+from olympus.core.global_store import GlobalStore, GlobalStoreError, resolve_olympus_home
 from olympus.core.store import NotFoundError, RunStore
 from olympus.providers.base import ProviderError
 from olympus.session.contracts import GatePolicyName, StepMode
 from olympus.session.executor import RunExecutionManager
 from olympus.session.runner import SessionConfig, resolve_state_dir
-from olympus.session.zeus import ScopeEnforcement, ZeusConfig, ZeusService
+from olympus.session.zeus import (
+    ScopeEnforcement,
+    ZeusConfig,
+    ZeusService,
+    resolve_zeus_context_snippets,
+)
 
 zeus_app = typer.Typer(
     name="zeus",
@@ -25,6 +32,21 @@ zeus_app = typer.Typer(
 WorkspaceOpt = Annotated[
     Path | None,
     typer.Option("--workspace", "-w", help="Target repository root (defaults to cwd)."),
+]
+ProjectOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--project",
+        "-p",
+        help="Registered global project slug/ID (resolves workspace root and isolated state dir).",
+    ),
+]
+HomeOpt = Annotated[
+    Path | None,
+    typer.Option(
+        "--home",
+        help="Override Olympus home directory (defaults to OLYMPUS_HOME or ~/.olympus).",
+    ),
 ]
 StateDirOpt = Annotated[
     Path | None,
@@ -47,10 +69,30 @@ BaseUrlOpt = Annotated[
 ]
 
 
-def _open_store(workspace: Path | None, state_dir: Path | None) -> tuple[Path, Path, RunStore]:
-    root = (workspace or Path.cwd()).expanduser().resolve()
-    resolved_state = resolve_state_dir(root, state_dir)
-    return root, resolved_state, RunStore(resolved_state / "olympus.db")
+def _open_store(
+    workspace: Path | None,
+    state_dir: Path | None,
+    *,
+    project: str | None = None,
+    home: Path | None = None,
+) -> tuple[Path, Path, RunStore, WorkspaceModeName]:
+    default_workspace_mode: WorkspaceModeName = "brownfield"
+    if project is not None:
+        if workspace is not None:
+            raise ValueError("Pass either --project or --workspace, not both.")
+        global_db = resolve_olympus_home(home) / "global.db"
+        record = GlobalStore(global_db, read_only=True).get_project(project)
+        root = Path(record.root_path).expanduser().resolve()
+        resolved_state = (
+            state_dir.expanduser().resolve()
+            if state_dir is not None
+            else Path(record.state_dir).expanduser().resolve()
+        )
+        default_workspace_mode = record.default_workspace_mode
+    else:
+        root = (workspace or Path.cwd()).expanduser().resolve()
+        resolved_state = resolve_state_dir(root, state_dir)
+    return root, resolved_state, RunStore(resolved_state / "olympus.db"), default_workspace_mode
 
 
 @zeus_app.command("ask")
@@ -68,6 +110,8 @@ def cmd_ask(
         list[str] | None, typer.Option("--constraint", "-c", help="Explicit constraint.")
     ] = None,
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
     provider: ProviderOpt = "auto",
     model: ModelOpt = None,
@@ -140,11 +184,15 @@ def cmd_ask(
         raise typer.Exit(code=1)
 
     try:
-        root, resolved_state, store = _open_store(workspace, state_dir)
+        root, resolved_state, store, default_ws_mode = _open_store(
+            workspace, state_dir, project=project, home=home
+        )
         llm = build_session_provider(provider=provider, model=model, base_url=base_url)
-    except (ProviderError, ValueError, OSError) as exc:
+    except (GlobalStoreError, ProviderError, ValueError, OSError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+
+    global_ctx, project_ctx = resolve_zeus_context_snippets(root, olympus_home=home)
 
     resolved_thread = (
         store.get_zeus_thread(thread_id)
@@ -187,11 +235,14 @@ def cmd_ask(
         provider=llm,
         config=ZeusConfig(
             workspace_root=root,
+            default_workspace_mode=default_ws_mode,
             default_scope_enforcement=scope_enforcement,
             stage_driver=stage_driver,
             worker_driver=worker_driver,
             reviewer_driver=reviewer_driver,
             max_dispatches_per_turn=max_dispatches,
+            global_context_snippet=global_ctx,
+            project_context_snippet=project_ctx,
         ),
         run_dispatcher=dispatcher,
         execution_tracker=executor,
@@ -225,12 +276,18 @@ def cmd_ask(
 @zeus_app.command("threads")
 def cmd_threads(
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
     limit: Annotated[int, typer.Option("--limit", min=1, max=100)] = 20,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON list.")] = False,
 ) -> None:
     """List persisted workspace-scoped Zeus threads."""
-    _, _, store = _open_store(workspace, state_dir)
+    try:
+        _, _, store, _ = _open_store(workspace, state_dir, project=project, home=home)
+    except (GlobalStoreError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     threads = store.list_zeus_threads(limit=limit)
     if as_json:
         typer.echo(
@@ -258,12 +315,18 @@ def cmd_history(
         typer.Argument(help="Zeus thread ID (defaults to current workspace's pinned thread)."),
     ] = None,
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
     limit: Annotated[int, typer.Option("--limit", min=1, max=200)] = 50,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON message list.")] = False,
 ) -> None:
     """Show persisted conversation history and dispatched run cards for a Zeus thread."""
-    root, _, store = _open_store(workspace, state_dir)
+    try:
+        root, _, store, _ = _open_store(workspace, state_dir, project=project, home=home)
+    except (GlobalStoreError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     resolved_id = thread_id
     if resolved_id is None:
         thread = store.get_or_create_zeus_thread(workspace_root=root)
@@ -296,10 +359,16 @@ def cmd_reset(
         typer.Argument(help="Zeus thread ID (defaults to current workspace's pinned thread)."),
     ] = None,
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
 ) -> None:
     """Clear persisted messages in a Zeus thread while keeping its pinned workspace binding."""
-    root, _, store = _open_store(workspace, state_dir)
+    try:
+        root, _, store, _ = _open_store(workspace, state_dir, project=project, home=home)
+    except (GlobalStoreError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     resolved_id = thread_id
     if resolved_id is None:
         resolved_id = store.get_or_create_zeus_thread(workspace_root=root).thread_id
@@ -318,10 +387,18 @@ def cmd_cancel(
         str, typer.Option("--reason", help="Cancellation reason recorded in SQLite.")
     ] = "cancelled via olympus zeus cancel",
     workspace: WorkspaceOpt = None,
+    project: ProjectOpt = None,
+    home: HomeOpt = None,
     state_dir: StateDirOpt = None,
 ) -> None:
     """Cancel an active background run dispatched by Zeus."""
-    _, resolved_state, store = _open_store(workspace, state_dir)
+    try:
+        _, resolved_state, store, _ = _open_store(
+            workspace, state_dir, project=project, home=home
+        )
+    except (GlobalStoreError, ValueError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     manager = RunExecutionManager(mode="subprocess", state_dir=resolved_state)
     cancelled = manager.cancel(run_id, reason=reason, store=store)
     if not cancelled:

@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS ccos_messages (
     message_id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL REFERENCES ccos_threads(thread_id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
     role TEXT NOT NULL,
     content TEXT NOT NULL,
     delegations_json TEXT NOT NULL DEFAULT '[]',
@@ -167,8 +168,26 @@ class GlobalStore:
         conn = self._connect()
         try:
             conn.executescript(_GLOBAL_SCHEMA_SQL)
+            self._migrate_ccos_messages_columns(conn)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ccos_messages_generation "
+                "ON ccos_messages (thread_id, generation, seq)"
+            )
         finally:
             conn.close()
+
+    @staticmethod
+    def _ccos_messages_has_generation(conn: sqlite3.Connection) -> bool:
+        rows = conn.execute("PRAGMA table_info(ccos_messages)").fetchall()
+        return any(str(row["name"]) == "generation" for row in rows)
+
+    @classmethod
+    def _migrate_ccos_messages_columns(cls, conn: sqlite3.Connection) -> None:
+        """Idempotently add the generation column to pre-existing ccos_messages tables."""
+        if not cls._ccos_messages_has_generation(conn):
+            conn.execute(
+                "ALTER TABLE ccos_messages ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+            )
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -525,23 +544,34 @@ class GlobalStore:
             assert created is not None
             return self._ccos_thread_from_row(created, 0)
 
-    def get_ccos_thread(self, thread_id: str) -> CCoSThread:
-        """Return a CCoS thread by ID or raise GlobalStoreError."""
-        conn = self._connect()
+    def find_ccos_thread(self, thread_id: str) -> CCoSThread | None:
+        """Return a CCoS thread by ID in read-only mode, or None when absent."""
+        if not self.db_path.is_file():
+            return None
+        conn = open_sqlite_readonly(self.db_path)
         try:
             row = conn.execute(
                 "SELECT * FROM ccos_threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             if row is None:
-                raise GlobalStoreError(f"CCoS thread {thread_id!r} not found")
+                return None
             return self._ccos_thread_from_row(row, self._thread_message_count(conn, thread_id))
         finally:
             conn.close()
 
+    def get_ccos_thread(self, thread_id: str) -> CCoSThread:
+        """Return a CCoS thread by ID or raise GlobalStoreError."""
+        thread = self.find_ccos_thread(thread_id)
+        if thread is None:
+            raise GlobalStoreError(f"CCoS thread {thread_id!r} not found")
+        return thread
+
     def list_ccos_threads(self) -> list[CCoSThread]:
-        """List all CCoS threads with message counts."""
-        conn = self._connect()
+        """List all CCoS threads with message counts in strict read-only mode."""
+        if not self.db_path.is_file():
+            return []
+        conn = open_sqlite_readonly(self.db_path)
         try:
             rows = conn.execute(
                 """
@@ -593,8 +623,9 @@ class GlobalStore:
         tool_trace: Sequence[dict[str, Any]] = (),
         token_usage: Mapping[str, int] | None = None,
         message_id: str | None = None,
+        generation: int | None = None,
     ) -> CCoSMessage:
-        """Append a sequenced message to a CCoS thread."""
+        """Append a sequenced message to a CCoS thread, tagged with its generation."""
         msg_id = message_id or new_id("cmsg")
         now = utc_now().isoformat()
         delegations_json = json.dumps(
@@ -607,12 +638,15 @@ class GlobalStore:
             ensure_ascii=False,
         )
         with self._tx() as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM ccos_threads WHERE thread_id = ?",
+            thread_row = conn.execute(
+                "SELECT generation FROM ccos_threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
-            if exists is None:
+            if thread_row is None:
                 raise GlobalStoreError(f"CCoS thread {thread_id!r} not found")
+            effective_generation = (
+                int(thread_row["generation"]) if generation is None else int(generation)
+            )
             seq_row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM ccos_messages WHERE thread_id = ?",
                 (thread_id,),
@@ -621,14 +655,15 @@ class GlobalStore:
             conn.execute(
                 """
                 INSERT INTO ccos_messages (
-                    message_id, thread_id, seq, role, content,
+                    message_id, thread_id, seq, generation, role, content,
                     delegations_json, tool_trace_json, token_usage_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     msg_id,
                     thread_id,
                     next_seq,
+                    effective_generation,
                     role,
                     content,
                     delegations_json,
@@ -653,20 +688,31 @@ class GlobalStore:
         thread_id: str,
         *,
         after_seq: int = 0,
+        generation: int | None = None,
         limit: int | None = None,
     ) -> list[CCoSMessage]:
-        """List messages in a CCoS thread ordered by sequence number."""
-        params: list[Any] = [thread_id, after_seq]
-        limit_sql = ""
-        if limit is not None:
-            limit_sql = " LIMIT ?"
-            params.append(limit)
-        conn = self._connect()
+        """List messages in a CCoS thread ordered by sequence number (read-only)."""
+        if not self.db_path.is_file():
+            return []
+        conn = open_sqlite_readonly(self.db_path)
         try:
+            clauses = ["thread_id = ?", "seq > ?"]
+            params: list[Any] = [thread_id, after_seq]
+            if generation is not None:
+                if self._ccos_messages_has_generation(conn):
+                    clauses.append("generation = ?")
+                    params.append(int(generation))
+                elif int(generation) != 0:
+                    return []
+            limit_sql = ""
+            if limit is not None:
+                limit_sql = " LIMIT ?"
+                params.append(limit)
+            where_sql = " AND ".join(clauses)
             rows = conn.execute(
                 f"""
                 SELECT * FROM ccos_messages
-                WHERE thread_id = ? AND seq > ?
+                WHERE {where_sql}
                 ORDER BY seq ASC{limit_sql}
                 """,
                 tuple(params),
@@ -713,19 +759,28 @@ class GlobalStore:
             ) from exc
         return delegation
 
-    def get_delegation(self, delegation_id: str) -> DelegationRecord:
-        """Fetch a delegation record by ID or raise GlobalStoreError."""
-        conn = self._connect()
+    def find_delegation(self, delegation_id: str) -> DelegationRecord | None:
+        """Fetch a delegation record by ID in read-only mode, or return None when absent."""
+        if not self.db_path.is_file():
+            return None
+        conn = open_sqlite_readonly(self.db_path)
         try:
             row = conn.execute(
                 "SELECT * FROM delegations WHERE delegation_id = ?",
                 (delegation_id,),
             ).fetchone()
             if row is None:
-                raise GlobalStoreError(f"Delegation {delegation_id!r} not found")
+                return None
             return self._delegation_from_row(row)
         finally:
             conn.close()
+
+    def get_delegation(self, delegation_id: str) -> DelegationRecord:
+        """Fetch a delegation record by ID or raise GlobalStoreError."""
+        record = self.find_delegation(delegation_id)
+        if record is None:
+            raise GlobalStoreError(f"Delegation {delegation_id!r} not found")
+        return record
 
     def list_delegations(
         self,
@@ -734,7 +789,9 @@ class GlobalStore:
         project_id: str | None = None,
         status: DelegationStatus | None = None,
     ) -> list[DelegationRecord]:
-        """Query delegation records filtered by thread, project, or status."""
+        """Query delegation records filtered by thread, project, or status (read-only)."""
+        if not self.db_path.is_file():
+            return []
         clauses: list[str] = []
         params: list[Any] = []
         if ccos_thread_id is not None:
@@ -747,7 +804,7 @@ class GlobalStore:
             clauses.append("status = ?")
             params.append(status)
         where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        conn = self._connect()
+        conn = open_sqlite_readonly(self.db_path)
         try:
             rows = conn.execute(
                 f"SELECT * FROM delegations{where_sql} ORDER BY created_at ASC, delegation_id ASC",

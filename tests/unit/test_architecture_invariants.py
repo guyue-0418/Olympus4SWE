@@ -458,3 +458,72 @@ def test_no_custom_native_coding_agent_in_production() -> None:
         "Production code under src/olympus/ must never define a custom native coding agent:\n"
         + "\n".join(offenders)
     )
+
+
+def test_ccos_module_never_imports_tools_or_presentation_layers() -> None:
+    """Global CCoS must stay strictly isolated from WorkspaceToolkit, tools, web, and CLI."""
+    ccos_path = OLYMPUS_SRC / "session" / "ccos.py"
+    assert ccos_path.is_file(), "expected src/olympus/session/ccos.py to exist"
+    source = ccos_path.read_text(encoding="utf-8")
+    edges = collect_imports_from_source(
+        source,
+        file_path=ccos_path,
+        current_module="olympus.session.ccos",
+    )
+    forbidden_subpackages = frozenset({"tools", "web", "cli"})
+    forbidden_top_levels = WEB_AND_CLI_FRAMEWORKS | VENDOR_LLM_SDKS
+    offenders: list[str] = []
+    for edge in edges:
+        if (
+            edge.olympus_subpackage in forbidden_subpackages
+            or edge.top_level in forbidden_top_levels
+        ):
+            offenders.append(f"src/olympus/session/ccos.py:{edge.lineno}: imports {edge.target}")
+
+    tree = ast.parse(source, filename=str(ccos_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "WorkspaceToolkit":
+                    offenders.append(
+                        f"src/olympus/session/ccos.py:{node.lineno}: imports WorkspaceToolkit"
+                    )
+        elif isinstance(node, ast.Name) and node.id == "WorkspaceToolkit":
+            offenders.append(
+                f"src/olympus/session/ccos.py:{node.lineno}: references WorkspaceToolkit"
+            )
+
+    assert not offenders, (
+        "Global CCoS must never import olympus.tools, WorkspaceToolkit, web, CLI, or vendor SDKs:\n"
+        + "\n".join(offenders)
+    )
+
+
+def test_ccos_tool_surface_is_strictly_bounded_to_8_control_tools() -> None:
+    """Global CCoS must expose exactly the 8 control-plane tools and zero repo/workflow tools."""
+    from olympus.session.ccos import CCOS_TOOL_NAMES
+
+    expected = frozenset(
+        {
+            "list_projects",
+            "get_project_status",
+            "create_project",
+            "manage_project",
+            "delegate_to_project",
+            "get_delegation_receipt",
+            "update_global_context",
+            "run_general_task",
+        }
+    )
+    forbidden = frozenset(
+        {
+            "read_file",
+            "glob_files",
+            "grep_files",
+            "dispatch_run",
+            "list_workflows",
+        }
+    )
+    assert expected == CCOS_TOOL_NAMES
+    assert len(CCOS_TOOL_NAMES) == 8
+    assert CCOS_TOOL_NAMES.isdisjoint(forbidden)

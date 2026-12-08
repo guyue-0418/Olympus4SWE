@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -35,6 +36,8 @@ from olympus.core.contracts import (
     ZeusThread,
     ZeusTurnResult,
 )
+from olympus.core.global_context import GlobalContextError, GlobalContextStore
+from olympus.core.global_store import GlobalStore, GlobalStoreError, resolve_olympus_home
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.loader import (
     WorkflowDefinition,
@@ -200,6 +203,49 @@ class ZeusConfig:
     temperature: float = 0.0
     max_dispatches_per_turn: int | None = None
     require_explicit_hillclimb_config: bool = False
+    global_context_snippet: str = ""
+    project_context_snippet: str = ""
+
+
+def resolve_zeus_context_snippets(
+    workspace_root: Path | str | None,
+    *,
+    olympus_home: Path | str | None = None,
+    profile_max_chars: int = 3_000,
+    project_max_chars: int = 2_000,
+) -> tuple[str, str]:
+    """Read bounded global profile and project Markdown snippets without creating any files."""
+    home = resolve_olympus_home(olympus_home)
+    ctx_store = GlobalContextStore(
+        home,
+        profile_max_chars=max(1, profile_max_chars),
+        project_max_chars=max(1, project_max_chars),
+    )
+
+    profile_snippet = ""
+    try:
+        profile_snippet = ctx_store.read_profile(max_chars=max(1, profile_max_chars)).strip()
+    except (GlobalContextError, OSError):
+        profile_snippet = ""
+
+    project_snippet = ""
+    global_db = home / "global.db"
+    if workspace_root is not None and global_db.is_file():
+        try:
+            global_store = GlobalStore(global_db, read_only=True)
+            project = global_store.get_project_by_root(workspace_root)
+        except (GlobalStoreError, sqlite3.Error, OSError):
+            project = None
+        if project is not None and project.status == "active":
+            try:
+                project_snippet = ctx_store.read_project_context(
+                    project.slug,
+                    max_chars=max(1, project_max_chars),
+                ).strip()
+            except (GlobalContextError, OSError):
+                project_snippet = ""
+
+    return profile_snippet, project_snippet
 
 
 def _reachable_nodes(definition: WorkflowDefinition) -> list[Any]:
@@ -1726,6 +1772,15 @@ class ZeusService:
                 detail_lines.append(f"  avoid: {anti}")
             wf_lines.append("\n".join(detail_lines))
         sections.append("## Available Workflows\n" + "\n".join(wf_lines))
+
+        global_snippet = self.config.global_context_snippet.strip()[:3_000]
+        if global_snippet:
+            sections.append(f"## Global Preferences & Rules (Read-Only)\n{global_snippet}")
+
+        project_snippet = self.config.project_context_snippet.strip()[:2_000]
+        if project_snippet:
+            sections.append(f"## Project Context (Read-Only)\n{project_snippet}")
+
         return "\n\n".join(sections)
 
     @staticmethod
@@ -2142,5 +2197,6 @@ __all__ = [
     "ZeusService",
     "ZeusToolkit",
     "load_workflow_catalog",
+    "resolve_zeus_context_snippets",
     "summarize_workflow_catalog",
 ]
