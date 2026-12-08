@@ -8,6 +8,7 @@ from typing import Annotated
 
 import typer
 
+from olympus.cli.project_cmd import project_app
 from olympus.cli.session_cmd import session_app
 from olympus.cli.zeus_cmd import zeus_app
 from olympus.core.contracts import RunMode, new_id
@@ -24,6 +25,7 @@ app = typer.Typer(
     help="Olympus4SWE Agent-Native SWE system CLI.",
     no_args_is_help=True,
 )
+app.add_typer(project_app, name="project")
 app.add_typer(session_app, name="session")
 app.add_typer(zeus_app, name="zeus")
 

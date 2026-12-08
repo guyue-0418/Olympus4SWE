@@ -1757,3 +1757,127 @@ class ZeusTurnResult(StrictModel):
     stop_reason: str = "completed"
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
+
+
+WorkspaceModeName = Literal["brownfield", "greenfield", "spec_only"]
+ProjectStatus = Literal["active", "archived", "missing"]
+DelegationKind = Literal["project_zeus", "general_scratch"]
+DelegationStatus = Literal[
+    "dispatched",
+    "running",
+    "awaiting_human",
+    "paused",
+    "completed",
+    "failed",
+    "cancelled",
+]
+
+
+class ProjectRecord(StrictModel):
+    """Registered Olympus project metadata stored in the global registry."""
+
+    project_id: str = Field(default_factory=lambda: new_id("proj"), min_length=1)
+    slug: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    root_path: str = Field(min_length=1)
+    state_dir: str = Field(min_length=1)
+    context_path: str = Field(min_length=1)
+    status: ProjectStatus = "active"
+    is_git_repo: bool = False
+    default_branch: str | None = None
+    default_workspace_mode: WorkspaceModeName = "brownfield"
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class ProjectRunCounts(StrictModel):
+    """Aggregated run counts projected read-only from a project's RunStore."""
+
+    total: int = Field(default=0, ge=0)
+    running: int = Field(default=0, ge=0)
+    awaiting_human: int = Field(default=0, ge=0)
+    paused: int = Field(default=0, ge=0)
+    completed: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    cancelled: int = Field(default=0, ge=0)
+
+
+class ProjectStatusDigest(StrictModel):
+    """Read-only status digest for a registered project."""
+
+    project: ProjectRecord
+    root_exists: bool
+    state_db_exists: bool
+    summary_markdown: str = ""
+    counts: ProjectRunCounts = Field(default_factory=ProjectRunCounts)
+    recent_runs: list[dict[str, Any]] = Field(default_factory=list)
+    attention_runs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DelegationRecord(StrictModel):
+    """Durable record of a global CCoS delegation to a project Zeus or scratch run."""
+
+    delegation_id: str = Field(default_factory=lambda: new_id("del"), min_length=1)
+    ccos_thread_id: str = Field(min_length=1)
+    ccos_message_id: str | None = None
+    project_id: str | None = None
+    kind: DelegationKind = "project_zeus"
+    objective: str = Field(min_length=1)
+    constraints: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
+    target_zeus_thread_id: str | None = None
+    dispatched_run_ids: list[str] = Field(default_factory=list)
+    status: DelegationStatus = "dispatched"
+    summary: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class CCoSThread(StrictModel):
+    """Global Chief-of-Staff conversation thread header."""
+
+    thread_id: str = Field(default_factory=lambda: new_id("ccos"), min_length=1)
+    title: str = "CCoS"
+    pinned: bool = True
+    generation: int = Field(default=0, ge=0)
+    message_count: int = Field(default=0, ge=0)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class CCoSMessage(StrictModel):
+    """One persisted turn in a global CCoS conversation thread."""
+
+    message_id: str = Field(default_factory=lambda: new_id("cmsg"), min_length=1)
+    thread_id: str = Field(min_length=1)
+    seq: int = Field(ge=1)
+    role: Literal["user", "assistant"]
+    content: str
+    delegations: list[DelegationRecord] = Field(default_factory=list)
+    tool_trace: list[dict[str, Any]] = Field(default_factory=list)
+    token_usage: dict[str, int] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class CCoSTurnResult(StrictModel):
+    """Complete result returned by one global CCoS conversational turn."""
+
+    thread: CCoSThread
+    user_message: CCoSMessage
+    assistant_message: CCoSMessage
+    delegations: list[DelegationRecord] = Field(default_factory=list)
+    steps_taken: int = Field(default=0, ge=0)
+    stop_reason: str = "completed"
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+
+
+class ProjectProvisionResult(StrictModel):
+    """Outcome summary for project creation or registration."""
+
+    project: ProjectRecord
+    created_directory: bool = False
+    initialized_git: bool = False
+    created_initial_commit: bool = False
+    created_context_file: bool = False
+    already_registered: bool = False

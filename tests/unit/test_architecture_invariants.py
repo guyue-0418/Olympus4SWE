@@ -171,7 +171,7 @@ def _format_violations(violations: list[ImportEdge], hint: str) -> str:
 def test_core_has_no_outer_layer_or_vendor_dependencies() -> None:
     """``olympus.core`` must stay a pure foundation with zero sibling or SDK imports."""
     forbidden_subpackages = OLYMPUS_SUBPACKAGES - {"core"}
-    forbidden_roots = VENDOR_LLM_SDKS | WEB_AND_CLI_FRAMEWORKS | {"tests"}
+    forbidden_roots = VENDOR_LLM_SDKS | WEB_AND_CLI_FRAMEWORKS | {"tests", "subprocess"}
     violations = [
         edge
         for edge in _iter_package_imports(OLYMPUS_SRC / "core")
@@ -180,7 +180,7 @@ def test_core_has_no_outer_layer_or_vendor_dependencies() -> None:
     ]
     assert not violations, _format_violations(
         violations,
-        "Keep olympus.core independent of outer packages, vendor SDKs, and web/CLI frameworks.",
+        "Keep olympus.core independent of outer packages, SDKs, web/CLI, and subprocess.",
     )
 
 

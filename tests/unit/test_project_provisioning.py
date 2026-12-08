@@ -1,0 +1,480 @@
+"""Behavior-driven tests for project provisioning rules, rollback, isolation, and state dir."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sqlite3
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from olympus.core.contracts import RunStatus
+from olympus.core.global_store import ProjectConflictError
+from olympus.core.provisioning_rules import (
+    RESERVED_SLUGS,
+    ProvisioningValidationError,
+    resolve_allowed_roots,
+    slugify_project_name,
+    validate_project_create_target,
+    validate_project_register_target,
+    validate_project_slug,
+)
+from olympus.core.store import RunStore
+from olympus.session.provisioning import ProjectProvisioner, ProjectProvisionError
+from olympus.session.runner import resolve_state_dir
+
+
+def _set_run_status(db_path: Path, run_id: str, status: RunStatus) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (status.value, run_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_slug_validation_and_slugify() -> None:
+    assert slugify_project_name("My Cool App 2!") == "my-cool-app-2"
+    assert validate_project_slug("alpha-1") == "alpha-1"
+
+    for reserved in RESERVED_SLUGS:
+        with pytest.raises(ProvisioningValidationError):
+            validate_project_slug(reserved)
+
+    for bad in ("", " Upper", "../escape", "a/b", "a\\b", "-leading", "a" * 64):
+        with pytest.raises(ProvisioningValidationError):
+            validate_project_slug(bad)
+
+
+def test_resolve_allowed_roots_precedence(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    root_a = tmp_path / "root-a"
+    root_b = tmp_path / "root-b"
+
+    # Explicit list wins over env and defaults
+    assert resolve_allowed_roots(
+        configured_roots=[root_a, root_b, root_a],
+        env={"OLYMPUS_PROJECT_ROOTS": str(tmp_path / "ignored")},
+        home_dir=fake_home,
+    ) == [root_a.resolve(), root_b.resolve()]
+
+    # OLYMPUS_PROJECT_ROOTS wins over defaults
+    assert resolve_allowed_roots(
+        env={"OLYMPUS_PROJECT_ROOTS": f"{root_a}{os.pathsep}{root_b}"},
+        home_dir=fake_home,
+    ) == [root_a.resolve(), root_b.resolve()]
+
+    # Default includes olympus-projects only when cxprojects absent
+    assert resolve_allowed_roots(env={}, home_dir=fake_home) == [
+        (fake_home / "olympus-projects").resolve()
+    ]
+    (fake_home / "cxprojects").mkdir()
+    assert resolve_allowed_roots(env={}, home_dir=fake_home) == [
+        (fake_home / "olympus-projects").resolve(),
+        (fake_home / "cxprojects").resolve(),
+    ]
+
+
+def test_security_controls_for_create_and_register(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "allowed"
+    disallowed = tmp_path / "disallowed"
+    allowed.mkdir()
+    disallowed.mkdir()
+
+    # Whitelist allow
+    ok_dest = validate_project_create_target(
+        parent_dir=allowed,
+        slug="good-app",
+        allowed_roots=[allowed],
+        olympus_home=home,
+        existing_project_roots=[],
+    )
+    assert ok_dest == (allowed / "good-app").resolve()
+
+    # Whitelist reject outside allowed_roots
+    with pytest.raises(ProvisioningValidationError):
+        validate_project_create_target(
+            parent_dir=disallowed,
+            slug="outside-app",
+            allowed_roots=[allowed],
+            olympus_home=home,
+            existing_project_roots=[],
+        )
+
+    # Symlink parent_dir rejected even when pointing inside allowed_roots
+    real_sub = allowed / "real-sub"
+    real_sub.mkdir()
+    symlink_parent = allowed / "link-parent"
+    symlink_parent.symlink_to(real_sub)
+    with pytest.raises(ProvisioningValidationError):
+        validate_project_create_target(
+            parent_dir=symlink_parent,
+            slug="child",
+            allowed_roots=[allowed],
+            olympus_home=home,
+            existing_project_roots=[],
+        )
+
+    # Symlink destination rejected BEFORE resolve()
+    outside_target = disallowed / "escaped-target"
+    outside_target.mkdir()
+    symlink_dest = allowed / "symlink-app"
+    symlink_dest.symlink_to(outside_target)
+    with pytest.raises(ProvisioningValidationError):
+        validate_project_create_target(
+            parent_dir=allowed,
+            slug="symlink-app",
+            allowed_roots=[allowed],
+            olympus_home=home,
+            existing_project_roots=[],
+        )
+
+    # Traversal slug rejected
+    with pytest.raises(ProvisioningValidationError):
+        validate_project_create_target(
+            parent_dir=allowed,
+            slug="../escape",
+            allowed_roots=[allowed],
+            olympus_home=home,
+            existing_project_roots=[],
+        )
+
+    # Inside olympus_home rejected
+    home_sub = home / "projects"
+    home_sub.mkdir(parents=True)
+    with pytest.raises(ProvisioningValidationError):
+        validate_project_create_target(
+            parent_dir=home_sub,
+            slug="nested-home",
+            allowed_roots=[home, allowed],
+            olympus_home=home,
+            existing_project_roots=[],
+        )
+
+    # Sensitive roots rejected
+    for sensitive in (Path("/"), Path("/etc"), Path.home()):
+        with pytest.raises(ProvisioningValidationError):
+            validate_project_register_target(
+                root_path=sensitive,
+                olympus_home=home,
+                existing_project_roots=[],
+            )
+
+    # Symlink escaping to sensitive root rejected on register
+    etc_link = tmp_path / "etc-link"
+    etc_link.symlink_to(Path("/etc"))
+    with pytest.raises(ProvisioningValidationError):
+        validate_project_register_target(
+            root_path=etc_link,
+            olympus_home=home,
+            existing_project_roots=[],
+        )
+
+    # Nested inside or enclosing an existing project rejected
+    existing_proj = allowed / "existing-proj"
+    existing_child = existing_proj / "sub"
+    existing_child.mkdir(parents=True)
+    with pytest.raises(ProvisioningValidationError):
+        validate_project_create_target(
+            parent_dir=existing_proj,
+            slug="sub-proj",
+            allowed_roots=[allowed],
+            olympus_home=home,
+            existing_project_roots=[existing_proj],
+        )
+    with pytest.raises(ProvisioningValidationError):
+        validate_project_register_target(
+            root_path=allowed,
+            olympus_home=home,
+            existing_project_roots=[existing_proj],
+        )
+    with pytest.raises(ProvisioningValidationError):
+        validate_project_register_target(
+            root_path=existing_child,
+            olympus_home=home,
+            existing_project_roots=[existing_proj],
+        )
+    # Exact match allowed on register for idempotency
+    assert (
+        validate_project_register_target(
+            root_path=existing_proj,
+            olympus_home=home,
+            existing_project_roots=[existing_proj],
+        )
+        == existing_proj.resolve()
+    )
+
+
+def test_create_project_refuses_non_empty_dir_and_enclosing_git_repo(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "workspace-root"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+
+    # Non-empty dir refused
+    non_empty = allowed / "occupied"
+    non_empty.mkdir()
+    (non_empty / "keep.txt").write_text("important", encoding="utf-8")
+    with pytest.raises(ProvisioningValidationError):
+        provisioner.create_project(name="Occupied", slug="occupied", parent_dir=allowed)
+    assert (non_empty / "keep.txt").read_text(encoding="utf-8") == "important"
+
+    # Existing empty real dir accepted with created_directory=False
+    empty_dir = allowed / "empty-ready"
+    empty_dir.mkdir()
+    res = provisioner.create_project(name="Empty Ready", slug="empty-ready", parent_dir=allowed)
+    assert res.created_directory is False
+    assert (empty_dir / "README.md").is_file()
+
+    # Nested inside an existing git repo refused
+    outer_git = allowed / "outer-repo"
+    outer_git.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=outer_git, check=True, capture_output=True)
+    nested_parent = outer_git / "packages"
+    nested_parent.mkdir()
+    with pytest.raises(ProvisioningValidationError):
+        provisioner.create_project(name="Nested", slug="nested-pkg", parent_dir=nested_parent)
+
+
+def test_create_project_crash_rollback_leaves_zero_orphans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+
+    # Fail right after dir, git, RunStore, and context file are created
+    def _boom(_record: object) -> object:
+        raise RuntimeError("simulated crash during global registry insert")
+
+    monkeypatch.setattr(provisioner.store, "create_project", _boom)
+
+    with pytest.raises(ProjectProvisionError, match="simulated crash"):
+        provisioner.create_project(name="Crash Test", slug="crash-test", parent_dir=allowed)
+
+    assert not (allowed / "crash-test").exists()
+    assert not (home / "context" / "projects" / "crash-test.md").exists()
+    projects_state_dir = home / "projects"
+    if projects_state_dir.exists():
+        assert list(projects_state_dir.iterdir()) == []
+    assert provisioner.store.list_projects(include_archived=True) == []
+
+
+def test_create_project_crash_rollback_preserves_preexisting_empty_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    preexisting = allowed / "keep-empty"
+    preexisting.mkdir(parents=True)
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+
+    def _boom(_record: object) -> object:
+        raise RuntimeError("simulated failure")
+
+    monkeypatch.setattr(provisioner.store, "create_project", _boom)
+
+    with pytest.raises(ProjectProvisionError):
+        provisioner.create_project(name="Keep Empty", slug="keep-empty", parent_dir=allowed)
+
+    assert preexisting.is_dir()
+    assert not (home / "context" / "projects" / "keep-empty.md").exists()
+    assert provisioner.store.list_projects(include_archived=True) == []
+
+
+def test_create_project_initial_commit_supports_real_git_worktree_add(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+
+    # Minimal scaffold + initial commit
+    res_min = provisioner.create_project(
+        name="Minimal App",
+        description="Worktree smoke test",
+        scaffold="minimal",
+    )
+    assert res_min.created_directory is True
+    assert res_min.initialized_git is True
+    assert res_min.created_initial_commit is True
+    assert res_min.created_context_file is True
+    assert res_min.project.default_branch == "main"
+
+    wt_min = tmp_path / "wt-minimal"
+    proc_min = subprocess.run(
+        ["git", "worktree", "add", "-b", "feat/smoke", str(wt_min), "HEAD"],
+        cwd=res_min.project.root_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_min.returncode == 0, proc_min.stderr
+    assert (wt_min / "README.md").is_file()
+
+    # scaffold="none" still creates an empty initial commit so worktree add works
+    res_none = provisioner.create_project(
+        name="Bare App",
+        scaffold="none",
+    )
+    wt_none = tmp_path / "wt-none"
+    proc_none = subprocess.run(
+        ["git", "worktree", "add", "-b", "feat/empty", str(wt_none), "HEAD"],
+        cwd=res_none.project.root_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_none.returncode == 0, proc_none.stderr
+
+
+def test_register_project_is_readonly_and_idempotent(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    repo = tmp_path / "existing-repo"
+    repo.mkdir()
+    sample = repo / "app.py"
+    sample.write_text("print('hi')\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "develop"], cwd=repo, check=True, capture_output=True)
+
+    before_entries = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+    before_mtime = sample.stat().st_mtime_ns
+
+    provisioner = ProjectProvisioner(olympus_home=home)
+    first = provisioner.register_project(root_path=repo, description="Existing repo")
+    assert first.already_registered is False
+    assert first.project.is_git_repo is True
+    assert first.project.default_branch == "develop"
+    assert first.project.default_workspace_mode == "brownfield"
+
+    after_entries = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+    assert after_entries == before_entries
+    assert sample.stat().st_mtime_ns == before_mtime
+
+    # Idempotent re-register while active
+    second = provisioner.register_project(root_path=repo)
+    assert second.already_registered is True
+    assert second.project.project_id == first.project.project_id
+
+    # Duplicate slug for a different dir raises ProjectConflictError
+    other = tmp_path / "other-dir"
+    other.mkdir()
+    with pytest.raises(ProjectConflictError):
+        provisioner.register_project(root_path=other, slug=first.project.slug)
+
+    # Archive then re-register reactivates to active
+    archived = provisioner.archive_project(first.project.slug)
+    assert archived.status == "archived"
+    reactivated = provisioner.register_project(root_path=repo)
+    assert reactivated.already_registered is True
+    assert reactivated.project.status == "active"
+    assert reactivated.project.project_id == first.project.project_id
+
+
+def test_cross_project_isolation_archive_and_readonly_status_digest(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+
+    res_a = provisioner.create_project(name="Project Alpha", init_git=False)
+    res_b = provisioner.create_project(name="Project Beta", init_git=False)
+
+    db_a = Path(res_a.project.state_dir) / "olympus.db"
+    db_b = Path(res_b.project.state_dir) / "olympus.db"
+    assert db_a != db_b
+
+    store_a = RunStore(db_a)
+    store_b = RunStore(db_b)
+
+    # Interleaved run insertions across isolated project DBs
+    a_run1 = store_a.create_run(title="A running", workspace_root=res_a.project.root_path)
+    b_run1 = store_b.create_run(title="B completed", workspace_root=res_b.project.root_path)
+    a_run2 = store_a.create_run(title="A gate", workspace_root=res_a.project.root_path)
+    a_run3 = store_a.create_run(title="A failed", workspace_root=res_a.project.root_path)
+    b_run2 = store_b.create_run(title="B paused", workspace_root=res_b.project.root_path)
+    a_run4 = store_a.create_run(title="A cancelled", workspace_root=res_a.project.root_path)
+
+    _set_run_status(db_a, a_run1, RunStatus.RUNNING)
+    _set_run_status(db_a, a_run2, RunStatus.AWAITING_HUMAN)
+    _set_run_status(db_a, a_run3, RunStatus.FAILED)
+    _set_run_status(db_a, a_run4, RunStatus.CANCELLED)
+    _set_run_status(db_b, b_run1, RunStatus.COMPLETED)
+    _set_run_status(db_b, b_run2, RunStatus.PAUSED)
+
+    # Snapshot DB bytes before read-only projection
+    db_a_hash_before = hashlib.sha256(db_a.read_bytes()).hexdigest()
+    digest_a = provisioner.get_project_status(res_a.project.slug)
+    db_a_hash_after = hashlib.sha256(db_a.read_bytes()).hexdigest()
+    assert db_a_hash_after == db_a_hash_before
+
+    assert digest_a.root_exists is True
+    assert digest_a.state_db_exists is True
+    assert digest_a.counts.total == 4
+    assert digest_a.counts.running == 1
+    assert digest_a.counts.awaiting_human == 1
+    assert digest_a.counts.failed == 1
+    assert digest_a.counts.cancelled == 1
+    assert digest_a.counts.completed == 0
+    assert {r["run_id"] for r in digest_a.attention_runs} == {a_run2, a_run3}
+    assert "Project Alpha" in digest_a.summary_markdown
+
+    digest_b = provisioner.get_project_status(res_b.project.project_id)
+    assert digest_b.counts.total == 2
+    assert digest_b.counts.completed == 1
+    assert digest_b.counts.paused == 1
+    assert [r["run_id"] for r in digest_b.attention_runs] == [b_run2]
+
+    # Archive project A: preserves disk code & state_dir, never affects B
+    provisioner.archive_project(res_a.project.slug)
+    assert Path(res_a.project.root_path).is_dir()
+    assert (Path(res_a.project.root_path) / "README.md").is_file()
+    assert db_a.is_file()
+
+    active_list = provisioner.list_projects_with_counts(include_archived=False)
+    assert [d.project.slug for d in active_list] == [res_b.project.slug]
+    all_list = provisioner.list_projects_with_counts(include_archived=True)
+    assert [d.project.slug for d in all_list] == [res_a.project.slug, res_b.project.slug]
+
+    # Missing DB returns zero counts without recreating olympus.db
+    db_b.unlink()
+    digest_b_missing = provisioner.get_project_status(res_b.project.slug)
+    assert digest_b_missing.state_db_exists is False
+    assert digest_b_missing.counts.total == 0
+    assert not db_b.exists()
+
+
+def test_resolve_state_dir_registered_vs_unregistered_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unregistered workspace with no global.db falls back to $TMPDIR without creating global.db
+    empty_home = tmp_path / "fresh-olympus-home"
+    monkeypatch.setenv("OLYMPUS_HOME", str(empty_home))
+    unregistered = tmp_path / "unregistered-ws"
+    unregistered.mkdir()
+
+    resolved_unreg = resolve_state_dir(unregistered, None)
+    expected_digest = hashlib.sha256(str(unregistered.resolve()).encode("utf-8")).hexdigest()[:16]
+    expected_tmp_dir = (
+        Path(tempfile.gettempdir()) / "olympus-session" / expected_digest
+    ).resolve()
+    assert resolved_unreg == expected_tmp_dir
+    assert not (empty_home / "global.db").exists()
+
+    # Registered active project resolves to persistent $OLYMPUS_HOME/projects/<project_id>
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=empty_home, allowed_roots=[allowed])
+    created = provisioner.create_project(name="Persistent App", init_git=False)
+
+    resolved_reg = resolve_state_dir(created.project.root_path, None)
+    assert resolved_reg == Path(created.project.state_dir).resolve()
+
+    # Archived project falls back to $TMPDIR
+    provisioner.archive_project(created.project.slug)
+    resolved_arch = resolve_state_dir(created.project.root_path, None)
+    assert resolved_arch != Path(created.project.state_dir).resolve()
+    assert str(resolved_arch).startswith(str(Path(tempfile.gettempdir()).resolve()))

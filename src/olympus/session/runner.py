@@ -35,6 +35,7 @@ from olympus.core.control import (
     is_design_bound_to_spec,
     is_plan_bound_to_upstream,
 )
+from olympus.core.global_store import GlobalStore, resolve_olympus_home
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.engine import END, run_graph
 from olympus.graph.loader import (
@@ -192,12 +193,22 @@ def _assert_state_outside_workspace(
     return candidate
 
 
+def _lookup_registered_project_state_dir(workspace_root: Path) -> Path | None:
+    """Resolve an active project's persistent state_dir without auto-creating global.db."""
+    global_db = resolve_olympus_home() / "global.db"
+    if not global_db.is_file():
+        return None
+    return GlobalStore.find_active_project_state_dir_readonly(global_db, workspace_root)
+
+
 def resolve_state_dir(workspace: Path | str, state_dir: Path | str | None) -> Path:
     """Return an external state directory, never nested inside the target repo."""
     root = Path(workspace).resolve()
     if state_dir is None:
-        digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
-        candidate = Path(tempfile.gettempdir()) / "olympus-session" / digest
+        candidate = _lookup_registered_project_state_dir(root)
+        if candidate is None:
+            digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
+            candidate = Path(tempfile.gettempdir()) / "olympus-session" / digest
     else:
         candidate = Path(state_dir).expanduser().resolve()
     candidate = _assert_state_outside_workspace(root, candidate)
