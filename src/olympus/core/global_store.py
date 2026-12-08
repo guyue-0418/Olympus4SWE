@@ -117,7 +117,10 @@ def open_sqlite_readonly(db_path: Path | str, *, timeout: float = 5.0) -> sqlite
     resolved = Path(db_path).expanduser().resolve()
     wal_path = Path(f"{resolved}-wal")
     shm_path = Path(f"{resolved}-shm")
-    has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+    try:
+        has_wal = wal_path.stat().st_size > 0
+    except FileNotFoundError:
+        has_wal = False
     has_shm = shm_path.exists()
 
     def _connect_uri(uri: str) -> sqlite3.Connection:
@@ -133,7 +136,11 @@ def open_sqlite_readonly(db_path: Path | str, *, timeout: float = 5.0) -> sqlite
     try:
         return _connect_uri(f"{base_uri}?mode=ro")
     except sqlite3.OperationalError:
-        if not has_wal:
+        try:
+            still_has_wal = wal_path.stat().st_size > 0
+        except FileNotFoundError:
+            still_has_wal = False
+        if not still_has_wal:
             return _connect_uri(f"{base_uri}?mode=ro&immutable=1")
         raise
 
@@ -141,10 +148,12 @@ def open_sqlite_readonly(db_path: Path | str, *, timeout: float = 5.0) -> sqlite
 class GlobalStore:
     """Durable SQLite registry for global projects, CCoS threads, messages, and delegations."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self.read_only = read_only
+        if not read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
@@ -323,7 +332,7 @@ class GlobalStore:
     def find_project(self, ref: str | Path) -> ProjectRecord | None:
         """Resolve a project by project_id, slug, or canonical root_path."""
         raw = str(ref).strip()
-        if not raw:
+        if not raw or not self.db_path.is_file():
             return None
         canonical: str | None = None
         try:
@@ -354,6 +363,8 @@ class GlobalStore:
 
     def get_project_by_root(self, root_path: Path | str) -> ProjectRecord | None:
         """Lookup a project strictly by canonical root_path."""
+        if not self.db_path.is_file():
+            return None
         canonical = self.canonical_path(root_path)
         conn = open_sqlite_readonly(self.db_path)
         try:
@@ -372,6 +383,8 @@ class GlobalStore:
         status: ProjectStatus | None = None,
     ) -> list[ProjectRecord]:
         """List registered projects ordered deterministically by creation time."""
+        if not self.db_path.is_file():
+            return []
         conn = open_sqlite_readonly(self.db_path)
         try:
             if status is not None:

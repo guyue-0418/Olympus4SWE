@@ -647,6 +647,81 @@ def test_register_rejects_olympus_home_inside_enclosing_git_repo(tmp_path: Path)
     provisioner = ProjectProvisioner(olympus_home=inside_home)
     with pytest.raises(ProvisioningValidationError, match="repository boundary"):
         provisioner.register_project(root_path=pkg)
+    assert not inside_home.exists()
+
+
+def test_readonly_cli_status_succeeds_on_0555_home(tmp_path: Path) -> None:
+    import json
+    import os
+
+    from typer.testing import CliRunner
+
+    from olympus.cli.app import app
+
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    res = provisioner.create_project(name="CLI RO App", init_git=False)
+
+    state_dir = Path(res.project.state_dir)
+    os.chmod(state_dir, 0o555)
+    os.chmod(home, 0o555)
+    try:
+        runner = CliRunner()
+        cli_res = runner.invoke(
+            app, ["project", "status", res.project.slug, "--home", str(home), "--json"]
+        )
+        assert cli_res.exit_code == 0, cli_res.output
+        payload = json.loads(cli_res.stdout)
+        assert payload["project"]["slug"] == res.project.slug
+        assert payload["state_db_error"] is None
+    finally:
+        os.chmod(home, 0o755)
+        os.chmod(state_dir, 0o755)
+
+
+def test_concurrent_same_dir_register_waits_for_rollback_and_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    home = tmp_path / "olympus-home"
+    repo = tmp_path / "shared-repo"
+    repo.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home)
+
+    entered = threading.Event()
+    release = threading.Event()
+    call_count = 0
+    orig_run_store = RunStore
+
+    def _flaky_run_store(*args: object, **kwargs: object) -> object:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            entered.set()
+            release.wait(timeout=5.0)
+            raise RuntimeError("first registration crashed")
+        return orig_run_store(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("olympus.session.provisioning.RunStore", _flaky_run_store)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first_fut = pool.submit(provisioner.register_project, root_path=repo, slug="same-dir")
+        assert entered.wait(timeout=5.0)
+        second_fut = pool.submit(provisioner.register_project, root_path=repo, slug="same-dir")
+        release.set()
+
+        with pytest.raises(ProjectProvisionError, match="first registration crashed"):
+            first_fut.result()
+        second_res = second_fut.result()
+
+    assert second_res.already_registered is False
+    saved = provisioner.store.get_project(second_res.project.project_id)
+    assert (Path(saved.state_dir) / "olympus.db").is_file()
+    assert Path(saved.context_path).is_file()
 
 
 def test_active_write_lock_on_project_a_does_not_block_project_b(tmp_path: Path) -> None:

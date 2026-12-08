@@ -6,10 +6,16 @@ import os
 import shutil
 import sqlite3
 import subprocess
-from collections.abc import Sequence
-from contextlib import suppress
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 
 from olympus.core.contracts import (
     ProjectProvisionResult,
@@ -35,6 +41,19 @@ from olympus.core.provisioning_rules import (
     validate_project_slug,
 )
 from olympus.core.store import RunStore
+
+_PROVISION_LOCKS_GUARD = threading.Lock()
+_PROVISION_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _provision_thread_lock(olympus_home: Path) -> threading.Lock:
+    key = str(olympus_home)
+    with _PROVISION_LOCKS_GUARD:
+        lock = _PROVISION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PROVISION_LOCKS[key] = lock
+        return lock
 
 ScaffoldKind = Literal["minimal", "none"]
 
@@ -248,11 +267,45 @@ class ProjectProvisioner:
         *,
         olympus_home: Path | str | None = None,
         allowed_roots: Sequence[Path | str] | None = None,
+        read_only: bool = False,
     ) -> None:
         self.olympus_home = resolve_olympus_home(olympus_home)
-        self.store = GlobalStore(self.olympus_home / "global.db")
+        self.read_only = read_only
+        self._store: GlobalStore | None = None
         self.context = GlobalContextStore(self.olympus_home)
         self.allowed_roots = resolve_allowed_roots(configured_roots=allowed_roots)
+
+    @property
+    def store(self) -> GlobalStore:
+        if self._store is None:
+            self._store = GlobalStore(
+                self.olympus_home / "global.db",
+                read_only=self.read_only,
+            )
+        return self._store
+
+    @contextmanager
+    def _provision_lock(self) -> Iterator[None]:
+        """Serialize registry-mutating provisioning ops per olympus_home."""
+        self.olympus_home.mkdir(parents=True, exist_ok=True)
+        lock_path = self.olympus_home / ".provision.lock"
+        if lock_path.is_symlink():
+            raise ProvisioningValidationError(
+                f"Provision lock path {lock_path} must not be a symbolic link."
+            )
+        thread_lock = _provision_thread_lock(self.olympus_home)
+        with thread_lock:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def create_project(
         self,
@@ -278,14 +331,6 @@ class ProjectProvisioner:
         validated_slug = (
             validate_project_slug(slug) if slug is not None else slugify_project_name(cleaned_name)
         )
-        if self.store.find_project(validated_slug) is not None:
-            raise ProjectConflictError(
-                f"Project slug {validated_slug!r} is already registered."
-            )
-
-        existing_roots = [
-            Path(proj.root_path) for proj in self.store.list_projects(include_archived=True)
-        ]
 
         using_default_parent = parent_dir is None
         if parent_dir is None:
@@ -307,15 +352,14 @@ class ProjectProvisioner:
                     f"Parent directory {parent_raw} must already exist and be a directory."
                 )
 
-        dest = validate_project_create_target(
+        # Pre-flight path & repo boundary validation before touching olympus_home.
+        prelim_dest = validate_project_create_target(
             parent_dir=parent_raw,
             slug=validated_slug,
             allowed_roots=self.allowed_roots,
             olympus_home=self.olympus_home,
-            existing_project_roots=existing_roots,
+            existing_project_roots=(),
         )
-
-        # Refuse if parent_dir (or its nearest existing ancestor) is already inside a git repo.
         probe_dir = (
             parent_raw.resolve()
             if parent_raw.exists()
@@ -328,6 +372,60 @@ class ProjectProvisioner:
                     f"Parent directory {parent_raw} is inside existing git repo {enclosing_git}."
                 )
 
+        _assert_state_outside_repo(
+            workspace_root=prelim_dest,
+            state_dir=(self.olympus_home / "projects" / "probe").resolve(),
+            enclosing_git=None,
+        )
+        self.context.render_project_context_seed(
+            validated_slug,
+            name=cleaned_name,
+            root_path=prelim_dest,
+            description=description,
+        )
+
+        with self._provision_lock():
+            if self.store.find_project(validated_slug) is not None:
+                raise ProjectConflictError(
+                    f"Project slug {validated_slug!r} is already registered."
+                )
+            existing_roots = [
+                Path(proj.root_path) for proj in self.store.list_projects(include_archived=True)
+            ]
+            dest = validate_project_create_target(
+                parent_dir=parent_raw,
+                slug=validated_slug,
+                allowed_roots=self.allowed_roots,
+                olympus_home=self.olympus_home,
+                existing_project_roots=existing_roots,
+            )
+            return self._create_project_locked(
+                cleaned_name=cleaned_name,
+                validated_slug=validated_slug,
+                parent_raw=parent_raw,
+                using_default_parent=using_default_parent,
+                dest=dest,
+                init_git=init_git,
+                initial_commit=initial_commit,
+                scaffold=scaffold,
+                description=description,
+                default_workspace_mode=default_workspace_mode,
+            )
+
+    def _create_project_locked(
+        self,
+        *,
+        cleaned_name: str,
+        validated_slug: str,
+        parent_raw: Path,
+        using_default_parent: bool,
+        dest: Path,
+        init_git: bool,
+        initial_commit: bool,
+        scaffold: ScaffoldKind,
+        description: str,
+        default_workspace_mode: WorkspaceModeName,
+    ) -> ProjectProvisionResult:
         if using_default_parent and not parent_raw.exists():
             parent_raw.mkdir(parents=True, exist_ok=True)
             enclosing_after = _git_toplevel(parent_raw.resolve())
@@ -344,18 +442,6 @@ class ProjectProvisioner:
 
         project_id = new_id("proj")
         state_dir = (self.olympus_home / "projects" / project_id).resolve()
-        _assert_state_outside_repo(
-            workspace_root=dest,
-            state_dir=state_dir,
-            enclosing_git=None,
-        )
-        # Pre-validate rendered project context seed before mutating the filesystem.
-        self.context.render_project_context_seed(
-            validated_slug,
-            name=cleaned_name,
-            root_path=dest,
-            description=description,
-        )
         expected_context_path = self.context.project_context_path(validated_slug)
 
         created_directory = False
@@ -382,7 +468,6 @@ class ProjectProvisioner:
         owned_entries: list[Path] = []
 
         try:
-            # Reserve slug + root atomically in GlobalStore before writing shared context files.
             reserved = ProjectRecord(
                 project_id=project_id,
                 slug=validated_slug,
@@ -471,126 +556,141 @@ class ProjectProvisioner:
         default_workspace_mode: WorkspaceModeName = "brownfield",
     ) -> ProjectProvisionResult:
         """Register an existing directory as an Olympus project without modifying its files."""
-        existing_projects = self.store.list_projects(include_archived=True)
+        # Pre-flight validation BEFORE touching olympus_home or creating global.db.
         resolved_root = validate_project_register_target(
             root_path=Path(root_path),
             olympus_home=self.olympus_home,
-            existing_project_roots=[Path(proj.root_path) for proj in existing_projects],
+            existing_project_roots=(),
         )
-
-        existing = self.store.get_project_by_root(resolved_root)
-        if existing is not None:
-            _assert_state_outside_repo(
-                workspace_root=resolved_root,
-                state_dir=Path(existing.state_dir),
-                enclosing_git=_git_toplevel(resolved_root),
-            )
-            if existing.status == "active":
-                return ProjectProvisionResult(
-                    project=existing,
-                    already_registered=True,
-                )
-            is_git_repo, default_branch = _detect_git_info(resolved_root)
-            reactivated = self.store.update_project(
-                existing.project_id,
-                status="active",
-                is_git_repo=is_git_repo,
-                default_branch=default_branch,
-                update_default_branch=True,
-            )
-            return ProjectProvisionResult(
-                project=reactivated,
-                already_registered=True,
-            )
-
-        project_name = name.strip() if name and name.strip() else resolved_root.name
-        validated_slug = (
-            validate_project_slug(slug) if slug is not None else slugify_project_name(project_name)
-        )
-        if self.store.find_project(validated_slug) is not None:
-            raise ProjectConflictError(
-                f"Project slug {validated_slug!r} is already registered."
-            )
-
-        is_git_repo, default_branch = _detect_git_info(resolved_root)
         enclosing_git = _git_toplevel(resolved_root)
-
-        project_id = new_id("proj")
-        state_dir = (self.olympus_home / "projects" / project_id).resolve()
         _assert_state_outside_repo(
             workspace_root=resolved_root,
-            state_dir=state_dir,
+            state_dir=(self.olympus_home / "projects" / "probe").resolve(),
             enclosing_git=enclosing_git,
         )
-        self.context.render_project_context_seed(
-            validated_slug,
-            name=project_name,
-            root_path=resolved_root,
-            description=description,
-        )
-        expected_context_path = self.context.project_context_path(validated_slug)
 
-        state_dir_created = False
-        context_path: Path | None = None
-        created_context_file = False
-        record_inserted = False
-
-        try:
-            # Reserve slug + root atomically before initializing RunStore or shared context file.
-            record = ProjectRecord(
-                project_id=project_id,
-                slug=validated_slug,
-                name=project_name,
-                root_path=str(resolved_root),
-                state_dir=str(state_dir),
-                context_path=str(expected_context_path),
-                status="active",
-                is_git_repo=is_git_repo,
-                default_branch=default_branch,
-                default_workspace_mode=default_workspace_mode,
-            )
-            saved = self.store.create_project(record)
-            record_inserted = True
-
-            state_dir.mkdir(parents=True, exist_ok=True)
-            state_dir_created = True
-            run_store = RunStore(state_dir / "olympus.db")
-            run_store.register_workspace(
-                name=project_name,
+        with self._provision_lock():
+            existing_projects = self.store.list_projects(include_archived=True)
+            resolved_root = validate_project_register_target(
                 root_path=resolved_root,
-                is_git_repo=is_git_repo,
-                default_branch=default_branch,
+                olympus_home=self.olympus_home,
+                existing_project_roots=[Path(proj.root_path) for proj in existing_projects],
             )
 
-            context_path, created_context_file = self.context.ensure_project_context(
+            existing = self.store.get_project_by_root(resolved_root)
+            if existing is not None:
+                _assert_state_outside_repo(
+                    workspace_root=resolved_root,
+                    state_dir=Path(existing.state_dir),
+                    enclosing_git=enclosing_git,
+                )
+                if existing.status == "active":
+                    return ProjectProvisionResult(
+                        project=existing,
+                        already_registered=True,
+                    )
+                is_git_repo, default_branch = _detect_git_info(resolved_root)
+                reactivated = self.store.update_project(
+                    existing.project_id,
+                    status="active",
+                    is_git_repo=is_git_repo,
+                    default_branch=default_branch,
+                    update_default_branch=True,
+                )
+                return ProjectProvisionResult(
+                    project=reactivated,
+                    already_registered=True,
+                )
+
+            project_name = name.strip() if name and name.strip() else resolved_root.name
+            validated_slug = (
+                validate_project_slug(slug)
+                if slug is not None
+                else slugify_project_name(project_name)
+            )
+            if self.store.find_project(validated_slug) is not None:
+                raise ProjectConflictError(
+                    f"Project slug {validated_slug!r} is already registered."
+                )
+
+            is_git_repo, default_branch = _detect_git_info(resolved_root)
+
+            project_id = new_id("proj")
+            state_dir = (self.olympus_home / "projects" / project_id).resolve()
+            _assert_state_outside_repo(
+                workspace_root=resolved_root,
+                state_dir=state_dir,
+                enclosing_git=enclosing_git,
+            )
+            self.context.render_project_context_seed(
                 validated_slug,
                 name=project_name,
                 root_path=resolved_root,
                 description=description,
             )
+            expected_context_path = self.context.project_context_path(validated_slug)
 
-            return ProjectProvisionResult(
-                project=saved,
-                created_directory=False,
-                initialized_git=False,
-                created_initial_commit=False,
-                created_context_file=created_context_file,
-                already_registered=False,
-            )
-        except Exception as exc:
-            self._rollback_provision(
-                project_id=project_id if record_inserted else None,
-                state_dir=state_dir if state_dir_created else None,
-                context_path=context_path if created_context_file else None,
-                dest_dir=None,
-            )
-            if isinstance(
-                exc, (ProjectProvisionError, ProjectConflictError, ProvisioningValidationError)
-            ):
-                raise
-            raise ProjectProvisionError(
-                f"Failed to register project {validated_slug!r}: {exc}"
-            ) from exc
+            state_dir_created = False
+            context_path: Path | None = None
+            created_context_file = False
+            record_inserted = False
+
+            try:
+                record = ProjectRecord(
+                    project_id=project_id,
+                    slug=validated_slug,
+                    name=project_name,
+                    root_path=str(resolved_root),
+                    state_dir=str(state_dir),
+                    context_path=str(expected_context_path),
+                    status="active",
+                    is_git_repo=is_git_repo,
+                    default_branch=default_branch,
+                    default_workspace_mode=default_workspace_mode,
+                )
+                saved = self.store.create_project(record)
+                record_inserted = True
+
+                state_dir.mkdir(parents=True, exist_ok=True)
+                state_dir_created = True
+                run_store = RunStore(state_dir / "olympus.db")
+                run_store.register_workspace(
+                    name=project_name,
+                    root_path=resolved_root,
+                    is_git_repo=is_git_repo,
+                    default_branch=default_branch,
+                )
+
+                context_path, created_context_file = self.context.ensure_project_context(
+                    validated_slug,
+                    name=project_name,
+                    root_path=resolved_root,
+                    description=description,
+                )
+
+                return ProjectProvisionResult(
+                    project=saved,
+                    created_directory=False,
+                    initialized_git=False,
+                    created_initial_commit=False,
+                    created_context_file=created_context_file,
+                    already_registered=False,
+                )
+            except Exception as exc:
+                self._rollback_provision(
+                    project_id=project_id if record_inserted else None,
+                    state_dir=state_dir if state_dir_created else None,
+                    context_path=context_path if created_context_file else None,
+                    dest_dir=None,
+                )
+                if isinstance(
+                    exc,
+                    (ProjectProvisionError, ProjectConflictError, ProvisioningValidationError),
+                ):
+                    raise
+                raise ProjectProvisionError(
+                    f"Failed to register project {validated_slug!r}: {exc}"
+                ) from exc
 
     def archive_project(self, project_ref: str) -> ProjectRecord:
         """Archive a project without deleting its repository or isolated state directory."""

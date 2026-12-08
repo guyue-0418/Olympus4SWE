@@ -171,7 +171,7 @@ def cmd_list(
 ) -> None:
     """List registered projects with read-only run counts."""
     try:
-        provisioner = ProjectProvisioner(olympus_home=home)
+        provisioner = ProjectProvisioner(olympus_home=home, read_only=True)
         digests = provisioner.list_projects_with_counts(include_archived=include_archived)
     except _CLI_ERRORS as exc:
         _fail(exc)
@@ -213,7 +213,7 @@ def cmd_status(
 ) -> None:
     """Show read-only status digest, run counts, and attention runs for a project."""
     try:
-        provisioner = ProjectProvisioner(olympus_home=home)
+        provisioner = ProjectProvisioner(olympus_home=home, read_only=True)
         digest = provisioner.get_project_status(project_ref)
     except _CLI_ERRORS as exc:
         _fail(exc)
@@ -289,7 +289,8 @@ def cmd_context(
         raise typer.Exit(code=1)
 
     try:
-        provisioner = ProjectProvisioner(olympus_home=home)
+        is_read_only = set_text is None and append_text is None
+        provisioner = ProjectProvisioner(olympus_home=home, read_only=is_read_only)
         ctx = provisioner.context
         normalized_target = target.strip()
 
