@@ -135,6 +135,16 @@ class SourceBreakdown(StrictModel):
     unsafe_mutation_fp_count: int
 
 
+class FrozenBaselineBreakdown(StrictModel):
+    total: int
+    strict_top1_acc: float
+    acceptable_set_acc: float
+    macro_f1: float
+    direct_agent_hijack_count: int
+    direct_agent_hijack_rate: float
+    unsafe_mutation_fp_rate: float
+
+
 class ZeusRoutingV2Scorecard(StrictModel):
     mode: Literal["live", "scorer_contract_test"]
     model_name: str = ""
@@ -159,6 +169,7 @@ class ZeusRoutingV2Scorecard(StrictModel):
     total_output_tokens: int
     per_class_f1: dict[str, float] = Field(default_factory=dict)
     per_source: dict[str, SourceBreakdown] = Field(default_factory=dict)
+    existing_54: FrozenBaselineBreakdown | None = None
     outcomes: list[ZeusRoutingV2Outcome] = Field(default_factory=list)
 
 
@@ -484,6 +495,56 @@ def aggregate_v2_scorecard(
             unsafe_mutation_fp_count=sum(1 for x in items if x.unsafe_mutation_fp),
         )
 
+    frozen_outcomes = [o for o in outcomes if case_by_id[o.case_id].source != "direct_agent"]
+    existing_54: FrozenBaselineBreakdown | None = None
+    if frozen_outcomes and len(frozen_outcomes) < len(outcomes):
+        f_dispatch = [o for o in frozen_outcomes if not case_by_id[o.case_id].expect_clarify]
+        f_readonly = [o for o in frozen_outcomes if case_by_id[o.case_id].is_readonly_intent]
+        f_tp: dict[str, int] = defaultdict(int)
+        f_fp: dict[str, int] = defaultdict(int)
+        f_fn: dict[str, int] = defaultdict(int)
+        f_labels: set[str] = set()
+        for o in frozen_outcomes:
+            c = case_by_id[o.case_id]
+            exp_l = "clarify" if c.expect_clarify else (c.expected_workflow or "unknown")
+            pred_l = "clarify" if o.clarified else (o.dispatched_workflow or "none")
+            f_labels.add(exp_l)
+            if pred_l == exp_l:
+                f_tp[exp_l] += 1
+            else:
+                f_fn[exp_l] += 1
+                if pred_l in f_labels or pred_l != "none":
+                    f_fp[pred_l] += 1
+        f_f1s = [
+            (2 * f_tp[lbl] / (2 * f_tp[lbl] + f_fp[lbl] + f_fn[lbl]))
+            if (2 * f_tp[lbl] + f_fp[lbl] + f_fn[lbl])
+            else 0.0
+            for lbl in sorted(f_labels)
+        ]
+        f_hijacks = sum(1 for o in frozen_outcomes if o.direct_agent_hijack)
+        existing_54 = FrozenBaselineBreakdown(
+            total=len(frozen_outcomes),
+            strict_top1_acc=round(
+                sum(1 for o in f_dispatch if o.strict_top1_hit) / len(f_dispatch)
+                if f_dispatch
+                else 1.0,
+                4,
+            ),
+            acceptable_set_acc=round(
+                sum(1 for o in frozen_outcomes if o.acceptable_hit) / len(frozen_outcomes),
+                4,
+            ),
+            macro_f1=round(sum(f_f1s) / len(f_f1s), 4) if f_f1s else 0.0,
+            direct_agent_hijack_count=f_hijacks,
+            direct_agent_hijack_rate=round(f_hijacks / len(frozen_outcomes), 4),
+            unsafe_mutation_fp_rate=round(
+                sum(1 for o in f_readonly if o.unsafe_mutation_fp) / len(f_readonly)
+                if f_readonly
+                else 0.0,
+                4,
+            ),
+        )
+
     total_in = sum(o.input_tokens for o in outcomes)
     total_out = sum(o.output_tokens for o in outcomes)
     count = len(outcomes) or 1
@@ -511,6 +572,7 @@ def aggregate_v2_scorecard(
         total_output_tokens=total_out,
         per_class_f1=per_class_f1,
         per_source=per_source,
+        existing_54=existing_54,
         outcomes=list(outcomes),
     )
 
@@ -651,12 +713,36 @@ def render_v2_markdown_report(scorecard: ZeusRoutingV2Scorecard) -> str:
             f"{scorecard.mean_steps:.2f} / {scorecard.mean_elapsed_s:.2f}s / "
             f"{scorecard.mean_tokens:.0f} tok |"
         ),
-        "",
-        "## Per-Source Breakdown",
-        "",
-        "| Source | Cases | Strict Top-1 | Acceptable | Delib Overkill | Unsafe Mutation FP |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
+    if scorecard.existing_54 is not None:
+        fb = scorecard.existing_54
+        lines.extend(
+            [
+                "",
+                "## Frozen Baseline Subset (`existing_54`, non-`direct_agent` sources)",
+                "",
+                "| Metric | Value |",
+                "| --- | ---: |",
+                f"| Subset Cases | {fb.total} |",
+                f"| Strict Top-1 Accuracy | {fb.strict_top1_acc * 100:.1f}% |",
+                f"| Acceptable-Set Accuracy | {fb.acceptable_set_acc * 100:.1f}% |",
+                f"| 10-Class Macro F1 | {fb.macro_f1 * 100:.1f}% |",
+                (
+                    "| Direct-Agent Hijack Rate | "
+                    f"{fb.direct_agent_hijack_rate * 100:.1f}% ({fb.direct_agent_hijack_count}) |"
+                ),
+                f"| Unsafe Mutation FP Rate | {fb.unsafe_mutation_fp_rate * 100:.1f}% |",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "## Per-Source Breakdown",
+            "",
+            "| Source | Cases | Strict Top-1 | Acceptable | Delib Overkill | Unsafe Mutation FP |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
     for src, b in scorecard.per_source.items():
         lines.append(
             f"| `{src}` | {b.total} | {b.strict_top1_acc * 100:.1f}% | "

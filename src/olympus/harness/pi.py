@@ -853,9 +853,11 @@ class _PiTurn:
                 command += ["--continue"]
         else:
             command += ["--no-session"]
-        command += ["--no-approve"]
-        if not is_native:
+        if is_native:
+            command += ["--approve"]
+        else:
             command += [
+                "--no-approve",
                 "--no-mcp",
                 "--no-extensions",
                 "--no-context-files",

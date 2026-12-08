@@ -124,8 +124,12 @@ def test_direct_agent_worktree_multiturn_native_and_fallback_recap(tmp_path: Pat
     _init_git_repo(repo)
 
     def _turn_action(turn_idx: int, req: DriverTurnRequest) -> None:
-        # Turn 1 writes an arbitrary untracked file in the worktree (no DiffGate block).
+        # Turn 1 writes an arbitrary untracked file in the worktree (no DiffGate block),
+        # plus a non-session log file inside session_dir that must NOT fool native-session probe.
         if turn_idx == 1:
+            assert req.session_dir is not None
+            req.session_dir.mkdir(parents=True, exist_ok=True)
+            (req.session_dir / "runtime.log").write_text("debug log line\n", encoding="utf-8")
             (req.workspace_path / "scratch_out.json").write_text('{"ok": true}\n', encoding="utf-8")
         elif turn_idx == 2:
             # Turn 2 creates native session state so Turn 3 tests native-session clean pass-through.
@@ -329,6 +333,7 @@ def test_pi_driver_native_vs_hermetic_command_and_ambient_assets(tmp_path: Path)
     native_cmd = native_session._build_command()
     for flag in (
         "--no-session",
+        "--no-approve",
         "--no-mcp",
         "--no-extensions",
         "--no-context-files",
@@ -337,7 +342,7 @@ def test_pi_driver_native_vs_hermetic_command_and_ambient_assets(tmp_path: Path)
         "--extension",
     ):
         assert flag not in native_cmd
-    assert "--no-approve" in native_cmd
+    assert "--approve" in native_cmd
     assert "--session-dir" in native_cmd
     assert str(session_dir) in native_cmd
     assert "--session-id" in native_cmd
@@ -431,3 +436,132 @@ def test_opencode_driver_native_profile_and_persistent_session_dir(tmp_path: Pat
     assert session_dir.is_dir()
     assert (session_dir / "session_id.txt").is_file()
     assert store.get_run("run-oc-test")["status"] == RunStatus.CREATED
+
+
+def test_direct_agent_codex_r1_regressions(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    state_dir = tmp_path / "state"
+    _init_git_repo(repo)
+    # Pre-existing untracked host file must NOT leak into isolated worktree changed_files.
+    (repo / "host_dirty.tmp").write_text("host only\n", encoding="utf-8")
+
+    long_tail = "END_MARKER_5020"
+    long_reply = ("A" * 5005) + long_tail
+
+    driver_name = "fake_direct_r1"
+    fake_driver = _RecordingDirectDriver(replies=[long_reply, "continued cleanly"])
+    register_external_driver(driver_name, lambda *_a, **_kw: fake_driver)
+    try:
+        wt_runner = SessionRunner(
+            SessionConfig(
+                workspace_root=repo,
+                state_dir=state_dir,
+                workflow="direct_agent",
+                worker_driver=driver_name,
+                provider_builder=lambda *_a, **_kw: MockLLMProvider(responses=[]),
+            )
+        )
+        env1 = wt_runner.start(goal="Answer with a long report")
+        assert env1.status == SessionStatus.COMPLETED, env1.error
+        # Fix #6: full reply preserved without 4000-char truncation.
+        assert env1.message == long_reply
+        assert env1.message.endswith(long_tail)
+        # Fix #7a: host dirty file is NOT reported for isolated worktree zero-edit run.
+        assert env1.changed_files == []
+
+        # Fix #1 (reverse) + Fix #2: reply via a shared-configured runner stays in worktree,
+        # and a 2-char Chinese follow-up ("继续") reopens cleanly without 'revise:' gate.
+        shared_runner = SessionRunner(
+            SessionConfig(
+                workspace_root=repo,
+                state_dir=state_dir,
+                workflow="direct_agent",
+                workspace_isolation="shared",
+                worker_driver=driver_name,
+                provider_builder=lambda *_a, **_kw: MockLLMProvider(responses=[]),
+            )
+        )
+        env2 = shared_runner.reply(run_id=env1.run_id, message="继续")
+        assert env2.status == SessionStatus.COMPLETED, env2.error
+        assert fake_driver.requests[1].workspace_path == fake_driver.requests[0].workspace_path
+        assert fake_driver.requests[1].workspace_path != repo
+    finally:
+        unregister_external_driver(driver_name)
+
+    # Fix #1 (forward) + Fix #7b: shared run stays shared across default runner reply,
+    # and committed edits in shared mode are still captured in changed_files and diff.patch.
+    def _commit_edit(turn_idx: int, req: DriverTurnRequest) -> None:
+        if turn_idx == 1:
+            (req.workspace_path / "notes.txt").write_text("v2 committed\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "add", "notes.txt"], cwd=req.workspace_path, check=True, capture_output=True
+            )
+            subprocess.run(
+                ["git", "commit", "-m", "agent commit"],
+                cwd=req.workspace_path,
+                check=True,
+                capture_output=True,
+            )
+
+    driver_shared = "fake_direct_r1_shared"
+    shared_fake = _RecordingDirectDriver(
+        replies=["Committed notes.txt", "Still in shared"],
+        on_turn=_commit_edit,
+    )
+    register_external_driver(driver_shared, lambda *_a, **_kw: shared_fake)
+    try:
+        s_runner = SessionRunner(
+            SessionConfig(
+                workspace_root=repo,
+                state_dir=state_dir,
+                workflow="direct_agent",
+                workspace_isolation="shared",
+                worker_driver=driver_shared,
+                provider_builder=lambda *_a, **_kw: MockLLMProvider(responses=[]),
+            )
+        )
+        s_env1 = s_runner.start(goal="Update and commit notes.txt")
+        assert s_env1.status == SessionStatus.COMPLETED, s_env1.error
+        assert "notes.txt" in s_env1.changed_files
+        patch_file = state_dir / "runs" / s_env1.run_id / "craft" / "diff.patch"
+        assert "v2 committed" in patch_file.read_text(encoding="utf-8")
+
+        default_runner = SessionRunner(
+            SessionConfig(
+                workspace_root=repo,
+                state_dir=state_dir,
+                workflow="direct_agent",
+                worker_driver=driver_shared,
+                provider_builder=lambda *_a, **_kw: MockLLMProvider(responses=[]),
+            )
+        )
+        s_env2 = default_runner.reply(run_id=s_env1.run_id, message="继续")
+        assert s_env2.status == SessionStatus.COMPLETED, s_env2.error
+        assert shared_fake.requests[1].workspace_path == repo
+    finally:
+        unregister_external_driver(driver_shared)
+
+    # Fix #5: OpenCode native runtime preserves caller OPENCODE_CONFIG / OPENCODE_CONFIG_DIR.
+    custom_cfg = tmp_path / "custom-opencode.json"
+    custom_cfg.write_text('{"plugin": []}\n', encoding="utf-8")
+    custom_dir = tmp_path / "custom-oc-dir"
+    custom_dir.mkdir()
+    monkeypatch.setenv("OPENCODE_CONFIG", str(custom_cfg))
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(custom_dir))
+    oc_env, _, _, _ = _prepare_opencode_runtime(
+        DriverTurnRequest(
+            workspace_path=repo,
+            env_root=repo,
+            system_prompt="",
+            user_prompt="hi",
+            actor="hephaestus:direct",
+            strict_scope=False,
+            isolation_profile="native",
+            session_dir=tmp_path / "oc_sess",
+            model="openrouter/anthropic/claude-sonnet-4",
+        ),
+        provider=None,
+        context_window=None,
+    )
+    assert oc_env.get("OPENCODE_CONFIG") == str(custom_cfg)
+    assert oc_env.get("OPENCODE_CONFIG_DIR") == str(custom_dir)

@@ -2872,17 +2872,41 @@ class CraftStage:
     def _has_native_session_state(session_dir: Path | None) -> bool:
         if session_dir is None or not session_dir.is_dir():
             return False
+        session_suffixes = {".jsonl", ".db", ".sqlite", ".sqlite3"}
         for item in session_dir.rglob("*"):
-            if item.is_file():
-                try:
-                    if item.stat().st_size > 0:
-                        return True
-                except OSError:
-                    continue
+            if not item.is_file():
+                continue
+            if item.name != "session_id.txt" and item.suffix.lower() not in session_suffixes:
+                continue
+            try:
+                if item.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
         return False
 
     @staticmethod
-    def _collect_shared_workspace_diff(workspace_root: Path) -> tuple[list[str], str]:
+    def _git_head(workspace_root: Path) -> str | None:
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(workspace_root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except OSError:
+            pass
+        return None
+
+    @staticmethod
+    def _collect_shared_workspace_diff(
+        workspace_root: Path,
+        *,
+        base_head: str | None = None,
+    ) -> tuple[list[str], str]:
         try:
             status_proc = subprocess.run(
                 ["git", "status", "--porcelain", "--untracked-files=all"],
@@ -2905,10 +2929,27 @@ class CraftStage:
             payload = payload.strip().strip('"')
             if payload:
                 changed.append(payload)
+        diff_ref = base_head or "HEAD"
+        if base_head is not None:
+            try:
+                names_proc = subprocess.run(
+                    ["git", "diff", "--name-only", base_head],
+                    cwd=str(workspace_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if names_proc.returncode == 0:
+                    for raw_name in names_proc.stdout.splitlines():
+                        cleaned = raw_name.strip()
+                        if cleaned:
+                            changed.append(cleaned)
+            except OSError:
+                pass
         diff_text = ""
         try:
             diff_proc = subprocess.run(
-                ["git", "diff", "HEAD"],
+                ["git", "diff", diff_ref],
                 cwd=str(workspace_root),
                 capture_output=True,
                 text=True,
@@ -2953,8 +2994,16 @@ class CraftStage:
     ) -> dict[str, Any]:
         handle: SandboxHandle | None = None
         baseline: SandboxBaseline | None = None
+        shared_base_head: str | None = None
         if workspace_isolation == "shared":
             workspace_path = self.workspace_root
+            persisted = self._load_persisted(run_id)
+            raw_head = persisted.get("shared_base_head")
+            shared_base_head = (
+                str(raw_head).strip()
+                if isinstance(raw_head, str) and raw_head.strip()
+                else self._git_head(self.workspace_root)
+            )
         else:
             handle, baseline = self._ensure_sandbox(run_id)
             raw_base_ref = state.get("base_ref")
@@ -3051,7 +3100,10 @@ class CraftStage:
             changed_paths = sorted(collect_sandbox_changes(handle, baseline))
             diff = capture_sandbox_diff(handle, baseline)
         else:
-            changed_paths, diff = self._collect_shared_workspace_diff(self.workspace_root)
+            changed_paths, diff = self._collect_shared_workspace_diff(
+                self.workspace_root,
+                base_head=shared_base_head,
+            )
 
         reply_text = (outcome.final_content or "").strip()
         if not outcome.completed and not reply_text and not changed_paths:
@@ -3089,6 +3141,7 @@ class CraftStage:
                 "direct_mode": "general",
                 "assistant_reply": reply_text,
                 "turn_index": turn_index,
+                **({"shared_base_head": shared_base_head} if shared_base_head else {}),
             },
         )
         self.store.append_event(

@@ -530,16 +530,21 @@ def _prepare_opencode_runtime(
     resolved_workspace = str(request.workspace_path.resolve())
     env["PWD"] = resolved_workspace
     env.pop("OLDPWD", None)
-    for override_key in (
-        "OPENCODE_DB",
-        "OPENCODE_CONFIG",
-        "OPENCODE_CONFIG_DIR",
-        "OPENCODE_CONFIG_CONTENT",
-        "OPENCODE_PERMISSION",
-    ):
+    is_native = request.isolation_profile == "native"
+    override_keys: tuple[str, ...] = (
+        ("OPENCODE_DB", "OPENCODE_CONFIG_CONTENT", "OPENCODE_PERMISSION")
+        if is_native
+        else (
+            "OPENCODE_DB",
+            "OPENCODE_CONFIG",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_PERMISSION",
+        )
+    )
+    for override_key in override_keys:
         env.pop(override_key, None)
 
-    is_native = request.isolation_profile == "native"
     agent_doc: dict[str, Any] = {
         "mode": "primary",
         "permission": _build_agent_permissions(request),

@@ -634,6 +634,20 @@ class SessionRunner:
             merged_metadata["hillclimb_config"] = effective_hillclimb_cfg
         if "scope_enforcement" not in merged_metadata:
             merged_metadata["scope_enforcement"] = self.config.scope_enforcement
+        if "workspace_isolation" not in merged_metadata:
+            if self.config.workspace_isolation in ("worktree", "shared"):
+                merged_metadata["workspace_isolation"] = self.config.workspace_isolation
+            else:
+                wf_ws_iso = next(
+                    (
+                        str(node.params.get("workspace_isolation"))
+                        for node in definition.nodes
+                        if node.params.get("workspace_isolation") in ("worktree", "shared")
+                    ),
+                    None,
+                )
+                if wf_ws_iso is not None:
+                    merged_metadata["workspace_isolation"] = wf_ws_iso
         drivers = self._drivers_config()
         provider_config = self._provider_config()
         effective_scope = (
@@ -1895,7 +1909,7 @@ class SessionRunner:
             return self._completed_envelope(run_id, snap)
         if definition.continuation_mode == "conversational":
             feedback = message.strip()
-            actionable = _looks_actionable(feedback)
+            actionable = any(ch.isalnum() for ch in feedback)
         else:
             intent = parse_reply(
                 provider=self._provider(run_id),
@@ -2090,15 +2104,24 @@ class SessionRunner:
         changed = self._changed_files()
         direct_reply = ""
         direct_changed: list[str] | None = None
+        direct_ws_isolation: str | None = None
         try:
             for event in reversed(self.store.list_events(run_id)):
                 if event.event_type != "craft.build_completed":
                     continue
                 payload = event.payload if isinstance(event.payload, dict) else {}
                 if payload.get("direct_mode") == "general":
-                    raw_reply = payload.get("assistant_reply")
-                    if isinstance(raw_reply, str) and raw_reply.strip():
-                        direct_reply = raw_reply.strip()
+                    raw_iso = payload.get("workspace_isolation")
+                    if isinstance(raw_iso, str) and raw_iso in ("worktree", "shared"):
+                        direct_ws_isolation = raw_iso
+                    last_reply_file = self.artifacts_root / run_id / "craft" / "last_reply.md"
+                    if last_reply_file.is_file():
+                        with suppress(OSError):
+                            direct_reply = last_reply_file.read_text(encoding="utf-8").strip()
+                    if not direct_reply:
+                        raw_reply = payload.get("assistant_reply")
+                        if isinstance(raw_reply, str) and raw_reply.strip():
+                            direct_reply = raw_reply.strip()
                     raw_paths = payload.get("changed_paths")
                     if isinstance(raw_paths, list):
                         direct_changed = [str(p).strip() for p in raw_paths if str(p).strip()]
@@ -2106,7 +2129,10 @@ class SessionRunner:
         except NotFoundError:
             pass
         if direct_changed is not None:
-            changed = sorted(dict.fromkeys([*changed, *direct_changed]))
+            if direct_ws_isolation == "worktree":
+                changed = sorted(dict.fromkeys(direct_changed))
+            else:
+                changed = sorted(dict.fromkeys([*changed, *direct_changed]))
         if direct_reply:
             message = direct_reply
         else:

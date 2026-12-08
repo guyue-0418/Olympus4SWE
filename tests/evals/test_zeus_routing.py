@@ -302,8 +302,12 @@ def test_zeus_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_
     )
     assert board.deliberative_overkill_rate == round(1 / 3, 4)
     assert board.direct_agent_hijack_rate == 0.25
+    assert board.existing_54 is not None
+    assert board.existing_54.total == 3
+    assert board.existing_54.direct_agent_hijack_count == 0
     assert board.hillclimb_extract_rate == 1.0
     md = render_v2_markdown_report(board)
     assert "Zeus Routing v2" in md
     assert "Deliberative Overkill Rate" in md
     assert "Direct-Agent Hijack Rate" in md
+    assert "existing_54" in md
