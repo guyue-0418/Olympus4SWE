@@ -781,6 +781,14 @@ class _PiTurn:
         completed, stop_reason, final_content = self._classify_outcome()
         self._persist_receipt(receipt)
         self._emit("receipt", receipt)
+        persisted_session = bool(
+            self._request.session_dir is not None
+            and self._request.session_dir.is_dir()
+            and any(
+                p.is_file() and p.stat().st_size > 0
+                for p in self._request.session_dir.rglob("*.jsonl")
+            )
+        )
         return TurnOutcome(
             completed=completed,
             stop_reason=stop_reason,
@@ -793,6 +801,7 @@ class _PiTurn:
             total_reasoning_tokens=self._total_reasoning_tokens,
             receipt=receipt,
             driver_name="pi",
+            native_session_persisted=persisted_session,
         )
 
     def _spawn(self) -> None:

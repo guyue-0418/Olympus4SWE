@@ -134,6 +134,7 @@ class TurnOutcome:
     total_reasoning_tokens: int = 0
     receipt: dict[str, Any] = field(default_factory=dict)
     driver_name: str = ""
+    native_session_persisted: bool = False
 
 
 class ActiveTurnHandle(Protocol):

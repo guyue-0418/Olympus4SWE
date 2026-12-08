@@ -70,9 +70,11 @@ class _RecordingDirectDriver:
         *,
         replies: list[str],
         on_turn: Callable[[int, DriverTurnRequest], None] | None = None,
+        native_session_turns: set[int] | None = None,
     ) -> None:
         self.replies = list(replies)
         self.on_turn = on_turn
+        self.native_session_turns = native_session_turns or set()
         self.requests: list[DriverTurnRequest] = []
 
     def run_turn(
@@ -96,6 +98,7 @@ class _RecordingDirectDriver:
             total_input_tokens=100,
             total_output_tokens=40,
             driver_name=self.name,
+            native_session_persisted=turn_idx in self.native_session_turns,
         )
 
 
@@ -130,6 +133,7 @@ def test_direct_agent_worktree_multiturn_native_and_fallback_recap(tmp_path: Pat
             assert req.session_dir is not None
             req.session_dir.mkdir(parents=True, exist_ok=True)
             (req.session_dir / "runtime.log").write_text("debug log line\n", encoding="utf-8")
+            (req.session_dir / "runtime.jsonl").write_text('{"debug": true}\n', encoding="utf-8")
             (req.workspace_path / "scratch_out.json").write_text('{"ok": true}\n', encoding="utf-8")
         elif turn_idx == 2:
             # Turn 2 creates native session state so Turn 3 tests native-session clean pass-through.
@@ -148,6 +152,7 @@ def test_direct_agent_worktree_multiturn_native_and_fallback_recap(tmp_path: Pat
             "Confirmed v2 is present.",
         ],
         on_turn=_turn_action,
+        native_session_turns={2, 3},
     )
     register_external_driver(driver_name, lambda *_args, **_kwargs: fake_driver)
     try:
@@ -493,8 +498,12 @@ def test_direct_agent_codex_r1_regressions(tmp_path: Path, monkeypatch) -> None:
     def _commit_edit(turn_idx: int, req: DriverTurnRequest) -> None:
         if turn_idx == 1:
             (req.workspace_path / "notes.txt").write_text("v2 committed\n", encoding="utf-8")
+            (req.workspace_path / "船名.txt").write_text("海巡01\n", encoding="utf-8")
             subprocess.run(
-                ["git", "add", "notes.txt"], cwd=req.workspace_path, check=True, capture_output=True
+                ["git", "add", "notes.txt", "船名.txt"],
+                cwd=req.workspace_path,
+                check=True,
+                capture_output=True,
             )
             subprocess.run(
                 ["git", "commit", "-m", "agent commit"],
@@ -523,6 +532,7 @@ def test_direct_agent_codex_r1_regressions(tmp_path: Path, monkeypatch) -> None:
         s_env1 = s_runner.start(goal="Update and commit notes.txt")
         assert s_env1.status == SessionStatus.COMPLETED, s_env1.error
         assert "notes.txt" in s_env1.changed_files
+        assert "船名.txt" in s_env1.changed_files
         patch_file = state_dir / "runs" / s_env1.run_id / "craft" / "diff.patch"
         assert "v2 committed" in patch_file.read_text(encoding="utf-8")
 

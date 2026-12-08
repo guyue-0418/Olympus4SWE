@@ -2498,7 +2498,14 @@ class SessionRunner:
             return []
         try:
             proc = subprocess.run(
-                ["git", "status", "--porcelain", "--untracked-files=all"],
+                [
+                    "git",
+                    "-c",
+                    "core.quotepath=false",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                ],
                 cwd=self.workspace_root,
                 capture_output=True,
                 text=True,

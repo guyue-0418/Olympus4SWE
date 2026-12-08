@@ -881,6 +881,9 @@ class _OpenCodeTurn:
             total_reasoning_tokens=self._total_reasoning_tokens,
             receipt=receipt,
             driver_name="opencode",
+            native_session_persisted=bool(
+                self._request.session_dir is not None and self._captured_session_id
+            ),
         )
 
     def _spawn(self, *, step_cap: int | None = None) -> None:

@@ -2909,7 +2909,14 @@ class CraftStage:
     ) -> tuple[list[str], str]:
         try:
             status_proc = subprocess.run(
-                ["git", "status", "--porcelain", "--untracked-files=all"],
+                [
+                    "git",
+                    "-c",
+                    "core.quotepath=false",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                ],
                 cwd=str(workspace_root),
                 capture_output=True,
                 text=True,
@@ -2933,7 +2940,7 @@ class CraftStage:
         if base_head is not None:
             try:
                 names_proc = subprocess.run(
-                    ["git", "diff", "--name-only", base_head],
+                    ["git", "-c", "core.quotepath=false", "diff", "--name-only", base_head],
                     cwd=str(workspace_root),
                     capture_output=True,
                     text=True,
@@ -3033,7 +3040,10 @@ class CraftStage:
             self._craft_dir(run_id) / "driver_session" if enable_driver_session else None
         )
         session_id: str | None = f"olympus-{run_id}" if enable_driver_session else None
-        has_native_session = self._has_native_session_state(session_dir)
+        has_native_session = (
+            any(bool(prev.get("native_session_persisted")) for prev in prior_turns)
+            and self._has_native_session_state(session_dir)
+        )
 
         raw_followup = state.get("latest_followup")
         latest_instruction = (
@@ -3125,6 +3135,7 @@ class CraftStage:
             "workspace_path": str(workspace_path),
             "workspace_isolation": workspace_isolation,
             "driver": outcome.driver_name,
+            "native_session_persisted": bool(outcome.native_session_persisted),
             "stop_reason": outcome.stop_reason,
             "completed": outcome.completed,
         }
