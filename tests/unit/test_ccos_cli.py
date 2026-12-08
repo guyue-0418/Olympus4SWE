@@ -328,3 +328,54 @@ def test_handoff_commands_and_readonly_zeus_project_queries(tmp_path: Path) -> N
     finally:
         home.chmod(0o755)
         proj_state_dir.chmod(0o755)
+
+
+def test_zeus_readonly_cli_respects_scope_key_and_legacy_db_without_zeus_tables(
+    tmp_path: Path,
+) -> None:
+    from olympus.core.store import RunStore
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    db_path = state_dir / "olympus.db"
+    store = RunStore(db_path)
+
+    # Create two scopes sharing the same workspace_root: ws:custom and root:<ws>
+    t_root = store.get_or_create_zeus_thread(workspace_root=ws)
+    store.append_zeus_message(thread_id=t_root.thread_id, role="user", content="root-scope-msg")
+    t_ws = store.get_or_create_zeus_thread(workspace_id="ws-custom", workspace_root=ws)
+    store.append_zeus_message(thread_id=t_ws.thread_id, role="user", content="ws-scope-msg")
+
+    runner = CliRunner()
+    res_hist = runner.invoke(
+        app,
+        ["zeus", "history", "--workspace", str(ws), "--state-dir", str(state_dir), "--json"],
+    )
+    assert res_hist.exit_code == 0, res_hist.output
+    msgs = json.loads(res_hist.output)
+    assert [m["content"] for m in msgs] == ["root-scope-msg"]
+
+    # Legacy pre-Zeus SQLite DB with no zeus_threads / zeus_messages tables returns empty cleanly
+    legacy_state = tmp_path / "legacy-state"
+    legacy_state.mkdir()
+    legacy_db = legacy_state / "olympus.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    res_legacy_threads = runner.invoke(
+        app,
+        ["zeus", "threads", "--workspace", str(ws), "--state-dir", str(legacy_state), "--json"],
+    )
+    assert res_legacy_threads.exit_code == 0, res_legacy_threads.output
+    assert json.loads(res_legacy_threads.output) == []
+
+    res_legacy_hist = runner.invoke(
+        app,
+        ["zeus", "history", "--workspace", str(ws), "--state-dir", str(legacy_state), "--json"],
+    )
+    assert res_legacy_hist.exit_code == 0, res_legacy_hist.output
+    assert json.loads(res_legacy_hist.output) == []

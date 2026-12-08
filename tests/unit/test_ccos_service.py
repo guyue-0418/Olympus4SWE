@@ -669,10 +669,37 @@ def test_scratch_rejects_any_registered_project_mention_and_synthesis_records_re
     service.provisioner.create_project(
         name="Pulse", slug="pulse", parent_dir=projects_root, init_git=False
     )
+    service.provisioner.create_project(
+        name="财务", slug="billing-service", parent_dir=projects_root, init_git=False
+    )
     turn = service.send_message("Update Pulse README.")
     assert turn.delegations == []
     assert turn.assistant_message.tool_trace[0]["ok"] is False
     assert "delegate_to_project" in turn.assistant_message.tool_trace[0]["summary"]
+
+    # 2-char CJK registered project name is also blocked from scratch hijacking
+    cjk_service = CCoSService(
+        provider=MockLLMProvider(
+            responses=[
+                _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="tc_cjk",
+                            name="run_general_task",
+                            arguments={"prompt": "帮我整理一下财务项目的接口文档"},
+                        ),
+                    )
+                ),
+                _resp("Blocked CJK project hijack."),
+            ]
+        ),
+        provisioner=service.provisioner,
+        config=CCoSConfig(olympus_home=_home, allowed_roots=(projects_root,), record_only=True),
+    )
+    cjk_turn = cjk_service.send_message("帮我整理一下财务项目的接口文档")
+    assert cjk_turn.delegations == []
+    assert cjk_turn.assistant_message.tool_trace[0]["ok"] is False
+    assert "billing-service" in cjk_turn.assistant_message.tool_trace[0]["summary"]
 
     # Forbidden tool call emitted during final synthesis turn (max_steps=1) is still recorded
     synth_home = tmp_path / "synth" / "olympus-home"

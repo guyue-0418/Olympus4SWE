@@ -428,6 +428,7 @@ def build_default_scratch_runner(
             workspace_root=ws,
             state_dir=st,
             workspace_mode="greenfield",
+            scope_enforcement="strict",
             stage_driver=config.stage_driver,
             worker_driver=config.worker_driver,
             reviewer_driver=config.reviewer_driver,
@@ -439,7 +440,7 @@ def build_default_scratch_runner(
             raw_input=prompt,
             workspace_mode="greenfield",
             task_type="feature",
-            scope_paths=[str(ws)],
+            scope_paths=["."],
             scope_enforcement="strict",
             rationale=f"CCoS general scratch task {delegation_id}",
             workflow_family="direct",
@@ -483,13 +484,18 @@ def _detect_registered_project_hijack(
         if slug_pattern.search(text):
             return project
         name = project.name.strip()
-        if len(name) >= 3 and name.lower() != project.slug.lower():
-            name_pattern = re.compile(
-                rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])",
-                re.IGNORECASE,
-            )
-            if name_pattern.search(text):
-                return project
+        if name and name.lower() != project.slug.lower():
+            has_non_ascii = any(ord(ch) > 127 for ch in name)
+            if has_non_ascii and len(name) >= 2:
+                if name.lower() in text.lower():
+                    return project
+            elif len(name) >= 3:
+                name_pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])",
+                    re.IGNORECASE,
+                )
+                if name_pattern.search(text):
+                    return project
     return None
 
 

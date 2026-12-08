@@ -120,15 +120,30 @@ def _open_store(
     return root, resolved_state, RunStore(resolved_state / "olympus.db"), default_workspace_mode
 
 
+def _sqlite_table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
 def _read_zeus_threads_readonly(db_path: Path, *, limit: int) -> list[ZeusThread]:
     if not db_path.is_file():
         return []
     conn = open_sqlite_readonly(db_path)
     try:
+        if not _sqlite_table_exists(conn, "zeus_threads"):
+            return []
+        has_messages = _sqlite_table_exists(conn, "zeus_messages")
+        count_expr = (
+            "(SELECT COUNT(*) FROM zeus_messages m WHERE m.thread_id = t.thread_id)"
+            if has_messages
+            else "0"
+        )
         rows = conn.execute(
-            """
-            SELECT t.*, (SELECT COUNT(*) FROM zeus_messages m WHERE m.thread_id = t.thread_id)
-                   AS message_count
+            f"""
+            SELECT t.*, {count_expr} AS message_count
             FROM zeus_threads AS t
             ORDER BY t.pinned DESC, t.updated_at DESC, t.rowid DESC
             LIMIT ?
@@ -164,17 +179,21 @@ def _read_zeus_history_readonly(
         return thread_id, []
     conn = open_sqlite_readonly(db_path)
     try:
+        if not _sqlite_table_exists(conn, "zeus_threads") or not _sqlite_table_exists(
+            conn, "zeus_messages"
+        ):
+            return thread_id, []
         resolved_id = thread_id
         if resolved_id is None:
             canonical = str(workspace_root.expanduser().resolve())
+            scope_key = f"root:{canonical}"
             row = conn.execute(
                 """
                 SELECT thread_id FROM zeus_threads
-                WHERE workspace_root = ?
-                ORDER BY pinned DESC, updated_at DESC, rowid DESC
+                WHERE scope_key = ?
                 LIMIT 1
                 """,
-                (canonical,),
+                (scope_key,),
             ).fetchone()
             if row is None:
                 return None, []
