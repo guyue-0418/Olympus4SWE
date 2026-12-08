@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Annotated, Any, cast
 
@@ -290,9 +291,19 @@ def cmd_delegations(
             project_id = ro_store.get_project(project).project_id
 
         if refresh:
+            from olympus.session.provisioning import ProjectProvisioner
+
+            resolved_home = resolve_olympus_home(home)
+            db_file = resolved_home / "global.db"
+            can_write = (
+                resolved_home.exists()
+                and os.access(resolved_home, os.W_OK)
+                and (not db_file.exists() or os.access(db_file, os.W_OK))
+            )
             service = CCoSService(
                 provider=MockLLMProvider(),
                 config=CCoSConfig(olympus_home=home),
+                provisioner=ProjectProvisioner(olympus_home=home, read_only=not can_write),
             )
             records = service.store.list_delegations(
                 ccos_thread_id=thread_id,

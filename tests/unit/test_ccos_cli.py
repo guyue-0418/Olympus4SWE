@@ -214,8 +214,117 @@ def test_ccos_cli_threads_and_history_succeed_on_readonly_0555_home(tmp_path: Pa
         assert res_history.exit_code == 0, res_history.output
         assert len(json.loads(res_history.output)) == 2
 
+        res_refresh = runner.invoke(
+            app, ["ccos", "delegations", "--refresh", "--home", str(home), "--json"]
+        )
+        assert res_refresh.exit_code == 0, res_refresh.output
+
         assert not Path(f"{db_path}-wal").exists()
         assert not Path(f"{db_path}-shm").exists()
     finally:
         home.chmod(0o755)
         db_path.chmod(0o644)
+
+
+def test_handoff_commands_and_readonly_zeus_project_queries(tmp_path: Path) -> None:
+    import shlex
+
+    from olympus.core.store import RunStore
+    from olympus.providers.types import ToolCall
+    from olympus.session.ccos import (
+        CCoSConfig,
+        CCoSProjectDelegationResult,
+        CCoSService,
+    )
+    from olympus.session.provisioning import ProjectProvisioner
+
+    home = tmp_path / "custom home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    proj = provisioner.create_project(name="Pulse App", slug="pulse-app", init_git=False).project
+
+    # Seed one Zeus thread in the project's RunStore and checkpoint WAL
+    proj_db = Path(proj.state_dir) / "olympus.db"
+    proj_store = RunStore(proj_db)
+    zthread = proj_store.get_or_create_zeus_thread(workspace_root=Path(proj.root_path))
+    proj_store.append_zeus_message(thread_id=zthread.thread_id, role="user", content="Hi Zeus")
+    conn = sqlite3.connect(proj_db)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    conn.close()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{proj_db}{suffix}").unlink(missing_ok=True)
+
+    service = CCoSService(
+        provider=MockLLMProvider(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc1",
+                            name="delegate_to_project",
+                            arguments={"project_ref": "pulse-app", "objective": "Check status"},
+                        ),
+                        ToolCall(
+                            id="tc2",
+                            name="run_general_task",
+                            arguments={"prompt": "Write a standalone CSV helper script."},
+                        ),
+                    ),
+                ),
+                LLMResponse(content="Delegated both."),
+            ]
+        ),
+        config=CCoSConfig(olympus_home=home, allowed_roots=(allowed,), record_only=True),
+        project_bridge=lambda p, _o, _c, _m: CCoSProjectDelegationResult(
+            zeus_thread_id=zthread.thread_id,
+            dispatched_run_ids=[],
+            status="dispatched",
+            summary="Delegated",
+            assistant_reply="Ok",
+        ),
+    )
+    turn = service.send_message("Delegate and run chore.")
+    assert len(turn.delegations) == 2
+    proj_del = next(d for d in turn.delegations if d.kind == "project_zeus")
+    scratch_del = next(d for d in turn.delegations if d.kind == "general_scratch")
+
+    proj_receipt = service.refresh_delegation(proj_del.delegation_id)
+    scratch_receipt = service.refresh_delegation(scratch_del.delegation_id)
+
+    # Checkpoint global.db & scratch DB, then verify handoff commands & read-only Zeus CLI on 0555
+    for db_file in (
+        home / "global.db",
+        home / "scratch" / scratch_del.delegation_id / "state" / "olympus.db",
+    ):
+        c = sqlite3.connect(db_file)
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        c.close()
+        for suffix in ("-wal", "-shm"):
+            Path(f"{db_file}{suffix}").unlink(missing_ok=True)
+
+    proj_state_dir = Path(proj.state_dir)
+    proj_state_dir.chmod(0o555)
+    home.chmod(0o555)
+    runner = CliRunner()
+    try:
+        proj_argv = shlex.split(proj_receipt["handoff_command"])
+        assert proj_argv[0] == "olympus"
+        res_proj_cmd = runner.invoke(app, proj_argv[1:])
+        assert res_proj_cmd.exit_code == 0, res_proj_cmd.output
+        assert "Hi Zeus" in res_proj_cmd.output
+
+        scratch_argv = shlex.split(scratch_receipt["handoff_command"])
+        assert scratch_argv[0] == "olympus"
+        res_scratch_cmd = runner.invoke(app, scratch_argv[1:])
+        assert res_scratch_cmd.exit_code == 0, res_scratch_cmd.output
+
+        res_zeus_threads = runner.invoke(
+            app, ["zeus", "threads", "--project", "pulse-app", "--home", str(home), "--json"]
+        )
+        assert res_zeus_threads.exit_code == 0, res_zeus_threads.output
+        assert len(json.loads(res_zeus_threads.output)) == 1
+    finally:
+        home.chmod(0o755)
+        proj_state_dir.chmod(0o755)

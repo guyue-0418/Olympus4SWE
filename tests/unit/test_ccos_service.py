@@ -646,3 +646,97 @@ def test_global_store_migrates_legacy_ccos_messages_and_supports_readonly_querie
     # Verify JSON serializability of CCoSTurnResult
     parsed = json.loads(store.get_ccos_thread("ccos_legacy").model_dump_json())
     assert parsed["thread_id"] == "ccos_legacy"
+
+
+def test_scratch_rejects_any_registered_project_mention_and_synthesis_records_rejected_tool(
+    tmp_path: Path,
+) -> None:
+    service, _home, projects_root, _provider = _setup_service(
+        tmp_path,
+        responses=[
+            _resp(
+                tool_calls=(
+                    ToolCall(
+                        id="tc1",
+                        name="run_general_task",
+                        arguments={"prompt": "Update Pulse README with installation steps."},
+                    ),
+                )
+            ),
+            _resp("Rejected scratch for Pulse."),
+        ],
+    )
+    service.provisioner.create_project(
+        name="Pulse", slug="pulse", parent_dir=projects_root, init_git=False
+    )
+    turn = service.send_message("Update Pulse README.")
+    assert turn.delegations == []
+    assert turn.assistant_message.tool_trace[0]["ok"] is False
+    assert "delegate_to_project" in turn.assistant_message.tool_trace[0]["summary"]
+
+    # Forbidden tool call emitted during final synthesis turn (max_steps=1) is still recorded
+    synth_home = tmp_path / "synth" / "olympus-home"
+    synth_projects = tmp_path / "synth" / "projects"
+    synth_projects.mkdir(parents=True)
+    synth_service = CCoSService(
+        provider=MockLLMProvider(
+            responses=[
+                _resp(
+                    content="Done.",
+                    tool_calls=(
+                        ToolCall(id="tc_bad", name="read_file", arguments={"path": "secret.py"}),
+                    ),
+                )
+            ]
+        ),
+        config=CCoSConfig(
+            olympus_home=synth_home,
+            allowed_roots=(synth_projects,),
+            max_steps=1,
+            record_only=True,
+        ),
+    )
+    synth_turn = synth_service.send_message("Try reading a file.")
+    assert any(
+        item["tool"] == "read_file" and item["ok"] is False
+        for item in synth_turn.assistant_message.tool_trace
+    )
+
+
+def test_record_only_scratch_stays_dispatched_on_refresh_and_emits_real_handoff_cmd(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "custom-home"
+    projects_root = tmp_path / "projects"
+    projects_root.mkdir()
+    provider = MockLLMProvider(
+        responses=[
+            _resp(
+                tool_calls=(
+                    ToolCall(
+                        id="tc1",
+                        name="run_general_task",
+                        arguments={"prompt": "Organize browser bookmarks into a CSV file."},
+                    ),
+                )
+            ),
+            _resp("Queued general chore."),
+        ]
+    )
+    service = CCoSService(
+        provider=provider,
+        config=CCoSConfig(
+            olympus_home=home,
+            allowed_roots=(projects_root,),
+            record_only=True,
+        ),
+    )
+    turn = service.send_message("Organize browser bookmarks.")
+    assert len(turn.delegations) == 1
+    delegation = turn.delegations[0]
+    assert delegation.status == "dispatched"
+
+    receipt = service.refresh_delegation(delegation.delegation_id)
+    assert receipt["status"] == "dispatched"
+    assert receipt["handoff_command"].startswith("olympus status ")
+    assert "--db " in receipt["handoff_command"]

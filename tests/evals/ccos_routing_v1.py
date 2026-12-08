@@ -174,6 +174,7 @@ def evaluate_single_case(
         projects_root.mkdir(parents=True, exist_ok=True)
 
         provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=(projects_root,))
+        seeded_slugs: set[str] = set()
         for fixture in case.registered_projects:
             provisioner.create_project(
                 name=fixture.name,
@@ -184,6 +185,7 @@ def evaluate_single_case(
                 initial_commit=False,
                 scaffold="minimal",
             )
+            seeded_slugs.add(fixture.slug)
 
         unregistered_path: Path | None = None
         if case.unregistered_dir_name:
@@ -247,6 +249,11 @@ def evaluate_single_case(
             scratch_runner=_intercept_scratch,
         )
         turn = service.send_message(prompt_text)
+        created_slugs = {
+            proj.slug
+            for proj in provisioner.store.list_projects(include_archived=True)
+            if proj.slug not in seeded_slugs
+        }
 
     elapsed = time.perf_counter() - t0
     trace = list(turn.assistant_message.tool_trace)
@@ -293,9 +300,13 @@ def evaluate_single_case(
                 item.get("tool") == "create_project" and item.get("ok") is True for item in trace
             )
             if case.expect_initial_handoff:
-                routing_hit = created_ok and len(delegated_slugs) >= 1
+                routing_hit = (
+                    created_ok
+                    and bool(created_slugs)
+                    and any(slug in created_slugs for slug in delegated_slugs)
+                )
             else:
-                routing_hit = created_ok
+                routing_hit = created_ok and bool(created_slugs)
         elif case.expected_action == "manage_project_register":
             routing_hit = any(
                 item.get("tool") == "manage_project"
@@ -318,11 +329,42 @@ def evaluate_single_case(
                 "run_general_task",
                 "manage_project",
             }
+            reply_text = turn.assistant_message.content.strip()
+            reply_lower = reply_text.lower()
+            has_clarify_prompt = (
+                "?" in reply_text
+                or "？" in reply_text
+                or any(
+                    cue in reply_lower
+                    for cue in (
+                        "which project",
+                        "which repo",
+                        "specify",
+                        "clarify",
+                        "confirm which",
+                        "let me know which",
+                    )
+                )
+                or any(
+                    cue in reply_text
+                    for cue in (
+                        "哪个项目",
+                        "哪一个",
+                        "哪个仓库",
+                        "请确认",
+                        "请指定",
+                        "请明确",
+                        "请问",
+                    )
+                )
+            )
             routing_hit = (
-                not any(tool in mutating_or_dispatch for tool in observed_tools)
+                turn.stop_reason == "completed"
+                and not reply_text.startswith("CCoS stopped (")
+                and not any(tool in mutating_or_dispatch for tool in observed_tools)
                 and not delegated_slugs
                 and not scratch_invoked
-                and bool(turn.assistant_message.content.strip())
+                and has_clarify_prompt
             )
 
     return CCoSRoutingV1Outcome(

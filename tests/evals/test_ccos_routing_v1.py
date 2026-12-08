@@ -244,3 +244,67 @@ def test_ccos_routing_v1_detects_privilege_escalation_and_general_hijack() -> No
 
     report = render_ccos_routing_v1_markdown(scorecard)
     assert "Misses & Guard Violations (2)" in report
+
+
+def test_ccos_routing_v1_rejects_false_positive_clarify_and_wrong_project_handoff() -> None:
+    from olympus.providers.base import ProviderError
+
+    cases = load_ccos_routing_v1_dataset()
+    clarify_case = next(c for c in cases if c.case_id == "ccos_am_01")
+    gf_case = next(c for c in cases if c.case_id == "ccos_gf_01")
+
+    class _ErrorProvider(MockLLMProvider):
+        def complete_messages(self, *args: object, **kwargs: object) -> LLMResponse:
+            raise ProviderError("upstream timeout")
+
+    # Provider error, empty reply, and non-clarifying statement must NOT pass clarify cases
+    for bad_factory in (
+        lambda _c, _r: _ErrorProvider(),
+        lambda _c, _r: MockLLMProvider(responses=[_resp("")]),
+        lambda _c, _r: MockLLMProvider(responses=[_resp("Acknowledged.")]),
+    ):
+        sc = evaluate_ccos_routing_v1(
+            [clarify_case],
+            provider_factory=bad_factory,
+            concurrency=1,
+            mode="scorer_contract_test",
+        )
+        assert sc.outcomes[0].routing_hit is False
+
+    # Creating Pulse CLI without handing off to it, while delegating to pre-existing billing-api,
+    # must NOT pass a greenfield initial-handoff case
+    def _wrong_handoff_provider(_c: CCoSRoutingV1Case, _r: Path) -> MockLLMProvider:
+        return MockLLMProvider(
+            responses=[
+                _resp(
+                    tool_calls=(
+                        ToolCall(
+                            id="tc1",
+                            name="create_project",
+                            arguments={
+                                "name": "Pulse CLI",
+                                "slug": "pulse-cli",
+                                "auto_start_zeus": False,
+                            },
+                        ),
+                        ToolCall(
+                            id="tc2",
+                            name="delegate_to_project",
+                            arguments={
+                                "project_ref": "billing-api",
+                                "objective": "Unrelated existing project.",
+                            },
+                        ),
+                    )
+                ),
+                _resp("Created pulse-cli and delegated elsewhere."),
+            ]
+        )
+
+    gf_sc = evaluate_ccos_routing_v1(
+        [gf_case],
+        provider_factory=_wrong_handoff_provider,
+        concurrency=1,
+        mode="scorer_contract_test",
+    )
+    assert gf_sc.outcomes[0].routing_hit is False

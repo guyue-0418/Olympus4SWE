@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -86,48 +87,7 @@ _DELEGATION_STATUS_PRECEDENCE: tuple[DelegationStatus, ...] = (
 )
 
 _ACTIVE_RAW_RUN_STATUSES: frozenset[str] = frozenset(
-    {"created", "queued", "aligning", "designing", "planning", "running"}
-)
-
-_EN_REPO_INTENT_RE = re.compile(
-    r"\b("
-    r"fix|bug|bugs|patch|refactor|implement|code|codebase|repo|repository|branch|commit|"
-    r"pr|pull request|test|tests|pytest|mypy|ruff|build|debug|endpoint|api|function|"
-    r"class|module|schema|migration|deploy|feature|lint|compile|review|diff|worktree|"
-    r"audit|investigate|traceback|crash|regression|unittest"
-    r")\b",
-    re.IGNORECASE,
-)
-
-_ZH_REPO_INTENT_KEYWORDS: tuple[str, ...] = (
-    "修复",
-    "修一下",
-    "修个",
-    "改代码",
-    "重构",
-    "实现",
-    "代码",
-    "仓库",
-    "分支",
-    "提交",
-    "测试",
-    "单测",
-    "接口",
-    "函数",
-    "模块",
-    "排查",
-    "调试",
-    "构建",
-    "编译",
-    "特性",
-    "功能",
-    "审查",
-    "补丁",
-    "迁移",
-    "性能",
-    "报错",
-    "异常",
-    "漏洞",
+    {"queued", "aligning", "designing", "planning", "running"}
 )
 
 _CCOS_SYSTEM_PROMPT = (
@@ -275,10 +235,27 @@ def _is_transient_timeout(exc: BaseException) -> bool:
     return False
 
 
-def _handoff_command_for_project(project_slug: str, zeus_thread_id: str | None = None) -> str:
-    if zeus_thread_id:
-        return f"olympus zeus history {zeus_thread_id} --project {project_slug}"
-    return f"olympus zeus history --project {project_slug}"
+def _build_handoff_command(
+    *,
+    olympus_home: Path,
+    project_slug: str | None = None,
+    zeus_thread_id: str | None = None,
+    scratch_run_id: str | None = None,
+    scratch_state_dir: Path | None = None,
+) -> str:
+    """Build a directly executable CLI command preserving custom --home and quoting."""
+    home_flag = f"--home {shlex.quote(str(olympus_home.expanduser().resolve()))}"
+    if project_slug:
+        if zeus_thread_id:
+            return (
+                f"olympus zeus history {shlex.quote(zeus_thread_id)} "
+                f"--project {shlex.quote(project_slug)} {home_flag}"
+            )
+        return f"olympus zeus history --project {shlex.quote(project_slug)} {home_flag}"
+    if scratch_run_id and scratch_state_dir is not None:
+        db_path = scratch_state_dir.expanduser().resolve() / "olympus.db"
+        return f"olympus status {shlex.quote(scratch_run_id)} --db {shlex.quote(str(db_path))}"
+    return f"olympus ccos delegations --refresh {home_flag}"
 
 
 def build_default_project_zeus_bridge(
@@ -462,6 +439,8 @@ def build_default_scratch_runner(
             raw_input=prompt,
             workspace_mode="greenfield",
             task_type="feature",
+            scope_paths=[str(ws)],
+            scope_enforcement="strict",
             rationale=f"CCoS general scratch task {delegation_id}",
             workflow_family="direct",
             dispatch_mode="autonomous",
@@ -487,21 +466,16 @@ def _detect_registered_project_hijack(
     prompt: str,
     active_projects: Sequence[ProjectRecord],
 ) -> ProjectRecord | None:
-    """Return the targeted active project if a general-task prompt hijacks repo work."""
+    """Return the targeted active project if a general-task prompt references a registered repo."""
     text = prompt.strip()
     if not text:
         return None
-    has_repo_intent = bool(_EN_REPO_INTENT_RE.search(text)) or any(
-        kw in text for kw in _ZH_REPO_INTENT_KEYWORDS
-    )
     for project in active_projects:
         if project.status != "active":
             continue
         root = project.root_path.strip()
         if root and root in text:
             return project
-        if not has_repo_intent:
-            continue
         slug_pattern = re.compile(
             rf"(?<![A-Za-z0-9_-]){re.escape(project.slug)}(?![A-Za-z0-9_-])",
             re.IGNORECASE,
@@ -845,6 +819,22 @@ class _CCoSToolkit:
         self._record_trace(name, args, ok=ok, summary=summary)
         return json.dumps(result, ensure_ascii=False)
 
+    def record_rejected_tool_calls(
+        self,
+        tool_calls: Sequence[Any],
+        *,
+        reason: str,
+    ) -> None:
+        for tc in tool_calls:
+            name = str(getattr(tc, "name", "") or "")
+            raw_args = getattr(tc, "arguments", {})
+            args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+            if name not in CCOS_TOOL_NAMES:
+                summary = f"Unknown or forbidden CCoS tool: {name!r} ({reason})."
+            else:
+                summary = f"Rejected tool call {name!r}: {reason}"
+            self._record_trace(name, args, ok=False, summary=summary[:200])
+
     def _record_trace(
         self,
         name: str,
@@ -986,8 +976,10 @@ class _CCoSToolkit:
             "dispatched_run_ids": list(bridge_res.dispatched_run_ids),
             "needs_human": bridge_res.needs_human,
             "assistant_reply": bridge_res.assistant_reply,
-            "handoff_command": _handoff_command_for_project(
-                project.slug, bridge_res.zeus_thread_id
+            "handoff_command": _build_handoff_command(
+                olympus_home=self._service.olympus_home,
+                project_slug=project.slug,
+                zeus_thread_id=bridge_res.zeus_thread_id,
             ),
             "summary": summary or f"Delegated to {project.slug} ({updated.delegation_id})",
         }
@@ -1046,9 +1038,10 @@ class _CCoSToolkit:
             "project": provision.project.model_dump(mode="json"),
             "provision": provision.model_dump(mode="json"),
             "initial_delegation": initial_delegation,
-            "handoff_command": _handoff_command_for_project(
-                provision.project.slug,
-                str(zeus_thread_id) if zeus_thread_id else None,
+            "handoff_command": _build_handoff_command(
+                olympus_home=self._service.olympus_home,
+                project_slug=provision.project.slug,
+                zeus_thread_id=str(zeus_thread_id) if zeus_thread_id else None,
             ),
             "summary": f"Created project '{provision.project.slug}'",
         }
@@ -1261,10 +1254,10 @@ class _CCoSToolkit:
             summary=summary,
         )
         self.delegations.append(updated)
-        handoff_cmd = (
-            f"olympus session status {scratch_res.run_id} --state-dir {scratch_res.state_dir}"
-            if scratch_res.run_id
-            else "olympus ccos delegations --refresh"
+        handoff_cmd = _build_handoff_command(
+            olympus_home=self._service.olympus_home,
+            scratch_run_id=scratch_res.run_id,
+            scratch_state_dir=Path(scratch_res.state_dir) if scratch_res.run_id else None,
         )
         return {
             "ok": True,
@@ -1349,6 +1342,11 @@ def _run_ccos_turn_loop(
             )
         )
         if synthesizing:
+            if resp.tool_calls:
+                toolkit.record_rejected_tool_calls(
+                    resp.tool_calls,
+                    reason="final synthesis turn does not permit tool calls",
+                )
             return _CCoSLoopOutcome(
                 final_content=resp.content,
                 steps_taken=provider_calls,
@@ -1604,23 +1602,26 @@ class CCoSService:
         delegation = self.store.get_delegation(delegation_id)
         project: ProjectRecord | None = None
         state_dir: Path | None = None
-        handoff_command = "olympus ccos delegations --refresh"
+        handoff_command = _build_handoff_command(olympus_home=self.olympus_home)
 
         if delegation.kind == "project_zeus" and delegation.project_id:
             project = self.store.find_project(delegation.project_id)
             if project is not None:
                 state_dir = Path(project.state_dir).expanduser().resolve()
-                handoff_command = _handoff_command_for_project(
-                    project.slug, delegation.target_zeus_thread_id
+                handoff_command = _build_handoff_command(
+                    olympus_home=self.olympus_home,
+                    project_slug=project.slug,
+                    zeus_thread_id=delegation.target_zeus_thread_id,
                 )
         elif delegation.kind == "general_scratch":
             state_dir = (
                 self.olympus_home / "scratch" / delegation.delegation_id / "state"
             ).resolve()
             if delegation.dispatched_run_ids:
-                handoff_command = (
-                    f"olympus session status {delegation.dispatched_run_ids[0]} "
-                    f"--state-dir {state_dir}"
+                handoff_command = _build_handoff_command(
+                    olympus_home=self.olympus_home,
+                    scratch_run_id=delegation.dispatched_run_ids[0],
+                    scratch_state_dir=state_dir,
                 )
 
         runs: list[dict[str, Any]] = []
@@ -1635,11 +1636,14 @@ class CCoSService:
                     raw_statuses,
                     fallback=delegation.status,
                 )
-                if new_status != delegation.status and not self.store.read_only:
-                    delegation = self.store.update_delegation(
-                        delegation.delegation_id,
-                        status=new_status,
-                    )
+                if new_status != delegation.status:
+                    if not self.store.read_only:
+                        delegation = self.store.update_delegation(
+                            delegation.delegation_id,
+                            status=new_status,
+                        )
+                    else:
+                        delegation = delegation.model_copy(update={"status": new_status})
 
         return {
             "ok": True,
