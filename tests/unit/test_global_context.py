@@ -112,3 +112,29 @@ def test_symlink_and_invalid_slug_rejection(tmp_path: Path) -> None:
         ctx.project_context_path("../escape")
     with pytest.raises(GlobalContextError):
         ctx.project_context_path("global")
+    with pytest.raises(GlobalContextError):
+        ctx.project_context_path("profile")
+    with pytest.raises(GlobalContextError):
+        ctx.project_context_path("handoff")
+
+
+def test_concurrent_append_preserves_every_update(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    home = tmp_path / "olympus-home"
+    ctx = GlobalContextStore(home)
+    ctx.write_handoff("seed")
+
+    entries = [f"entry-{idx:02d}" for idx in range(12)]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(ctx.write_handoff, entry, mode="append")
+            for entry in entries
+        ]
+        for fut in futures:
+            fut.result()
+
+    final_text = ctx.read_handoff()
+    assert "seed" in final_text
+    for entry in entries:
+        assert entry in final_text

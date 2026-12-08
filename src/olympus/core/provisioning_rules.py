@@ -13,7 +13,18 @@ class ProvisioningValidationError(ValueError):
 
 
 RESERVED_SLUGS: frozenset[str] = frozenset(
-    {"global", "scratch", "all", "default", "system", "projects", "context", "new"}
+    {
+        "global",
+        "scratch",
+        "all",
+        "default",
+        "system",
+        "projects",
+        "context",
+        "new",
+        "profile",
+        "handoff",
+    }
 )
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -144,6 +155,66 @@ def _assert_disjoint_from_olympus_home(resolved: Path, olympus_home: Path) -> No
         )
 
 
+def _assert_no_symlink_components_under_allowed(
+    parent_raw: Path,
+    slug: str,
+    allowed_roots: Sequence[Path],
+) -> None:
+    """Reject symlinks on any component from an allowed root down to parent/slug."""
+    if ".." in parent_raw.parts:
+        raise ProvisioningValidationError(
+            f"Parent directory {parent_raw} must not contain parent-traversal ('..') segments."
+        )
+
+    lexical_parent = parent_raw if parent_raw.is_absolute() else (Path.cwd() / parent_raw)
+    if lexical_parent.is_symlink():
+        raise ProvisioningValidationError(
+            f"Parent directory {parent_raw} must not be a symbolic link."
+        )
+
+    matched_base: Path | None = None
+    for raw_root in allowed_roots:
+        for candidate_base in (
+            Path(raw_root).expanduser(),
+            Path(raw_root).expanduser().resolve(),
+        ):
+            base = (
+                candidate_base
+                if candidate_base.is_absolute()
+                else (Path.cwd() / candidate_base)
+            )
+            if lexical_parent == base or lexical_parent.is_relative_to(base):
+                matched_base = base
+                break
+        if matched_base is not None:
+            break
+
+    if matched_base is None:
+        raise ProvisioningValidationError(
+            f"Parent directory {parent_raw} is outside allowed project roots "
+            "or traverses a symbolic link."
+        )
+
+    rel_parts = lexical_parent.relative_to(matched_base).parts
+    cursor = matched_base
+    if cursor.is_symlink():
+        raise ProvisioningValidationError(
+            f"Allowed project root {cursor} must not be a symbolic link."
+        )
+    for part in rel_parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ProvisioningValidationError(
+                f"Parent directory {parent_raw} traverses symbolic link {cursor}."
+            )
+
+    dest_entry = cursor / slug
+    if dest_entry.is_symlink():
+        raise ProvisioningValidationError(
+            f"Destination path {dest_entry} must not be a symbolic link."
+        )
+
+
 def validate_project_create_target(
     *,
     parent_dir: Path,
@@ -156,16 +227,8 @@ def validate_project_create_target(
     validated_slug = validate_project_slug(slug)
 
     parent_raw = Path(parent_dir).expanduser()
-    if parent_raw.is_symlink():
-        raise ProvisioningValidationError(
-            f"Parent directory {parent_raw} must not be a symbolic link."
-        )
-
+    _assert_no_symlink_components_under_allowed(parent_raw, validated_slug, allowed_roots)
     dest_entry = parent_raw / validated_slug
-    if dest_entry.is_symlink():
-        raise ProvisioningValidationError(
-            f"Destination path {dest_entry} must not be a symbolic link."
-        )
 
     resolved_parent = parent_raw.resolve()
     resolved_dest = dest_entry.resolve()

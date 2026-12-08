@@ -1808,6 +1808,7 @@ class ProjectStatusDigest(StrictModel):
     project: ProjectRecord
     root_exists: bool
     state_db_exists: bool
+    state_db_error: str | None = None
     summary_markdown: str = ""
     counts: ProjectRunCounts = Field(default_factory=ProjectRunCounts)
     recent_runs: list[dict[str, Any]] = Field(default_factory=list)

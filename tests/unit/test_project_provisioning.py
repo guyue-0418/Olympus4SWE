@@ -478,3 +478,194 @@ def test_resolve_state_dir_registered_vs_unregistered_workspace(
     resolved_arch = resolve_state_dir(created.project.root_path, None)
     assert resolved_arch != Path(created.project.state_dir).resolve()
     assert str(resolved_arch).startswith(str(Path(tempfile.gettempdir()).resolve()))
+
+
+def test_existing_empty_dir_rollback_stays_clean_and_retryable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from olympus.core.global_context import GlobalContextError
+
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    empty_target = allowed / "retry-app"
+    empty_target.mkdir(parents=True)
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+
+    # Pre-validation rejects oversized description before touching empty_target
+    with pytest.raises(GlobalContextError):
+        provisioner.create_project(
+            name="Retry App",
+            slug="retry-app",
+            parent_dir=allowed,
+            description="x" * 20_000,
+        )
+    assert list(empty_target.iterdir()) == []
+    assert provisioner.store.list_projects(include_archived=True) == []
+
+    # Mid-way failure after scaffold & git init removes owned entries from existing empty dir
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("simulated RunStore crash")
+
+    monkeypatch.setattr("olympus.session.provisioning.RunStore", _boom)
+    with pytest.raises(ProjectProvisionError, match="simulated RunStore crash"):
+        provisioner.create_project(name="Retry App", slug="retry-app", parent_dir=allowed)
+
+    assert empty_target.is_dir()
+    assert list(empty_target.iterdir()) == []
+    assert provisioner.store.list_projects(include_archived=True) == []
+
+    # Retrying succeeds cleanly
+    monkeypatch.undo()
+    result = provisioner.create_project(name="Retry App", slug="retry-app", parent_dir=allowed)
+    assert result.project.slug == "retry-app"
+    assert (empty_target / ".git").is_dir()
+
+
+def test_concurrent_register_same_slug_preserves_winner_context(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    home = tmp_path / "olympus-home"
+    dir_a = tmp_path / "dir-a"
+    dir_b = tmp_path / "dir-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home)
+
+    def _register(path: Path) -> str:
+        try:
+            res = provisioner.register_project(root_path=path, slug="shared-slug")
+            return f"ok:{res.project.root_path}"
+        except ProjectConflictError:
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_a = pool.submit(_register, dir_a)
+        f_b = pool.submit(_register, dir_b)
+        outcomes = sorted([f_a.result(), f_b.result()])
+
+    assert outcomes[0] == "conflict"
+    assert outcomes[1].startswith("ok:")
+    winner = provisioner.store.get_project("shared-slug")
+    assert Path(winner.context_path).is_file()
+
+
+def test_readonly_dir_wal_status_and_state_dir_and_corrupt_db_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from olympus.core.global_store import GlobalStoreError
+
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    monkeypatch.setenv("OLYMPUS_HOME", str(home))
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    res = provisioner.create_project(name="RO App", init_git=False)
+
+    db_path = Path(res.project.state_dir) / "olympus.db"
+    run_store = RunStore(db_path)
+    run_id = run_store.create_run(title="RO run", workspace_root=res.project.root_path)
+    _set_run_status(db_path, run_id, RunStatus.COMPLETED)
+
+    # Read-only query in writable dir must not leave WAL/SHM sidecars
+    digest_rw = provisioner.get_project_status(res.project.slug)
+    assert digest_rw.state_db_error is None
+    assert digest_rw.counts.total == 1
+    assert not Path(f"{db_path}-shm").exists()
+    assert not Path(f"{db_path}-wal").exists()
+
+    # Read-only (0555) project state dir and global home dir still read cleanly
+    state_dir = Path(res.project.state_dir)
+    os.chmod(state_dir, 0o555)
+    os.chmod(home, 0o555)
+    try:
+        digest_ro = provisioner.get_project_status(res.project.slug)
+        assert digest_ro.state_db_error is None
+        assert digest_ro.counts.total == 1
+        assert digest_ro.counts.completed == 1
+        assert resolve_state_dir(res.project.root_path, None) == state_dir.resolve()
+    finally:
+        os.chmod(home, 0o755)
+        os.chmod(state_dir, 0o755)
+
+    # Corrupt project DB reports state_db_error instead of silently returning total=0
+    db_path.write_bytes(b"not a valid sqlite database")
+    digest_corrupt = provisioner.get_project_status(res.project.slug)
+    assert digest_corrupt.state_db_exists is True
+    assert digest_corrupt.state_db_error is not None
+
+    # Corrupt global DB raises GlobalStoreError instead of silently falling back to $TMPDIR
+    (home / "global.db").write_bytes(b"corrupt global registry")
+    with pytest.raises(GlobalStoreError):
+        resolve_state_dir(res.project.root_path, None)
+
+
+def test_nested_git_rejected_without_git_binary_and_ancestor_symlink_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+
+    # Nested git repo rejected even when git is unavailable on PATH
+    outer_repo = allowed / "outer-repo"
+    outer_repo.mkdir()
+    (outer_repo / ".git").mkdir()
+    sub_dir = outer_repo / "sub"
+    sub_dir.mkdir()
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(ProvisioningValidationError, match="inside existing git repo"):
+        provisioner.create_project(
+            name="Nested",
+            parent_dir=sub_dir,
+            init_git=False,
+        )
+    monkeypatch.undo()
+
+    # Ancestor symlink inside allowed_root (alias/team) is rejected
+    real_dir = allowed / "real"
+    (real_dir / "team").mkdir(parents=True)
+    alias = allowed / "alias"
+    alias.symlink_to(real_dir)
+    with pytest.raises(ProvisioningValidationError, match="symbolic link"):
+        provisioner.create_project(
+            name="Symlink Ancestor",
+            parent_dir=alias / "team",
+            init_git=False,
+        )
+
+
+def test_register_rejects_olympus_home_inside_enclosing_git_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "monorepo"
+    pkg = repo / "package"
+    pkg.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+
+    inside_home = repo / ".olympus"
+    provisioner = ProjectProvisioner(olympus_home=inside_home)
+    with pytest.raises(ProvisioningValidationError, match="repository boundary"):
+        provisioner.register_project(root_path=pkg)
+
+
+def test_active_write_lock_on_project_a_does_not_block_project_b(tmp_path: Path) -> None:
+    home = tmp_path / "olympus-home"
+    allowed = tmp_path / "projects"
+    allowed.mkdir()
+    provisioner = ProjectProvisioner(olympus_home=home, allowed_roots=[allowed])
+    res_a = provisioner.create_project(name="Lock Alpha", init_git=False)
+    res_b = provisioner.create_project(name="Lock Beta", init_git=False)
+
+    db_a = Path(res_a.project.state_dir) / "olympus.db"
+    db_b = Path(res_b.project.state_dir) / "olympus.db"
+
+    lock_conn = sqlite3.connect(db_a, isolation_level=None, timeout=5.0)
+    try:
+        lock_conn.execute("BEGIN IMMEDIATE;")
+        store_b = RunStore(db_b)
+        run_b = store_b.create_run(title="Unblocked B", workspace_root=res_b.project.root_path)
+        assert store_b.get_run(run_b)["title"] == "Unblocked B"
+    finally:
+        lock_conn.execute("ROLLBACK;")
+        lock_conn.close()

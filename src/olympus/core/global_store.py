@@ -112,6 +112,32 @@ ON delegations (project_id);
 """
 
 
+def open_sqlite_readonly(db_path: Path | str, *, timeout: float = 5.0) -> sqlite3.Connection:
+    """Open an existing SQLite DB in read-only mode without creating WAL sidecars when idle."""
+    resolved = Path(db_path).expanduser().resolve()
+    wal_path = Path(f"{resolved}-wal")
+    shm_path = Path(f"{resolved}-shm")
+    has_wal = wal_path.exists() and wal_path.stat().st_size > 0
+    has_shm = shm_path.exists()
+
+    def _connect_uri(uri: str) -> sqlite3.Connection:
+        conn = sqlite3.connect(uri, uri=True, timeout=timeout)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON;")
+        return conn
+
+    base_uri = resolved.as_uri()
+    if not has_wal and not has_shm:
+        return _connect_uri(f"{base_uri}?mode=ro&immutable=1")
+
+    try:
+        return _connect_uri(f"{base_uri}?mode=ro")
+    except sqlite3.OperationalError:
+        if not has_wal:
+            return _connect_uri(f"{base_uri}?mode=ro&immutable=1")
+        raise
+
+
 class GlobalStore:
     """Durable SQLite registry for global projects, CCoS threads, messages, and delegations."""
 
@@ -162,12 +188,9 @@ class GlobalStore:
         if not candidate_db.is_file():
             return None
         canonical = GlobalStore.canonical_path(root_path)
-        uri = f"{candidate_db.resolve().as_uri()}?mode=ro"
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only = ON;")
+            conn = open_sqlite_readonly(candidate_db, timeout=5.0)
             row = conn.execute(
                 "SELECT state_dir FROM projects WHERE root_path = ? AND status = 'active'",
                 (canonical,),
@@ -175,8 +198,10 @@ class GlobalStore:
             if row is None or not row["state_dir"]:
                 return None
             return Path(str(row["state_dir"])).expanduser().resolve()
-        except sqlite3.Error:
-            return None
+        except sqlite3.Error as exc:
+            raise GlobalStoreError(
+                f"Failed to read global registry {candidate_db}: {exc}"
+            ) from exc
         finally:
             if conn is not None:
                 conn.close()
@@ -306,7 +331,7 @@ class GlobalStore:
         except OSError:
             canonical = None
 
-        conn = self._connect()
+        conn = open_sqlite_readonly(self.db_path)
         try:
             row = conn.execute(
                 """
@@ -330,7 +355,7 @@ class GlobalStore:
     def get_project_by_root(self, root_path: Path | str) -> ProjectRecord | None:
         """Lookup a project strictly by canonical root_path."""
         canonical = self.canonical_path(root_path)
-        conn = self._connect()
+        conn = open_sqlite_readonly(self.db_path)
         try:
             row = conn.execute(
                 "SELECT * FROM projects WHERE root_path = ? LIMIT 1",
@@ -347,7 +372,7 @@ class GlobalStore:
         status: ProjectStatus | None = None,
     ) -> list[ProjectRecord]:
         """List registered projects ordered deterministically by creation time."""
-        conn = self._connect()
+        conn = open_sqlite_readonly(self.db_path)
         try:
             if status is not None:
                 rows = conn.execute(

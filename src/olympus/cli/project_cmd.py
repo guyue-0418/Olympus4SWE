@@ -228,6 +228,8 @@ def cmd_status(
     typer.echo(f"  status:       {proj.status}")
     typer.echo(f"  root:         {proj.root_path} (exists={digest.root_exists})")
     typer.echo(f"  state_dir:    {proj.state_dir} (db_exists={digest.state_db_exists})")
+    if digest.state_db_error:
+        typer.echo(f"  state_error:  {digest.state_db_error}")
     typer.echo(
         f"  runs:         total={counts.total}, running={counts.running}, "
         f"awaiting_human={counts.awaiting_human}, paused={counts.paused}, "
@@ -266,7 +268,9 @@ def cmd_archive(
 def cmd_context(
     target: Annotated[
         str,
-        typer.Argument(help="Context target: 'profile', 'handoff', or a project slug."),
+        typer.Argument(
+            help="Context target: 'profile', 'handoff', 'project:<slug>', or a project slug."
+        ),
     ],
     set_text: Annotated[
         str | None,
@@ -279,7 +283,7 @@ def cmd_context(
     home: HomeOpt = None,
     as_json: JsonOpt = False,
 ) -> None:
-    """Read or update Markdown context for 'profile', 'handoff', or a project slug."""
+    """Read or update Markdown context for 'profile', 'handoff', or a project."""
     if set_text is not None and append_text is not None:
         typer.echo("Error: pass either --set or --append, not both.", err=True)
         raise typer.Exit(code=1)
@@ -312,11 +316,16 @@ def cmd_context(
                 action = "read"
             content = ctx.read_handoff()
         else:
-            existing = provisioner.store.find_project(normalized_target)
+            project_ref = (
+                normalized_target.removeprefix("project:").strip()
+                if normalized_target.startswith("project:")
+                else normalized_target
+            )
+            existing = provisioner.store.find_project(project_ref)
             slug = (
                 existing.slug
                 if existing is not None
-                else validate_project_slug(normalized_target)
+                else validate_project_slug(project_ref)
             )
             path = ctx.project_context_path(slug)
             if set_text is not None:

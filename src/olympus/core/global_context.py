@@ -2,15 +2,37 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 
 from olympus.core.provisioning_rules import (
     ProvisioningValidationError,
     validate_project_slug,
 )
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _thread_lock_for(path: Path) -> threading.Lock:
+    key = str(path)
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
 
 ContextWriteMode = Literal["replace", "append"]
 
@@ -39,6 +61,7 @@ class GlobalContextStore:
         self.olympus_home = Path(olympus_home).expanduser().resolve()
         self.context_dir = self.olympus_home / "context"
         self.projects_dir = self.context_dir / "projects"
+        self.locks_dir = self.context_dir / ".locks"
         self.profile_max_chars = profile_max_chars
         self.handoff_max_chars = handoff_max_chars
         self.project_max_chars = project_max_chars
@@ -63,7 +86,7 @@ class GlobalContextStore:
 
     def _assert_no_symlinks(self, path: Path) -> None:
         """Reject symlinks along context directories and the target file itself."""
-        dirs_to_check = [self.context_dir]
+        dirs_to_check = [self.context_dir, self.locks_dir]
         if path.parent == self.projects_dir:
             dirs_to_check.append(self.projects_dir)
         for directory in dirs_to_check:
@@ -75,6 +98,31 @@ class GlobalContextStore:
             raise GlobalContextError(
                 f"Context file {path} must not be a symbolic link."
             )
+
+    @contextmanager
+    def _document_lock(self, path: Path) -> Iterator[None]:
+        """Serialize concurrent read-modify-write updates per context document."""
+        self._assert_no_symlinks(path)
+        self.locks_dir.mkdir(parents=True, exist_ok=True)
+        self._assert_no_symlinks(path)
+        lock_name = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:24] + ".lock"
+        lock_path = self.locks_dir / lock_name
+        if lock_path.is_symlink():
+            raise GlobalContextError(f"Lock file {lock_path} must not be a symbolic link.")
+
+        thread_lock = _thread_lock_for(path)
+        with thread_lock:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def _read_bounded(self, path: Path, *, max_chars: int | None) -> str:
         self._assert_no_symlinks(path)
@@ -105,7 +153,7 @@ class GlobalContextStore:
             tmp_path.unlink(missing_ok=True)
             raise
 
-    def _write_file(
+    def _write_file_unlocked(
         self,
         path: Path,
         content: str,
@@ -114,11 +162,6 @@ class GlobalContextStore:
         max_chars: int,
         backup_prev: bool,
     ) -> Path:
-        if mode not in ("replace", "append"):
-            raise GlobalContextError(f"Unsupported write mode {mode!r}; use 'replace' or 'append'.")
-        if max_chars < 1:
-            raise GlobalContextError("max_chars must be >= 1.")
-
         self._assert_no_symlinks(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._assert_no_symlinks(path)
@@ -151,6 +194,29 @@ class GlobalContextStore:
 
         self._atomic_write_text(path, combined)
         return path
+
+    def _write_file(
+        self,
+        path: Path,
+        content: str,
+        *,
+        mode: ContextWriteMode,
+        max_chars: int,
+        backup_prev: bool,
+    ) -> Path:
+        if mode not in ("replace", "append"):
+            raise GlobalContextError(f"Unsupported write mode {mode!r}; use 'replace' or 'append'.")
+        if max_chars < 1:
+            raise GlobalContextError("max_chars must be >= 1.")
+
+        with self._document_lock(path):
+            return self._write_file_unlocked(
+                path,
+                content,
+                mode=mode,
+                max_chars=max_chars,
+                backup_prev=backup_prev,
+            )
 
     # ---- Public API -------------------------------------------------------
 
@@ -215,22 +281,16 @@ class GlobalContextStore:
             backup_prev=False,
         )
 
-    def ensure_project_context(
+    def render_project_context_seed(
         self,
         slug: str,
         *,
         name: str,
         root_path: Path | str,
         description: str = "",
-    ) -> tuple[Path, bool]:
-        """Ensure context/projects/<slug>.md exists; returns (path, created)."""
+    ) -> str:
+        """Render and validate the initial Markdown template for a project context file."""
         path = self.project_context_path(slug)
-        self._assert_no_symlinks(path)
-        if path.exists():
-            if not path.is_file():
-                raise GlobalContextError(f"Context target {path} is not a regular file.")
-            return path, False
-
         canonical_root = str(Path(root_path).expanduser().resolve())
         lines = [
             f"# {name.strip()}",
@@ -244,11 +304,40 @@ class GlobalContextStore:
             "",
         ]
         template = "\n".join(lines)
-        self._write_file(
-            path,
-            template,
-            mode="replace",
-            max_chars=self.project_max_chars,
-            backup_prev=False,
+        if len(template) > self.project_max_chars:
+            raise GlobalContextError(
+                f"Context content length ({len(template)} chars) exceeds limit "
+                f"({self.project_max_chars} chars) for {path.name}."
+            )
+        return template
+
+    def ensure_project_context(
+        self,
+        slug: str,
+        *,
+        name: str,
+        root_path: Path | str,
+        description: str = "",
+    ) -> tuple[Path, bool]:
+        """Ensure context/projects/<slug>.md exists; returns (path, created)."""
+        path = self.project_context_path(slug)
+        template = self.render_project_context_seed(
+            slug,
+            name=name,
+            root_path=root_path,
+            description=description,
         )
-        return path, True
+        with self._document_lock(path):
+            self._assert_no_symlinks(path)
+            if path.exists():
+                if not path.is_file():
+                    raise GlobalContextError(f"Context target {path} is not a regular file.")
+                return path, False
+            self._write_file_unlocked(
+                path,
+                template,
+                mode="replace",
+                max_chars=self.project_max_chars,
+                backup_prev=False,
+            )
+            return path, True

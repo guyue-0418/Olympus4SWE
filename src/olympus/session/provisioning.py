@@ -23,6 +23,7 @@ from olympus.core.global_context import GlobalContextStore
 from olympus.core.global_store import (
     GlobalStore,
     ProjectConflictError,
+    open_sqlite_readonly,
     resolve_olympus_home,
 )
 from olympus.core.provisioning_rules import (
@@ -75,14 +76,37 @@ def _run_git(
     )
 
 
+def _find_enclosing_git_marker(path: Path) -> Path | None:
+    """Deterministically detect an enclosing git repository via .git markers without git CLI."""
+    resolved = path.expanduser().resolve()
+    for candidate in (resolved, *resolved.parents):
+        marker = candidate / ".git"
+        if marker.exists() or marker.is_symlink():
+            return candidate
+    return None
+
+
 def _git_toplevel(path: Path) -> Path | None:
-    """Return the enclosing git worktree root for ``path``, if any."""
+    """Return the enclosing git worktree root for ``path``, failing closed on probe errors."""
+    marker_root = _find_enclosing_git_marker(path)
+    if marker_root is not None:
+        return marker_root
     try:
         proc = _run_git(["rev-parse", "--show-toplevel"], cwd=path)
-    except OSError:
+    except OSError as exc:
+        if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE"):
+            raise ProvisioningValidationError(
+                f"Cannot verify enclosing git repository for {path}: git unavailable ({exc})."
+            ) from exc
         return None
     if proc.returncode != 0:
-        return None
+        stderr = (proc.stderr or "").strip()
+        if "not a git repository" in stderr.lower():
+            return None
+        raise ProvisioningValidationError(
+            f"Unable to verify enclosing git repository for {path}: "
+            f"{stderr or 'git rev-parse failed'}."
+        )
     raw = proc.stdout.strip()
     return Path(raw).resolve() if raw else None
 
@@ -92,7 +116,7 @@ def _detect_git_info(path: Path) -> tuple[bool, str | None]:
     try:
         inside = _run_git(["rev-parse", "--is-inside-work-tree"], cwd=path)
     except OSError:
-        return False, None
+        return _find_enclosing_git_marker(path) is not None, None
     if inside.returncode != 0 or inside.stdout.strip().lower() != "true":
         return False, None
 
@@ -108,6 +132,26 @@ def _detect_git_info(path: Path) -> tuple[bool, str | None]:
     return True, None
 
 
+def _assert_state_outside_repo(
+    *,
+    workspace_root: Path,
+    state_dir: Path,
+    enclosing_git: Path | None,
+) -> None:
+    """Reject state directories inside the workspace or its enclosing git repository."""
+    resolved_state = state_dir.expanduser().resolve()
+    resolved_root = workspace_root.expanduser().resolve()
+    for boundary in (resolved_root, enclosing_git):
+        if boundary is None:
+            continue
+        resolved_boundary = boundary.expanduser().resolve()
+        if resolved_state == resolved_boundary or resolved_state.is_relative_to(resolved_boundary):
+            raise ProvisioningValidationError(
+                f"Project state directory {resolved_state} cannot reside inside "
+                f"repository boundary {resolved_boundary}."
+            )
+
+
 def _nearest_existing_dir(path: Path) -> Path | None:
     current = path
     while not current.exists():
@@ -121,14 +165,11 @@ def _read_project_runs_readonly(
     db_path: Path,
     *,
     recent_limit: int,
-) -> tuple[ProjectRunCounts, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Inspect a project's SQLite RunStore in strict read-only URI mode."""
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+) -> tuple[ProjectRunCounts, list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    """Inspect a project's SQLite RunStore in strict read-only mode without WAL sidecars."""
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON;")
+        conn = open_sqlite_readonly(db_path, timeout=5.0)
 
         count_rows = conn.execute(
             "SELECT status, COUNT(*) AS cnt FROM runs GROUP BY status"
@@ -191,9 +232,9 @@ def _read_project_runs_readonly(
         ).fetchall()
         attention_runs = [dict(row) for row in attention_rows]
 
-        return counts, recent_runs, attention_runs
-    except sqlite3.Error:
-        return ProjectRunCounts(), [], []
+        return counts, recent_runs, attention_runs, None
+    except sqlite3.Error as exc:
+        return ProjectRunCounts(), [], [], str(exc)
     finally:
         if conn is not None:
             conn.close()
@@ -301,6 +342,22 @@ class ProjectProvisioner:
                 f"Destination path {dest_entry} must not be a symbolic link."
             )
 
+        project_id = new_id("proj")
+        state_dir = (self.olympus_home / "projects" / project_id).resolve()
+        _assert_state_outside_repo(
+            workspace_root=dest,
+            state_dir=state_dir,
+            enclosing_git=None,
+        )
+        # Pre-validate rendered project context seed before mutating the filesystem.
+        self.context.render_project_context_seed(
+            validated_slug,
+            name=cleaned_name,
+            root_path=dest,
+            description=description,
+        )
+        expected_context_path = self.context.project_context_path(validated_slug)
+
         created_directory = False
         try:
             os.mkdir(dest)
@@ -315,8 +372,6 @@ class ProjectProvisioner:
                     f"Destination directory {dest} is not empty."
                 ) from None
 
-        project_id = new_id("proj")
-        state_dir = (self.olympus_home / "projects" / project_id).resolve()
         state_dir_created = False
         context_path: Path | None = None
         created_context_file = False
@@ -324,12 +379,31 @@ class ProjectProvisioner:
         initialized_git = False
         created_initial_commit = False
         default_branch: str | None = None
+        owned_entries: list[Path] = []
 
         try:
+            # Reserve slug + root atomically in GlobalStore before writing shared context files.
+            reserved = ProjectRecord(
+                project_id=project_id,
+                slug=validated_slug,
+                name=cleaned_name,
+                root_path=str(dest),
+                state_dir=str(state_dir),
+                context_path=str(expected_context_path),
+                status="active",
+                is_git_repo=init_git,
+                default_branch="main" if init_git else None,
+                default_workspace_mode=default_workspace_mode,
+            )
+            saved = self.store.create_project(reserved)
+            record_inserted = True
+
             if scaffold == "minimal":
+                owned_entries.extend([dest / "README.md", dest / ".gitignore"])
                 self._write_minimal_scaffold(dest, name=cleaned_name, description=description)
 
             if init_git:
+                owned_entries.append(dest / ".git")
                 default_branch = self._init_git_repo(
                     dest,
                     initial_commit=initial_commit,
@@ -355,20 +429,13 @@ class ProjectProvisioner:
                 description=description,
             )
 
-            record = ProjectRecord(
-                project_id=project_id,
-                slug=validated_slug,
-                name=cleaned_name,
-                root_path=str(dest),
-                state_dir=str(state_dir),
-                context_path=str(context_path),
-                status="active",
-                is_git_repo=initialized_git,
-                default_branch=default_branch,
-                default_workspace_mode=default_workspace_mode,
-            )
-            saved = self.store.create_project(record)
-            record_inserted = True
+            if saved.is_git_repo != initialized_git or saved.default_branch != default_branch:
+                saved = self.store.update_project(
+                    project_id,
+                    is_git_repo=initialized_git,
+                    default_branch=default_branch,
+                    update_default_branch=True,
+                )
 
             return ProjectProvisionResult(
                 project=saved,
@@ -384,8 +451,11 @@ class ProjectProvisioner:
                 state_dir=state_dir if state_dir_created else None,
                 context_path=context_path if created_context_file else None,
                 dest_dir=dest if created_directory else None,
+                owned_entries=() if created_directory else owned_entries,
             )
-            if isinstance(exc, ProjectProvisionError):
+            if isinstance(
+                exc, (ProjectProvisionError, ProjectConflictError, ProvisioningValidationError)
+            ):
                 raise
             raise ProjectProvisionError(
                 f"Failed to provision project {validated_slug!r}: {exc}"
@@ -410,6 +480,11 @@ class ProjectProvisioner:
 
         existing = self.store.get_project_by_root(resolved_root)
         if existing is not None:
+            _assert_state_outside_repo(
+                workspace_root=resolved_root,
+                state_dir=Path(existing.state_dir),
+                enclosing_git=_git_toplevel(resolved_root),
+            )
             if existing.status == "active":
                 return ProjectProvisionResult(
                     project=existing,
@@ -438,15 +513,45 @@ class ProjectProvisioner:
             )
 
         is_git_repo, default_branch = _detect_git_info(resolved_root)
+        enclosing_git = _git_toplevel(resolved_root)
 
         project_id = new_id("proj")
         state_dir = (self.olympus_home / "projects" / project_id).resolve()
+        _assert_state_outside_repo(
+            workspace_root=resolved_root,
+            state_dir=state_dir,
+            enclosing_git=enclosing_git,
+        )
+        self.context.render_project_context_seed(
+            validated_slug,
+            name=project_name,
+            root_path=resolved_root,
+            description=description,
+        )
+        expected_context_path = self.context.project_context_path(validated_slug)
+
         state_dir_created = False
         context_path: Path | None = None
         created_context_file = False
         record_inserted = False
 
         try:
+            # Reserve slug + root atomically before initializing RunStore or shared context file.
+            record = ProjectRecord(
+                project_id=project_id,
+                slug=validated_slug,
+                name=project_name,
+                root_path=str(resolved_root),
+                state_dir=str(state_dir),
+                context_path=str(expected_context_path),
+                status="active",
+                is_git_repo=is_git_repo,
+                default_branch=default_branch,
+                default_workspace_mode=default_workspace_mode,
+            )
+            saved = self.store.create_project(record)
+            record_inserted = True
+
             state_dir.mkdir(parents=True, exist_ok=True)
             state_dir_created = True
             run_store = RunStore(state_dir / "olympus.db")
@@ -464,21 +569,6 @@ class ProjectProvisioner:
                 description=description,
             )
 
-            record = ProjectRecord(
-                project_id=project_id,
-                slug=validated_slug,
-                name=project_name,
-                root_path=str(resolved_root),
-                state_dir=str(state_dir),
-                context_path=str(context_path),
-                status="active",
-                is_git_repo=is_git_repo,
-                default_branch=default_branch,
-                default_workspace_mode=default_workspace_mode,
-            )
-            saved = self.store.create_project(record)
-            record_inserted = True
-
             return ProjectProvisionResult(
                 project=saved,
                 created_directory=False,
@@ -494,7 +584,9 @@ class ProjectProvisioner:
                 context_path=context_path if created_context_file else None,
                 dest_dir=None,
             )
-            if isinstance(exc, ProjectProvisionError):
+            if isinstance(
+                exc, (ProjectProvisionError, ProjectConflictError, ProvisioningValidationError)
+            ):
                 raise
             raise ProjectProvisionError(
                 f"Failed to register project {validated_slug!r}: {exc}"
@@ -544,16 +636,17 @@ class ProjectProvisioner:
             summary_markdown = ""
 
         if state_db_exists:
-            counts, recent_runs, attention_runs = _read_project_runs_readonly(
+            counts, recent_runs, attention_runs, state_db_error = _read_project_runs_readonly(
                 db_path, recent_limit=recent_limit
             )
         else:
-            counts, recent_runs, attention_runs = ProjectRunCounts(), [], []
+            counts, recent_runs, attention_runs, state_db_error = ProjectRunCounts(), [], [], None
 
         return ProjectStatusDigest(
             project=project,
             root_exists=root_exists,
             state_db_exists=state_db_exists,
+            state_db_error=state_db_error,
             summary_markdown=summary_markdown,
             counts=counts,
             recent_runs=recent_runs,
@@ -628,6 +721,7 @@ class ProjectProvisioner:
         state_dir: Path | None,
         context_path: Path | None,
         dest_dir: Path | None,
+        owned_entries: Sequence[Path] = (),
     ) -> None:
         if project_id is not None:
             with suppress(Exception):
@@ -639,3 +733,10 @@ class ProjectProvisioner:
                 context_path.unlink(missing_ok=True)
         if dest_dir is not None and dest_dir.exists():
             shutil.rmtree(dest_dir, ignore_errors=True)
+        else:
+            for entry in owned_entries:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                elif entry.exists() or entry.is_symlink():
+                    with suppress(OSError):
+                        entry.unlink(missing_ok=True)

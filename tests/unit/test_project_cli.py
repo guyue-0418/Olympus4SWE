@@ -184,6 +184,39 @@ def test_project_cli_end_to_end_create_list_status_archive_and_context(
     assert read_proj_ctx.exit_code == 0, read_proj_ctx.output
     assert "Core API service" in json.loads(read_proj_ctx.stdout)["content"]
 
+    explicit_proj_ctx = runner.invoke(
+        app,
+        [
+            "project",
+            "context",
+            "project:solaris-api",
+            "--append",
+            "Explicit project scope note",
+            "--home",
+            str(home),
+            "--json",
+        ],
+    )
+    assert explicit_proj_ctx.exit_code == 0, explicit_proj_ctx.output
+    assert "Explicit project scope note" in json.loads(explicit_proj_ctx.stdout)["content"]
+
+    # Reserved slugs 'profile' and 'handoff' cannot be used as project slugs
+    reserved_create = runner.invoke(
+        app,
+        [
+            "project",
+            "create",
+            "Profile",
+            "--slug",
+            "profile",
+            "--parent-dir",
+            str(allowed),
+            "--home",
+            str(home),
+        ],
+    )
+    assert reserved_create.exit_code == 1
+
     # Both --set and --append rejected
     conflict_ctx = runner.invoke(
         app,
