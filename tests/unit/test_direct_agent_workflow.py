@@ -26,12 +26,12 @@ from olympus.harness.opencode import (
 from olympus.harness.pi import _PiTurn, _prepare_gateway_config
 from olympus.providers.base import MockLLMProvider
 from olympus.session.contracts import SessionStatus
-from olympus.session.runner import SessionConfig, SessionRunner
-from olympus.session.zeus import (
-    ZeusToolkit,
+from olympus.session.hermes import (
+    HermesToolkit,
     load_workflow_catalog,
     summarize_workflow_catalog,
 )
+from olympus.session.runner import SessionConfig, SessionRunner
 
 
 def _init_git_repo(repo_root: Path) -> None:
@@ -102,7 +102,7 @@ class _RecordingDirectDriver:
         )
 
 
-def test_direct_agent_manifest_loads_and_sorts_last_in_zeus_catalog() -> None:
+def test_direct_agent_manifest_loads_and_sorts_last_in_hermes_catalog() -> None:
     assert "direct_agent" in list_builtin_workflows()
     definition = load_workflow("direct_agent")
     assert definition.name == "direct_agent"
@@ -205,8 +205,8 @@ def test_direct_agent_worktree_multiturn_native_and_fallback_recap(tmp_path: Pat
         assert "Previous turns in this session:" not in req3.user_prompt
         assert req3.user_prompt == "Check that v2 is written"
 
-        # Zeus receipt helper surfaces direct_agent's assistant_reply & workspace_path cleanly.
-        toolkit = ZeusToolkit(
+        # Hermes receipt helper surfaces direct_agent's assistant_reply & workspace_path cleanly.
+        toolkit = HermesToolkit(
             store=runner.store,
             workspace_root=repo,
             catalog=load_workflow_catalog(),

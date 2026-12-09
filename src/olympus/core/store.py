@@ -19,15 +19,15 @@ from olympus.core.contracts import (
     BudgetPolicy,
     DesignSpec,
     GoalSpec,
+    HermesDispatchedRun,
+    HermesMessage,
+    HermesThread,
     RunEvent,
     RunMode,
     RunStatus,
     TaskNode,
     TaskPlan,
     TaskStatus,
-    ZeusDispatchedRun,
-    ZeusMessage,
-    ZeusThread,
     new_id,
     utc_now,
 )
@@ -135,7 +135,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS zeus_threads (
+CREATE TABLE IF NOT EXISTS hermes_threads (
     thread_id TEXT PRIMARY KEY,
     workspace_id TEXT,
     workspace_root TEXT,
@@ -148,12 +148,12 @@ CREATE TABLE IF NOT EXISTS zeus_threads (
     updated_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_zeus_threads_workspace
-ON zeus_threads (workspace_id, workspace_root);
+CREATE INDEX IF NOT EXISTS idx_hermes_threads_workspace
+ON hermes_threads (workspace_id, workspace_root);
 
-CREATE TABLE IF NOT EXISTS zeus_messages (
+CREATE TABLE IF NOT EXISTS hermes_messages (
     message_id TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL REFERENCES zeus_threads (thread_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL REFERENCES hermes_threads (thread_id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     role TEXT NOT NULL,
     content TEXT NOT NULL,
@@ -164,8 +164,8 @@ CREATE TABLE IF NOT EXISTS zeus_messages (
     UNIQUE (thread_id, seq)
 );
 
-CREATE INDEX IF NOT EXISTS idx_zeus_messages_thread
-ON zeus_messages (thread_id, seq);
+CREATE INDEX IF NOT EXISTS idx_hermes_messages_thread
+ON hermes_messages (thread_id, seq);
 """
 
 
@@ -188,16 +188,43 @@ class RunStore:
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
+            self._migrate_legacy_zeus_tables(conn)
             conn.executescript(_SCHEMA_SQL)
             self._migrate_runs_columns(conn)
-            self._migrate_zeus_threads_columns(conn)
+            self._migrate_hermes_threads_columns(conn)
         finally:
             conn.close()
 
-    def _migrate_zeus_threads_columns(self, conn: sqlite3.Connection) -> None:
+    @staticmethod
+    def _migrate_legacy_zeus_tables(conn: sqlite3.Connection) -> None:
+        """Idempotently rename legacy per-project zeus_* tables to hermes_*."""
+        tables = {
+            str(row["name"])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        needs_threads = "zeus_threads" in tables and "hermes_threads" not in tables
+        needs_messages = "zeus_messages" in tables and "hermes_messages" not in tables
+        if not (needs_threads or needs_messages):
+            return
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            conn.execute("DROP INDEX IF EXISTS idx_zeus_threads_workspace")
+            conn.execute("DROP INDEX IF EXISTS idx_zeus_messages_thread")
+            if needs_threads:
+                conn.execute("ALTER TABLE zeus_threads RENAME TO hermes_threads")
+            if needs_messages:
+                conn.execute("ALTER TABLE zeus_messages RENAME TO hermes_messages")
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+    def _migrate_hermes_threads_columns(self, conn: sqlite3.Connection) -> None:
         existing = {
             str(row["name"])
-            for row in conn.execute("PRAGMA table_info(zeus_threads)").fetchall()
+            for row in conn.execute("PRAGMA table_info(hermes_threads)").fetchall()
         }
         additions: dict[str, str] = {
             "generation": "generation INTEGER NOT NULL DEFAULT 0",
@@ -206,7 +233,7 @@ class RunStore:
         for column, ddl in additions.items():
             if column in existing:
                 continue
-            conn.execute(f"ALTER TABLE zeus_threads ADD COLUMN {ddl}")
+            conn.execute(f"ALTER TABLE hermes_threads ADD COLUMN {ddl}")
 
     def _migrate_runs_columns(self, conn: sqlite3.Connection) -> None:
         """Idempotently add columns introduced after the initial schema shipped."""
@@ -599,7 +626,7 @@ class RunStore:
         task_type: str = "feature",
         base_ref: str | None = None,
         scope_paths: Sequence[str] | None = None,
-        zeus_turn_fence: tuple[str, int, int] | None = None,
+        hermes_turn_fence: tuple[str, int, int] | None = None,
     ) -> str:
         rid = run_id or new_id("run")
         policy = budget_policy or BudgetPolicy()
@@ -614,13 +641,13 @@ class RunStore:
         cleaned_scope = [str(item) for item in (scope_paths or [])]
         scope_json = json.dumps(cleaned_scope, ensure_ascii=False) if cleaned_scope else None
         with self._tx() as conn:
-            if zeus_turn_fence is not None:
-                z_tid, z_gen, z_seq = zeus_turn_fence
-                self._assert_zeus_turn_fresh_in_tx(
+            if hermes_turn_fence is not None:
+                h_tid, h_gen, h_seq = hermes_turn_fence
+                self._assert_hermes_turn_fresh_in_tx(
                     conn,
-                    z_tid,
-                    expected_generation=z_gen,
-                    expected_prev_seq=z_seq,
+                    h_tid,
+                    expected_generation=h_gen,
+                    expected_prev_seq=h_seq,
                 )
             conn.execute(
                 """
@@ -1690,10 +1717,10 @@ class RunStore:
         finally:
             conn.close()
 
-    # ------------------------------------------------------------------ Zeus threads
+    # ------------------------------------------------------------------ Hermes threads
 
     @classmethod
-    def _zeus_scope_key(
+    def _hermes_scope_key(
         cls,
         *,
         workspace_id: str | None = None,
@@ -1712,8 +1739,8 @@ class RunStore:
         return "global", None, None
 
     @staticmethod
-    def _zeus_thread_from_row(row: sqlite3.Row) -> ZeusThread:
-        return ZeusThread(
+    def _hermes_thread_from_row(row: sqlite3.Row) -> HermesThread:
+        return HermesThread(
             thread_id=str(row["thread_id"]),
             workspace_id=row["workspace_id"],
             workspace_root=row["workspace_root"],
@@ -1726,17 +1753,17 @@ class RunStore:
         )
 
     @staticmethod
-    def _zeus_message_from_row(row: sqlite3.Row) -> ZeusMessage:
+    def _hermes_message_from_row(row: sqlite3.Row) -> HermesMessage:
         raw_runs = json.loads(row["dispatched_runs_json"] or "[]")
         raw_trace = json.loads(row["tool_trace_json"] or "[]")
         raw_usage = json.loads(row["token_usage_json"] or "{}")
-        return ZeusMessage(
+        return HermesMessage(
             message_id=str(row["message_id"]),
             thread_id=str(row["thread_id"]),
             seq=int(row["seq"]),
             role=cast(Literal["user", "assistant"], row["role"]),
             content=str(row["content"]),
-            dispatched_runs=[ZeusDispatchedRun.model_validate(item) for item in raw_runs],
+            dispatched_runs=[HermesDispatchedRun.model_validate(item) for item in raw_runs],
             tool_trace=list(raw_trace) if isinstance(raw_trace, list) else [],
             token_usage={
                 str(k): int(v)
@@ -1745,33 +1772,33 @@ class RunStore:
             created_at=row["created_at"],
         )
 
-    def get_or_create_zeus_thread(
+    def get_or_create_hermes_thread(
         self,
         *,
         workspace_id: str | None = None,
         workspace_root: Path | str | None = None,
         title: str | None = None,
-    ) -> ZeusThread:
-        """Return the pinned Zeus conversation for a workspace scope, creating it idempotently."""
-        scope_key, cleaned_id, canonical_root = self._zeus_scope_key(
+    ) -> HermesThread:
+        """Return the pinned Hermes conversation for a workspace scope, creating it idempotently."""
+        scope_key, cleaned_id, canonical_root = self._hermes_scope_key(
             workspace_id=workspace_id,
             workspace_root=workspace_root,
         )
         default_title = title.strip() if isinstance(title, str) and title.strip() else ""
         if not default_title:
             if canonical_root:
-                default_title = f"[Zeus] {Path(canonical_root).name}"
+                default_title = f"[Hermes] {Path(canonical_root).name}"
             elif cleaned_id:
-                default_title = f"[Zeus] {cleaned_id}"
+                default_title = f"[Hermes] {cleaned_id}"
             else:
-                default_title = "[Zeus] Global"
+                default_title = "[Hermes] Global"
         now = utc_now().isoformat()
         with self._tx() as conn:
             row = conn.execute(
                 """
-                SELECT t.*, (SELECT COUNT(*) FROM zeus_messages m WHERE m.thread_id = t.thread_id)
+                SELECT t.*, (SELECT COUNT(*) FROM hermes_messages m WHERE m.thread_id = t.thread_id)
                        AS message_count
-                FROM zeus_threads AS t
+                FROM hermes_threads AS t
                 WHERE t.scope_key = ?
                 """,
                 (scope_key,),
@@ -1780,7 +1807,7 @@ class RunStore:
                 if canonical_root and not row["workspace_root"]:
                     conn.execute(
                         """
-                        UPDATE zeus_threads
+                        UPDATE hermes_threads
                         SET workspace_root = ?, updated_at = ?
                         WHERE thread_id = ?
                         """,
@@ -1789,19 +1816,19 @@ class RunStore:
                     row = conn.execute(
                         """
                         SELECT t.*,
-                               (SELECT COUNT(*) FROM zeus_messages m
+                               (SELECT COUNT(*) FROM hermes_messages m
                                 WHERE m.thread_id = t.thread_id) AS message_count
-                        FROM zeus_threads AS t
+                        FROM hermes_threads AS t
                         WHERE t.thread_id = ?
                         """,
                         (row["thread_id"],),
                     ).fetchone()
-                return self._zeus_thread_from_row(row)
+                return self._hermes_thread_from_row(row)
 
-            thread_id = new_id("zeus")
+            thread_id = new_id("hermes")
             conn.execute(
                 """
-                INSERT INTO zeus_threads (
+                INSERT INTO hermes_threads (
                     thread_id, workspace_id, workspace_root, scope_key,
                     title, pinned, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
@@ -1811,35 +1838,35 @@ class RunStore:
             created = conn.execute(
                 """
                 SELECT t.*, 0 AS message_count
-                FROM zeus_threads AS t
+                FROM hermes_threads AS t
                 WHERE t.thread_id = ?
                 """,
                 (thread_id,),
             ).fetchone()
-            return self._zeus_thread_from_row(created)
+            return self._hermes_thread_from_row(created)
 
-    def get_zeus_thread(self, thread_id: str) -> ZeusThread | None:
+    def get_hermes_thread(self, thread_id: str) -> HermesThread | None:
         conn = self._connect()
         try:
             row = conn.execute(
                 """
-                SELECT t.*, (SELECT COUNT(*) FROM zeus_messages m WHERE m.thread_id = t.thread_id)
+                SELECT t.*, (SELECT COUNT(*) FROM hermes_messages m WHERE m.thread_id = t.thread_id)
                        AS message_count
-                FROM zeus_threads AS t
+                FROM hermes_threads AS t
                 WHERE t.thread_id = ?
                 """,
                 (thread_id,),
             ).fetchone()
-            return self._zeus_thread_from_row(row) if row is not None else None
+            return self._hermes_thread_from_row(row) if row is not None else None
         finally:
             conn.close()
 
-    def list_zeus_threads(
+    def list_hermes_threads(
         self,
         *,
         workspace_id: str | None = None,
         limit: int = 50,
-    ) -> list[ZeusThread]:
+    ) -> list[HermesThread]:
         clauses: list[str] = []
         params: list[Any] = []
         if workspace_id is not None:
@@ -1851,19 +1878,19 @@ class RunStore:
         try:
             rows = conn.execute(
                 f"""
-                SELECT t.*, (SELECT COUNT(*) FROM zeus_messages m WHERE m.thread_id = t.thread_id)
+                SELECT t.*, (SELECT COUNT(*) FROM hermes_messages m WHERE m.thread_id = t.thread_id)
                        AS message_count
-                FROM zeus_threads AS t
+                FROM hermes_threads AS t
                 {where}ORDER BY t.pinned DESC, t.updated_at DESC, t.rowid DESC
                 LIMIT ?
                 """,
                 tuple(params),
             ).fetchall()
-            return [self._zeus_thread_from_row(row) for row in rows]
+            return [self._hermes_thread_from_row(row) for row in rows]
         finally:
             conn.close()
 
-    def _assert_zeus_turn_fresh_in_tx(
+    def _assert_hermes_turn_fresh_in_tx(
         self,
         conn: sqlite3.Connection,
         thread_id: str,
@@ -1872,39 +1899,39 @@ class RunStore:
         expected_prev_seq: int,
     ) -> None:
         thread_row = conn.execute(
-            "SELECT generation FROM zeus_threads WHERE thread_id = ?",
+            "SELECT generation FROM hermes_threads WHERE thread_id = ?",
             (thread_id,),
         ).fetchone()
         if thread_row is None:
-            raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+            raise NotFoundError(f"Hermes thread '{thread_id}' not found")
         current_gen = int(thread_row["generation"])
         if current_gen != expected_generation:
             raise ConcurrencyConflictError(
-                f"Zeus thread '{thread_id}' generation changed "
+                f"Hermes thread '{thread_id}' generation changed "
                 f"(expected {expected_generation}, actual {current_gen})"
             )
         row = conn.execute(
-            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM zeus_messages WHERE thread_id = ?",
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM hermes_messages WHERE thread_id = ?",
             (thread_id,),
         ).fetchone()
         current_max_seq = int(row["max_seq"])
         if current_max_seq != expected_prev_seq:
             raise ConcurrencyConflictError(
-                f"Zeus thread '{thread_id}' advanced concurrently "
+                f"Hermes thread '{thread_id}' advanced concurrently "
                 f"(expected seq {expected_prev_seq}, actual {current_max_seq})"
             )
 
-    def assert_zeus_turn_fresh(
+    def assert_hermes_turn_fresh(
         self,
         thread_id: str,
         *,
         expected_generation: int,
         expected_prev_seq: int,
     ) -> None:
-        """Verify that a Zeus thread has not reset or advanced before side-effecting dispatch."""
+        """Verify that a Hermes thread has not reset or advanced before side-effecting dispatch."""
         conn = self._connect()
         try:
-            self._assert_zeus_turn_fresh_in_tx(
+            self._assert_hermes_turn_fresh_in_tx(
                 conn,
                 thread_id,
                 expected_generation=expected_generation,
@@ -1913,20 +1940,20 @@ class RunStore:
         finally:
             conn.close()
 
-    def append_zeus_message(
+    def append_hermes_message(
         self,
         thread_id: str,
         *,
         role: Literal["user", "assistant"],
         content: str,
-        dispatched_runs: Sequence[ZeusDispatchedRun] = (),
+        dispatched_runs: Sequence[HermesDispatchedRun] = (),
         tool_trace: Sequence[Mapping[str, Any]] = (),
         token_usage: Mapping[str, int] | None = None,
         expected_generation: int | None = None,
         expected_prev_seq: int | None = None,
-    ) -> ZeusMessage:
+    ) -> HermesMessage:
         now = utc_now().isoformat()
-        message_id = new_id("zmsg")
+        message_id = new_id("hmsg")
         runs_json = json.dumps(
             [item.model_dump(mode="json") for item in dispatched_runs],
             ensure_ascii=False,
@@ -1938,31 +1965,31 @@ class RunStore:
         )
         with self._tx() as conn:
             thread_row = conn.execute(
-                "SELECT generation FROM zeus_threads WHERE thread_id = ?",
+                "SELECT generation FROM hermes_threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             if thread_row is None:
-                raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+                raise NotFoundError(f"Hermes thread '{thread_id}' not found")
             current_gen = int(thread_row["generation"])
             if expected_generation is not None and current_gen != expected_generation:
                 raise ConcurrencyConflictError(
-                    f"Zeus thread '{thread_id}' generation changed "
+                    f"Hermes thread '{thread_id}' generation changed "
                     f"(expected {expected_generation}, actual {current_gen})"
                 )
             row = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM zeus_messages WHERE thread_id = ?",
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM hermes_messages WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             current_max_seq = int(row["max_seq"])
             if expected_prev_seq is not None and current_max_seq != expected_prev_seq:
                 raise ConcurrencyConflictError(
-                    f"Zeus thread '{thread_id}' advanced concurrently "
+                    f"Hermes thread '{thread_id}' advanced concurrently "
                     f"(expected seq {expected_prev_seq}, actual {current_max_seq})"
                 )
             next_seq = current_max_seq + 1
             conn.execute(
                 """
-                INSERT INTO zeus_messages (
+                INSERT INTO hermes_messages (
                     message_id, thread_id, seq, role, content,
                     dispatched_runs_json, tool_trace_json, token_usage_json, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1980,22 +2007,22 @@ class RunStore:
                 ),
             )
             conn.execute(
-                "UPDATE zeus_threads SET updated_at = ? WHERE thread_id = ?",
+                "UPDATE hermes_threads SET updated_at = ? WHERE thread_id = ?",
                 (now, thread_id),
             )
             created = conn.execute(
-                "SELECT * FROM zeus_messages WHERE message_id = ?",
+                "SELECT * FROM hermes_messages WHERE message_id = ?",
                 (message_id,),
             ).fetchone()
-            return self._zeus_message_from_row(created)
+            return self._hermes_message_from_row(created)
 
-    def list_zeus_messages(
+    def list_hermes_messages(
         self,
         thread_id: str,
         *,
         after_seq: int = 0,
         limit: int | None = None,
-    ) -> list[ZeusMessage]:
+    ) -> list[HermesMessage]:
         params: list[Any] = [thread_id, after_seq]
         limit_sql = ""
         if limit is not None:
@@ -2005,22 +2032,22 @@ class RunStore:
         try:
             rows = conn.execute(
                 f"""
-                SELECT * FROM zeus_messages
+                SELECT * FROM hermes_messages
                 WHERE thread_id = ? AND seq > ?
                 ORDER BY seq ASC{limit_sql}
                 """,
                 tuple(params),
             ).fetchall()
-            return [self._zeus_message_from_row(row) for row in rows]
+            return [self._hermes_message_from_row(row) for row in rows]
         finally:
             conn.close()
 
-    def set_zeus_pending_session_context(
+    def set_hermes_pending_session_context(
         self,
         thread_id: str,
         context: Mapping[str, Any] | None,
     ) -> None:
-        """Persist or clear pending ``session start --workflow auto`` options on a Zeus thread."""
+        """Persist or clear pending ``session start --workflow auto`` options on a Hermes thread."""
         now = utc_now().isoformat()
         encoded = (
             json.dumps(dict(context), ensure_ascii=False, sort_keys=True)
@@ -2029,25 +2056,25 @@ class RunStore:
         )
         with self._tx() as conn:
             exists = conn.execute(
-                "SELECT 1 FROM zeus_threads WHERE thread_id = ?",
+                "SELECT 1 FROM hermes_threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             if exists is None:
-                raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+                raise NotFoundError(f"Hermes thread '{thread_id}' not found")
             conn.execute(
                 """
-                UPDATE zeus_threads
+                UPDATE hermes_threads
                 SET pending_session_context_json = ?, updated_at = ?
                 WHERE thread_id = ?
                 """,
                 (encoded, now, thread_id),
             )
 
-    def get_zeus_pending_session_context(self, thread_id: str) -> dict[str, Any] | None:
+    def get_hermes_pending_session_context(self, thread_id: str) -> dict[str, Any] | None:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT pending_session_context_json FROM zeus_threads WHERE thread_id = ?",
+                "SELECT pending_session_context_json FROM hermes_threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             if row is None or not row["pending_session_context_json"]:
@@ -2057,23 +2084,23 @@ class RunStore:
         finally:
             conn.close()
 
-    def reset_zeus_thread(self, thread_id: str) -> int:
-        """Clear all messages in a Zeus thread, incrementing generation to fence stale turns."""
+    def reset_hermes_thread(self, thread_id: str) -> int:
+        """Clear all messages in a Hermes thread, incrementing generation to fence stale turns."""
         now = utc_now().isoformat()
         with self._tx() as conn:
             exists = conn.execute(
-                "SELECT 1 FROM zeus_threads WHERE thread_id = ?",
+                "SELECT 1 FROM hermes_threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             if exists is None:
-                raise NotFoundError(f"Zeus thread '{thread_id}' not found")
+                raise NotFoundError(f"Hermes thread '{thread_id}' not found")
             cursor = conn.execute(
-                "DELETE FROM zeus_messages WHERE thread_id = ?",
+                "DELETE FROM hermes_messages WHERE thread_id = ?",
                 (thread_id,),
             )
             conn.execute(
                 """
-                UPDATE zeus_threads
+                UPDATE hermes_threads
                 SET generation = generation + 1,
                     pending_session_context_json = NULL,
                     updated_at = ?

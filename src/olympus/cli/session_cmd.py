@@ -38,7 +38,7 @@ WorkflowOpt = Annotated[
     str,
     typer.Option(
         "--workflow",
-        help="Builtin workflow name, YAML path, or 'auto' to route via Zeus.",
+        help="Builtin workflow name, YAML path, or 'auto' to route via Hermes.",
     ),
 ]
 ReplyWorkflowOpt = Annotated[

@@ -2,8 +2,11 @@
 
 Canonical domain terms for Olympus4SWE. Keep definitions behavioral and implementation-free.
 
-- **Oracle**: Tracked end-to-end engineering request issued by Zeus with an explicit `Scope` (`brownfield`, `greenfield`, or `spec_only`) and `Task Type` (`feature`, `fix`, `refactor`, or `blueprint`), progressing across the Pantheon pipeline to verified delivery or a frozen blueprint.
+- **Zeus (Global Chief of Staff)**: Unique top-level, cross-project orchestrator (`olympus zeus`) and approval authority that manages registered projects, durable cross-project profile/handoff context, and multi-project delegations to project-level `Hermes` instances (or an isolated scratch lane) strictly through bounded control-plane tools without reading single-repo source code directly.
+- **Hermes (Project Chief of Staff)**: Per-project, strictly read-only intake and routing agent (`olympus hermes`) scoped to one workspace that inspects repository context, chooses and dispatches the appropriate Pantheon engineering workflow, and tracks run receipts.
+- **Oracle**: Tracked end-to-end engineering request issued under Zeus/Hermes coordination with an explicit `Scope` (`brownfield`, `greenfield`, or `spec_only`) and `Task Type` (`feature`, `fix`, `refactor`, or `blueprint`), progressing across the Pantheon pipeline to verified delivery or a frozen blueprint.
 - **Workspace**: Registered local repository or target directory managed by the console to scope and filter Oracles by project without taking ownership of or deleting files on disk.
+- **Ariadne (Web Workbench)**: Two-layer human-agent collaboration workbench consisting of L1 **Oracle Board** and L2 **Ariadne Cockpit** projected over the SQLite event stream.
 - **Oracle Board**: L1 human-agent collaboration surface organized by who holds the ball (`Awaiting Your Ruling`, `In Flight · Pantheon Active`, `Delivered & Verified`), letting Zeus resolve pending rulings in place and open L2 Ariadne Cockpit tabs on demand.
 - **Pantheon Dock**: Pinned five-seat pipeline footer across the Oracle Board (`Prometheus`, `Athena`, `Hephaestus`, `Momus`, `Argus`) surfacing each god's live state (`idle`, `working`, `waiting_on_human`), active and waiting Oracle counts, and cross-column card highlighting.
 - **GoalSpec**: Frozen, human-approved behavioral contract specifying requirements, constraints, assumptions, out-of-scope boundaries, and acceptance criteria.

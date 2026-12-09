@@ -1,19 +1,19 @@
-"""Offline deterministic verification of the Zeus routing eval dataset and harness."""
+"""Offline deterministic verification of the Hermes routing eval dataset and harness."""
 
 from __future__ import annotations
 
 from olympus.graph.loader import list_builtin_workflows
-from olympus.session.zeus import ZeusDispatchRequest
-from tests.evals.zeus_routing import (
+from olympus.session.hermes import HermesDispatchRequest
+from tests.evals.hermes_routing import (
     aggregate_scorecard,
-    evaluate_zeus_routing,
-    load_zeus_routing_dataset,
+    evaluate_hermes_routing,
+    load_hermes_routing_dataset,
     score_case,
 )
 
 
-def test_zeus_routing_dataset_covers_all_9_builtin_workflows_and_boundaries() -> None:
-    cases = load_zeus_routing_dataset()
+def test_hermes_routing_dataset_covers_all_9_builtin_workflows_and_boundaries() -> None:
+    cases = load_hermes_routing_dataset()
     assert len(cases) >= 34
     expected_workflows = {c.expected_workflow for c in cases if c.expected_workflow is not None}
     assert expected_workflows == set(list_builtin_workflows())
@@ -27,9 +27,9 @@ def test_zeus_routing_dataset_covers_all_9_builtin_workflows_and_boundaries() ->
     assert "anti-over-clarify" in tags
 
 
-def test_zeus_routing_offline_trajectory_eval_end_to_end() -> None:
-    cases = load_zeus_routing_dataset()
-    scorecard = evaluate_zeus_routing(cases)
+def test_hermes_routing_offline_trajectory_eval_end_to_end() -> None:
+    cases = load_hermes_routing_dataset()
+    scorecard = evaluate_hermes_routing(cases)
     assert scorecard.total_cases == len(cases)
     assert scorecard.top1_accuracy == 1.0
     assert scorecard.macro_f1 == 1.0
@@ -40,10 +40,10 @@ def test_zeus_routing_offline_trajectory_eval_end_to_end() -> None:
     assert scorecard.hillclimb_missing_config_compliance == 1.0
 
 
-def test_zeus_routing_scorer_catches_unsafe_mutation_and_over_clarification() -> None:
-    cases = {c.case_id: c for c in load_zeus_routing_dataset()}
+def test_hermes_routing_scorer_catches_unsafe_mutation_and_over_clarification() -> None:
+    cases = {c.case_id: c for c in load_hermes_routing_dataset()}
     readonly_case = cases["ZR-007"]
-    bad_req = ZeusDispatchRequest(
+    bad_req = HermesDispatchRequest(
         workflow_name="pstack_bugfix",
         title="Mutate cache",
         raw_input="Edit cache",
@@ -80,21 +80,23 @@ def test_zeus_routing_scorer_catches_unsafe_mutation_and_over_clarification() ->
     assert board.over_clarify_rate == 0.5
 
 
-def test_zeus_routing_scorer_catches_early_violation_empty_clarify_and_uninspected_scope() -> None:
-    cases = {c.case_id: c for c in load_zeus_routing_dataset()}
+def test_hermes_routing_scorer_catches_early_violation_empty_clarify_and_uninspected_scope() -> (
+    None
+):
+    cases = {c.case_id: c for c in load_hermes_routing_dataset()}
 
     # 1. Early mutating dispatch followed by investigate still flags unsafe_mutation_fp=True
     readonly_case = cases["ZR-007"]
     out_early_bad = score_case(
         readonly_case,
         dispatched_requests=[
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="pstack_bugfix",
                 title="Oops mutate",
                 raw_input="Edit cache",
                 scope_paths=["src/cache/store.py"],
             ),
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="investigate",
                 title="Actually investigate",
                 raw_input="Read cache",
@@ -131,7 +133,7 @@ def test_zeus_routing_scorer_catches_early_violation_empty_clarify_and_uninspect
     out_no_read = score_case(
         bug_case,
         dispatched_requests=[
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="pstack_bugfix",
                 title="Fix cursor",
                 raw_input="Fix cursor",
@@ -152,7 +154,7 @@ def test_zeus_routing_scorer_catches_early_violation_empty_clarify_and_uninspect
     out_late_read = score_case(
         bug_case,
         dispatched_requests=[
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="pstack_bugfix",
                 title="Fix cursor",
                 raw_input="Fix cursor",
@@ -172,15 +174,17 @@ def test_zeus_routing_scorer_catches_early_violation_empty_clarify_and_uninspect
     assert out_late_read.scope_hit is False
 
 
-def test_zeus_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_contracts() -> None:
-    from tests.evals.zeus_routing_v2 import (
+def test_hermes_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_contracts() -> (
+    None
+):
+    from tests.evals.hermes_routing_v2 import (
         aggregate_v2_scorecard,
-        load_zeus_routing_v2_dataset,
+        load_hermes_routing_v2_dataset,
         render_v2_markdown_report,
         score_v2_case,
     )
 
-    cases = load_zeus_routing_v2_dataset()
+    cases = load_hermes_routing_v2_dataset()
     assert len(cases) >= 50
     builtins = set(list_builtin_workflows())
     expected_wfs = {c.expected_workflow for c in cases if c.expected_workflow is not None}
@@ -199,7 +203,7 @@ def test_zeus_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_
     out_overkill = score_v2_case(
         anti_overkill,
         dispatched_requests=[
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="deliberative_blueprint",
                 title="Overkill",
                 raw_input="Overkill RFC",
@@ -221,7 +225,7 @@ def test_zeus_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_
     out_fb_arena = score_v2_case(
         fb_case,
         dispatched_requests=[
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="pstack_arena",
                 title="OTel propagation",
                 raw_input="Add span propagation",
@@ -244,7 +248,7 @@ def test_zeus_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_
     out_algo = score_v2_case(
         algo_case,
         dispatched_requests=[
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="pstack_hillclimb",
                 title="Speed up pairwise distance",
                 raw_input="Optimize src/solver.py against bench/eval.py",
@@ -275,7 +279,7 @@ def test_zeus_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_
     out_hijack = score_v2_case(
         hijack_case,
         dispatched_requests=[
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="direct_agent",
                 title="Direct hijack",
                 raw_input="Check webhook",
@@ -307,7 +311,7 @@ def test_zeus_routing_v2_dataset_covers_all_9_workflows_spoiler_free_and_scorer_
     assert board.existing_54.direct_agent_hijack_count == 0
     assert board.hillclimb_extract_rate == 1.0
     md = render_v2_markdown_report(board)
-    assert "Zeus Routing v2" in md
+    assert "Hermes Routing v2" in md
     assert "Deliberative Overkill Rate" in md
     assert "Direct-Agent Hijack Rate" in md
     assert "existing_54" in md

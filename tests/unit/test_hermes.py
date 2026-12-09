@@ -1,4 +1,4 @@
-"""Behavioral tests for Zeus workspace-scoped CoS master router (Issue #228)."""
+"""Behavioral tests for Hermes workspace-scoped CoS master router (Issue #228)."""
 
 from __future__ import annotations
 
@@ -13,12 +13,12 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from olympus.cli.app import app as root_cli_app
+from olympus.cli.hermes_cmd import hermes_app
 from olympus.cli.session_cmd import session_app
-from olympus.cli.zeus_cmd import zeus_app
 from olympus.core.contracts import (
+    HermesDispatchedRun,
     RunMode,
     RunStatus,
-    ZeusDispatchedRun,
 )
 from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
 from olympus.graph.loader import load_workflow
@@ -31,15 +31,15 @@ from olympus.providers.base import (
     UsageStats,
 )
 from olympus.session.contracts import PauseKind, SessionStatus, StepMode
-from olympus.session.runner import SessionConfig, SessionRunner
-from olympus.session.zeus import (
-    ZeusConfig,
-    ZeusDispatchRequest,
-    ZeusService,
-    ZeusToolkit,
+from olympus.session.hermes import (
+    HermesConfig,
+    HermesDispatchRequest,
+    HermesService,
+    HermesToolkit,
     load_workflow_catalog,
     summarize_workflow_catalog,
 )
+from olympus.session.runner import SessionConfig, SessionRunner
 from olympus.web.schemas import CreateRunRequest
 from olympus.web.server import AriadneApp, create_fastapi_app
 from olympus.web.supervisor import RunSupervisor
@@ -51,7 +51,7 @@ class ScriptedProvider(LLMProvider):
     def __init__(self, responses: Sequence[LLMResponse]) -> None:
         self._responses = list(responses)
         self.calls: list[dict[str, Any]] = []
-        self.model_name = "scripted-zeus-test"
+        self.model_name = "scripted-hermes-test"
 
     def complete(
         self,
@@ -84,25 +84,25 @@ def _sample_workspace(tmp_path: Path) -> Path:
     return ws
 
 
-def test_zeus_store_workspace_scoped_threads_and_messages(tmp_path: Path) -> None:
+def test_hermes_store_workspace_scoped_threads_and_messages(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "olympus.db")
     ws_a = tmp_path / "ws_a"
     ws_b = tmp_path / "ws_b"
     ws_a.mkdir()
     ws_b.mkdir()
 
-    t1 = store.get_or_create_zeus_thread(workspace_id="ws-1", workspace_root=ws_a)
-    t1_again = store.get_or_create_zeus_thread(workspace_id="ws-1", workspace_root=ws_a)
-    t2 = store.get_or_create_zeus_thread(workspace_id="ws-2", workspace_root=ws_b)
-    t_root = store.get_or_create_zeus_thread(workspace_root=ws_a)
-    t_global = store.get_or_create_zeus_thread()
+    t1 = store.get_or_create_hermes_thread(workspace_id="ws-1", workspace_root=ws_a)
+    t1_again = store.get_or_create_hermes_thread(workspace_id="ws-1", workspace_root=ws_a)
+    t2 = store.get_or_create_hermes_thread(workspace_id="ws-2", workspace_root=ws_b)
+    t_root = store.get_or_create_hermes_thread(workspace_root=ws_a)
+    t_global = store.get_or_create_hermes_thread()
 
     assert t1.thread_id == t1_again.thread_id
     assert t1.pinned is True
     assert len({t1.thread_id, t2.thread_id, t_root.thread_id, t_global.thread_id}) == 4
 
-    m1 = store.append_zeus_message(t1.thread_id, role="user", content="fix login")
-    card = ZeusDispatchedRun(
+    m1 = store.append_hermes_message(t1.thread_id, role="user", content="fix login")
+    card = HermesDispatchedRun(
         run_id="run-123",
         title="Fix login",
         workflow_name="pstack_bugfix",
@@ -112,7 +112,7 @@ def test_zeus_store_workspace_scoped_threads_and_messages(tmp_path: Path) -> Non
         scope_paths=["src/auth/login.py"],
         rationale="unknown-cause bug",
     )
-    m2 = store.append_zeus_message(
+    m2 = store.append_hermes_message(
         t1.thread_id,
         role="assistant",
         content="Dispatched pstack_bugfix.",
@@ -123,24 +123,24 @@ def test_zeus_store_workspace_scoped_threads_and_messages(tmp_path: Path) -> Non
 
     assert m1.seq == 1
     assert m2.seq == 2
-    loaded = store.list_zeus_messages(t1.thread_id)
+    loaded = store.list_hermes_messages(t1.thread_id)
     assert [m.seq for m in loaded] == [1, 2]
     assert loaded[1].dispatched_runs == [card]
     assert loaded[1].token_usage == {"input_tokens": 120, "output_tokens": 45}
 
-    threads = store.list_zeus_threads(workspace_id="ws-1")
+    threads = store.list_hermes_threads(workspace_id="ws-1")
     assert len(threads) == 1
     assert threads[0].message_count == 2
 
-    deleted = store.reset_zeus_thread(t1.thread_id)
+    deleted = store.reset_hermes_thread(t1.thread_id)
     assert deleted == 2
-    assert store.list_zeus_messages(t1.thread_id) == []
-    assert store.get_zeus_thread(t1.thread_id) is not None
+    assert store.list_hermes_messages(t1.thread_id) == []
+    assert store.get_hermes_thread(t1.thread_id) is not None
 
     with pytest.raises(NotFoundError):
-        store.append_zeus_message("zeus-missing", role="user", content="hi")
+        store.append_hermes_message("hermes-missing", role="user", content="hi")
     with pytest.raises(NotFoundError):
-        store.reset_zeus_thread("zeus-missing")
+        store.reset_hermes_thread("hermes-missing")
 
 
 def test_investigate_manifest_is_read_only_and_catalog_exposes_all_10_workflows() -> None:
@@ -186,16 +186,16 @@ def test_investigate_manifest_is_read_only_and_catalog_exposes_all_10_workflows(
         assert entry["routing_cue"], f"Missing routing_cue on {entry['name']}"
 
 
-def test_zeus_toolkit_is_strictly_read_only_and_blocks_write_or_shell_tools(
+def test_hermes_toolkit_is_strictly_read_only_and_blocks_write_or_shell_tools(
     tmp_path: Path,
 ) -> None:
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
-    dispatched: list[ZeusDispatchRequest] = []
+    dispatched: list[HermesDispatchRequest] = []
 
-    def _dispatch(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
+    def _dispatch(req: HermesDispatchRequest) -> HermesDispatchedRun:
         dispatched.append(req)
-        return ZeusDispatchedRun(
+        return HermesDispatchedRun(
             run_id="run-1",
             title=req.title,
             workflow_name=req.workflow_name,
@@ -203,7 +203,7 @@ def test_zeus_toolkit_is_strictly_read_only_and_blocks_write_or_shell_tools(
             dispatch_mode=req.dispatch_mode,
         )
 
-    toolkit = ZeusToolkit(
+    toolkit = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
         run_dispatcher=_dispatch,
@@ -241,14 +241,14 @@ def test_zeus_toolkit_is_strictly_read_only_and_blocks_write_or_shell_tools(
     assert allowed_out is False
 
 
-def test_zeus_dispatch_run_deterministic_guards(tmp_path: Path) -> None:
+def test_hermes_dispatch_run_deterministic_guards(tmp_path: Path) -> None:
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
-    captured: list[ZeusDispatchRequest] = []
+    captured: list[HermesDispatchRequest] = []
 
-    def _dispatch(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
+    def _dispatch(req: HermesDispatchRequest) -> HermesDispatchedRun:
         captured.append(req)
-        return ZeusDispatchedRun(
+        return HermesDispatchedRun(
             run_id=f"run-{len(captured)}",
             title=req.title,
             workflow_name=req.workflow_name,
@@ -257,7 +257,7 @@ def test_zeus_dispatch_run_deterministic_guards(tmp_path: Path) -> None:
             scope_paths=list(req.scope_paths),
         )
 
-    toolkit = ZeusToolkit(
+    toolkit = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
         run_dispatcher=_dispatch,
@@ -341,7 +341,7 @@ def test_zeus_dispatch_run_deterministic_guards(tmp_path: Path) -> None:
     assert captured[0].hillclimb_config is not None
 
 
-def test_zeus_service_inspects_repo_dispatches_and_reads_receipts(tmp_path: Path) -> None:
+def test_hermes_service_inspects_repo_dispatches_and_reads_receipts(tmp_path: Path) -> None:
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
     existing_run = store.create_run(
@@ -391,10 +391,10 @@ def test_zeus_service_inspects_repo_dispatches_and_reads_receipts(tmp_path: Path
         ]
     )
 
-    service = ZeusService(
+    service = HermesService(
         store=store,
         provider=provider,
-        config=ZeusConfig(workspace_root=ws),
+        config=HermesConfig(workspace_root=ws),
     )
     turn, requests = service.send_message("登录接口偶发异常，请先复现再修复")
 
@@ -411,15 +411,15 @@ def test_zeus_service_inspects_repo_dispatches_and_reads_receipts(tmp_path: Path
     assert msgs[1].dispatched_runs[0].run_id == turn.dispatched_runs[0].run_id
     assert any(item["tool"] == "get_run_receipt" and item["ok"] for item in msgs[1].tool_trace)
 
-    # Dispatched run itself exists in RunStore with zeus metadata
+    # Dispatched run itself exists in RunStore with hermes metadata
     run_events = store.list_events(turn.dispatched_runs[0].run_id)
     assert any(
-        ev.event_type == "graph.input_recorded" and ev.payload.get("dispatched_by") == "zeus"
+        ev.event_type == "graph.input_recorded" and ev.payload.get("dispatched_by") == "hermes"
         for ev in run_events
     )
 
 
-def test_zeus_blocks_malicious_write_tool_call_inside_agent_loop(tmp_path: Path) -> None:
+def test_hermes_blocks_malicious_write_tool_call_inside_agent_loop(tmp_path: Path) -> None:
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
     target = ws / "src" / "auth" / "login.py"
@@ -444,7 +444,7 @@ def test_zeus_blocks_malicious_write_tool_call_inside_agent_loop(tmp_path: Path)
             ),
         ]
     )
-    service = ZeusService(store=store, provider=provider, config=ZeusConfig(workspace_root=ws))
+    service = HermesService(store=store, provider=provider, config=HermesConfig(workspace_root=ws))
     turn, requests = service.send_message("Edit login.py directly")
 
     assert not requests
@@ -458,7 +458,7 @@ def test_session_runner_auto_workflow_clarify_then_dispatch(
     ws = _sample_workspace(tmp_path)
     state_dir = tmp_path / "state"
 
-    # Turn 1: Zeus asks a clarifying question instead of dispatching.
+    # Turn 1: Hermes asks a clarifying question instead of dispatching.
     clarify_provider = ScriptedProvider(
         [
             LLMResponse(
@@ -481,10 +481,10 @@ def test_session_runner_auto_workflow_clarify_then_dispatch(
     assert env1.status == SessionStatus.NEEDS_INPUT
     assert env1.pause_kind == PauseKind.CLARIFY
     assert env1.workflow == "auto"
-    assert env1.run_id.startswith("zeus-")
+    assert env1.run_id.startswith("hermes-")
     assert "investigate" in env1.message
 
-    # Turn 2: user replies to Zeus thread; Zeus dispatches investigate (which runs to completion).
+    # Turn 2: user replies to Hermes thread; Hermes dispatches investigate (runs to completion).
     def _fake_explore(state: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
         del state, params
         return {"route": "done", "evidence_brief": {"summary": "checked"}}
@@ -534,7 +534,7 @@ def test_session_runner_auto_workflow_clarify_then_dispatch(
     assert env2.run_id != env1.run_id
 
 
-def test_cli_zeus_commands_and_session_hillclimb_option(
+def test_cli_hermes_commands_and_session_hillclimb_option(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ws = _sample_workspace(tmp_path)
@@ -566,10 +566,10 @@ def test_cli_zeus_commands_and_session_hillclimb_option(
             ),
         ]
     )
-    monkeypatch.setattr("olympus.cli.zeus_cmd.build_session_provider", lambda **_: scripted)
+    monkeypatch.setattr("olympus.cli.hermes_cmd.build_session_provider", lambda **_: scripted)
 
     res_ask = runner.invoke(
-        zeus_app,
+        hermes_app,
         [
             "ask",
             "给我出一份多租户计费架构蓝图，不写代码",
@@ -587,7 +587,7 @@ def test_cli_zeus_commands_and_session_hillclimb_option(
     assert payload["dispatched_runs"][0]["dispatch_mode"] == "collaborative"
 
     res_threads = runner.invoke(
-        zeus_app,
+        hermes_app,
         ["threads", "--workspace", str(ws), "--state-dir", str(state_dir), "--json"],
     )
     assert res_threads.exit_code == 0
@@ -596,23 +596,24 @@ def test_cli_zeus_commands_and_session_hillclimb_option(
     assert threads[0]["message_count"] == 2
 
     res_history = runner.invoke(
-        zeus_app,
+        hermes_app,
         ["history", "--workspace", str(ws), "--state-dir", str(state_dir)],
     )
     assert res_history.exit_code == 0
     assert "product_blueprint" in res_history.output
 
     res_reset = runner.invoke(
-        zeus_app,
+        hermes_app,
         ["reset", "--workspace", str(ws), "--state-dir", str(state_dir)],
     )
     assert res_reset.exit_code == 0
     assert "cleared 2 messages" in res_reset.output
 
-    # Root CLI mounts `zeus`
+    # Root CLI mounts `hermes`
     ansi_re = re.compile(r"\x1b\[[0-9;]*m")
     res_help = runner.invoke(root_cli_app, ["--help"], env={"NO_COLOR": "1", "COLUMNS": "140"})
     assert res_help.exit_code == 0
+    assert "hermes" in ansi_re.sub("", res_help.output)
     assert "zeus" in ansi_re.sub("", res_help.output)
 
     # Session CLI exposes --hillclimb-config
@@ -712,7 +713,7 @@ def test_web_create_run_request_and_supervisor_pass_hillclimb_config(tmp_path: P
     assert recorded["write_scope"] == ["src/auth/login.py"]
 
 
-def test_zeus_enforces_workspace_isolation_caller_locks_and_scope_paths(
+def test_hermes_enforces_workspace_isolation_caller_locks_and_scope_paths(
     tmp_path: Path,
 ) -> None:
     ws_a = _sample_workspace(tmp_path / "a")
@@ -763,23 +764,23 @@ def test_zeus_enforces_workspace_isolation_caller_locks_and_scope_paths(
     )
 
     # 1. Thread workspace mismatch is rejected before history or dispatch
-    thread_a = store.get_or_create_zeus_thread(workspace_root=ws_a)
-    svc_b = ZeusService(
+    thread_a = store.get_or_create_hermes_thread(workspace_root=ws_a)
+    svc_b = HermesService(
         store=store,
         provider=ScriptedProvider([]),
-        config=ZeusConfig(workspace_root=ws_b),
+        config=HermesConfig(workspace_root=ws_b),
     )
     with pytest.raises(ValueError, match="bound to workspace"):
         svc_b.send_message("continue", thread_id=thread_a.thread_id)
 
     # 2. list_runs (SQL-filtered before LIMIT) and get_run_receipt enforce workspace isolation
-    captured: list[ZeusDispatchRequest] = []
-    toolkit_a = ZeusToolkit(
+    captured: list[HermesDispatchRequest] = []
+    toolkit_a = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
         run_dispatcher=lambda req: (
             captured.append(req)
-            or ZeusDispatchedRun(
+            or HermesDispatchedRun(
                 run_id="r-a",
                 title=req.title,
                 workflow_name=req.workflow_name,
@@ -797,7 +798,7 @@ def test_zeus_enforces_workspace_isolation_caller_locks_and_scope_paths(
     assert latest_ver["summary"]["passed"] is True
     assert latest_ver["summary"]["check_count"] == 2
     denied_b = toolkit_a.execute("get_run_receipt", {"run_id": run_b})
-    assert "outside this Zeus thread's workspace" in denied_b
+    assert "outside this Hermes thread's workspace" in denied_b
 
     # 3. scope_paths preserves leading-dot paths (.github) and blocks traversal/symlinks
     out_dot = json.loads(
@@ -843,10 +844,10 @@ def test_zeus_enforces_workspace_isolation_caller_locks_and_scope_paths(
     )
 
     # 4. Caller-locked spec_only cannot be relaxed by model passing workspace_mode="brownfield"
-    spec_toolkit = ZeusToolkit(
+    spec_toolkit = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
-        run_dispatcher=lambda req: ZeusDispatchedRun(
+        run_dispatcher=lambda req: HermesDispatchedRun(
             run_id="r-spec", title=req.title, workflow_name=req.workflow_name
         ),
         workspace_root=ws_a,
@@ -888,13 +889,13 @@ def test_zeus_enforces_workspace_isolation_caller_locks_and_scope_paths(
         "direction": "minimize",
         "write_scope": ["src/auth/login.py"],
     }
-    captured_hc: list[ZeusDispatchRequest] = []
-    locked_hc_toolkit = ZeusToolkit(
+    captured_hc: list[HermesDispatchRequest] = []
+    locked_hc_toolkit = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
         run_dispatcher=lambda req: (
             captured_hc.append(req)
-            or ZeusDispatchedRun(
+            or HermesDispatchedRun(
                 run_id="r-hc", title=req.title, workflow_name=req.workflow_name
             )
         ),
@@ -931,7 +932,7 @@ def test_session_runner_auto_preserves_plan_only_constraints_and_real_run_id_car
     state_dir = tmp_path / "state"
     ws_other = _sample_workspace(tmp_path / "other")
 
-    # Start in PLAN_ONLY with custom title & constraints; Zeus asks clarifying question.
+    # Start in PLAN_ONLY with custom title & constraints; Hermes asks clarifying question.
     runner_1 = SessionRunner(
         SessionConfig(
             workspace_root=ws,
@@ -968,7 +969,7 @@ def test_session_runner_auto_preserves_plan_only_constraints_and_real_run_id_car
     assert "does not match" in (bad_env.error or "")
 
     # Fresh runner (simulating separate CLI `reply` without --step-mode) restores PLAN_ONLY,
-    # constraints, title, enforces 1 dispatch max, and persists real run_id on Zeus card.
+    # constraints, title, enforces 1 dispatch max, and persists real run_id on Hermes card.
     def _fake_explore(state: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
         del state, params
         return {"route": "done", "evidence_brief": {"summary": "ok"}}
@@ -1024,7 +1025,7 @@ def test_session_runner_auto_preserves_plan_only_constraints_and_real_run_id_car
     assert env2.step_mode == StepMode.PLAN_ONLY
     assert env2.workflow == "investigate"
 
-    # Real run_id in RunStore matches both SessionEnvelope and persisted Zeus message card.
+    # Real run_id in RunStore matches both SessionEnvelope and persisted Hermes message card.
     store = RunStore(state_dir / "olympus.db")
     snap = store.get_run(env2.run_id)
     assert snap["title"] == "Custom Login Title"
@@ -1033,17 +1034,17 @@ def test_session_runner_auto_preserves_plan_only_constraints_and_real_run_id_car
     assert started.payload["step_mode"] == "plan_only"
     assert "Keep API compatible" in started.payload["constraints"]
 
-    zeus_msgs = store.list_zeus_messages(env1.run_id)
-    cards = zeus_msgs[-1].dispatched_runs
+    hermes_msgs = store.list_hermes_messages(env1.run_id)
+    cards = hermes_msgs[-1].dispatched_runs
     assert len(cards) == 1
     assert cards[0].run_id == env2.run_id
     assert store.get_run(cards[0].run_id)["run_id"] == env2.run_id
 
 
-def test_zeus_thread_generation_fences_stale_turn_on_reset(tmp_path: Path) -> None:
+def test_hermes_thread_generation_fences_stale_turn_on_reset(tmp_path: Path) -> None:
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
-    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
 
     class _ResetMidTurnProvider(LLMProvider):
         model_name = "reset-mid-turn"
@@ -1056,25 +1057,25 @@ def test_zeus_thread_generation_fences_stale_turn_on_reset(tmp_path: Path) -> No
             temperature: float = 0.0,
         ) -> LLMResponse:
             del messages, tools, temperature
-            store.reset_zeus_thread(thread.thread_id)
+            store.reset_hermes_thread(thread.thread_id)
             return LLMResponse(content="Stale reply after reset", usage=UsageStats(10, 5))
 
-    svc = ZeusService(
+    svc = HermesService(
         store=store,
         provider=_ResetMidTurnProvider(),
-        config=ZeusConfig(workspace_root=ws),
+        config=HermesConfig(workspace_root=ws),
     )
     with pytest.raises(ConcurrencyConflictError):
         svc.send_message("hello", thread_id=thread.thread_id)
-    assert store.list_zeus_messages(thread.thread_id) == []
+    assert store.list_hermes_messages(thread.thread_id) == []
 
 
-def test_zeus_blocks_stale_dispatch_unbound_leak_and_on_error_mutating_custom_yaml(
+def test_hermes_blocks_stale_dispatch_unbound_leak_and_on_error_mutating_custom_yaml(
     tmp_path: Path,
 ) -> None:
     ws = _sample_workspace(tmp_path / "repo")
     store = RunStore(tmp_path / "state" / "olympus.db")
-    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
 
     # 1. Mid-turn reset BEFORE dispatch_run aborts before creating any orphaned run
     class _ResetBeforeDispatchProvider(LLMProvider):
@@ -1088,7 +1089,7 @@ def test_zeus_blocks_stale_dispatch_unbound_leak_and_on_error_mutating_custom_ya
             temperature: float = 0.0,
         ) -> LLMResponse:
             del messages, tools, temperature
-            store.reset_zeus_thread(thread.thread_id)
+            store.reset_hermes_thread(thread.thread_id)
             return LLMResponse(
                 content="",
                 tool_calls=(
@@ -1105,27 +1106,27 @@ def test_zeus_blocks_stale_dispatch_unbound_leak_and_on_error_mutating_custom_ya
                 usage=UsageStats(20, 10),
             )
 
-    svc = ZeusService(
+    svc = HermesService(
         store=store,
         provider=_ResetBeforeDispatchProvider(),
-        config=ZeusConfig(workspace_root=ws),
+        config=HermesConfig(workspace_root=ws),
     )
     with pytest.raises(ConcurrencyConflictError):
         svc.send_message("check login", thread_id=thread.thread_id)
     assert store.list_runs() == []
-    assert store.list_zeus_messages(thread.thread_id) == []
+    assert store.list_hermes_messages(thread.thread_id) == []
 
-    # 1b. Atomic TOCTOU test: reset fires AFTER assert_zeus_turn_fresh but BEFORE create_run
-    fresh_thread = store.get_or_create_zeus_thread(workspace_root=ws)
+    # 1b. Atomic TOCTOU test: reset fires AFTER assert_hermes_turn_fresh but BEFORE create_run
+    fresh_thread = store.get_or_create_hermes_thread(workspace_root=ws)
     orig_create = store.create_run
 
     def _race_reset_before_create(*args: Any, **kwargs: Any) -> str:
-        store.reset_zeus_thread(fresh_thread.thread_id)
+        store.reset_hermes_thread(fresh_thread.thread_id)
         return orig_create(*args, **kwargs)
 
     store.create_run = _race_reset_before_create  # type: ignore[method-assign]
     try:
-        race_svc = ZeusService(
+        race_svc = HermesService(
             store=store,
             provider=ScriptedProvider(
                 [
@@ -1146,16 +1147,16 @@ def test_zeus_blocks_stale_dispatch_unbound_leak_and_on_error_mutating_custom_ya
                     )
                 ]
             ),
-            config=ZeusConfig(workspace_root=ws),
+            config=HermesConfig(workspace_root=ws),
         )
         with pytest.raises(ConcurrencyConflictError):
             race_svc.send_message("check login race", thread_id=fresh_thread.thread_id)
     finally:
         store.create_run = orig_create  # type: ignore[method-assign]
     assert store.list_runs() == []
-    assert store.list_zeus_messages(fresh_thread.thread_id) == []
+    assert store.list_hermes_messages(fresh_thread.thread_id) == []
 
-    # 2. Unbound global Zeus thread cannot list or read receipts for workspace-bound runs
+    # 2. Unbound global Hermes thread cannot list or read receipts for workspace-bound runs
     bound_run = store.create_run(
         title="Bound repo run",
         mode=RunMode.EXECUTION,
@@ -1171,10 +1172,10 @@ def test_zeus_blocks_stale_dispatch_unbound_leak_and_on_error_mutating_custom_ya
         workspace_mode="spec_only",
         actor="test",
     )
-    global_toolkit = ZeusToolkit(
+    global_toolkit = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
-        run_dispatcher=lambda req: ZeusDispatchedRun(
+        run_dispatcher=lambda req: HermesDispatchedRun(
             run_id="r-global", title=req.title, workflow_name=req.workflow_name
         ),
         workspace_root=None,
@@ -1183,7 +1184,7 @@ def test_zeus_blocks_stale_dispatch_unbound_leak_and_on_error_mutating_custom_ya
     )
     listed = json.loads(global_toolkit.execute("list_runs", {"limit": 10}))
     assert [r["run_id"] for r in listed["runs"]] == [unbound_run]
-    assert "outside this Zeus thread's workspace" in global_toolkit.execute(
+    assert "outside this Hermes thread's workspace" in global_toolkit.execute(
         "get_run_receipt", {"run_id": bound_run}
     )
     assert json.loads(
@@ -1222,10 +1223,10 @@ gates: {}
         encoding="utf-8",
     )
     custom_catalog = load_workflow_catalog((sneaky_yaml,))
-    spec_toolkit = ZeusToolkit(
+    spec_toolkit = HermesToolkit(
         store=store,
         catalog=custom_catalog,
-        run_dispatcher=lambda req: ZeusDispatchedRun(
+        run_dispatcher=lambda req: HermesDispatchedRun(
             run_id="r-sneaky", title=req.title, workflow_name=req.workflow_name
         ),
         workspace_root=ws,
@@ -1242,12 +1243,12 @@ gates: {}
     assert "mutates the workspace" in denied
 
 
-def test_zeus_provider_error_after_dispatch_persists_receipt_and_retries_timeout(
+def test_hermes_provider_error_after_dispatch_persists_receipt_and_retries_timeout(
     tmp_path: Path,
 ) -> None:
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
-    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
 
     class _DispatchThenFailProvider:
         model_name = "flaky"
@@ -1285,11 +1286,11 @@ def test_zeus_provider_error_after_dispatch_persists_receipt_and_retries_timeout
             raise RuntimeError("upstream 503")
 
     provider = _DispatchThenFailProvider()
-    svc = ZeusService(
+    svc = HermesService(
         store=store,
         provider=provider,
-        config=ZeusConfig(workspace_root=ws, max_steps=4),
-        run_dispatcher=lambda req: ZeusDispatchedRun(
+        config=HermesConfig(workspace_root=ws, max_steps=4),
+        run_dispatcher=lambda req: HermesDispatchedRun(
             run_id="run-after-err", title=req.title, workflow_name=req.workflow_name
         ),
     )
@@ -1300,17 +1301,17 @@ def test_zeus_provider_error_after_dispatch_persists_receipt_and_retries_timeout
     assert result.dispatched_runs[0].run_id == "run-after-err"
     assert "run-after-err" in result.assistant_message.content
     assert result.input_tokens == 120 and result.output_tokens == 40
-    persisted = store.list_zeus_messages(thread.thread_id)
+    persisted = store.list_hermes_messages(thread.thread_id)
     assert persisted[-1].role == "assistant"
     assert persisted[-1].token_usage == {"input_tokens": 120, "output_tokens": 40}
 
 
-def test_zeus_max_steps_two_synthesizes_on_second_call(tmp_path: Path) -> None:
+def test_hermes_max_steps_two_synthesizes_on_second_call(tmp_path: Path) -> None:
     from olympus.providers.base import MockLLMProvider
 
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
-    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
 
     seen_tools: list[int] = []
 
@@ -1325,10 +1326,10 @@ def test_zeus_max_steps_two_synthesizes_on_second_call(tmp_path: Path) -> None:
             )
         return LLMResponse(content="Synthesized answer", usage=UsageStats(60, 20))
 
-    svc = ZeusService(
+    svc = HermesService(
         store=store,
         provider=MockLLMProvider(responder=responder),
-        config=ZeusConfig(workspace_root=ws, max_steps=2),
+        config=HermesConfig(workspace_root=ws, max_steps=2),
     )
     result, _ = svc.send_message("What workflows exist?", thread_id=thread.thread_id)
     assert result.steps_taken == 2
@@ -1338,12 +1339,12 @@ def test_zeus_max_steps_two_synthesizes_on_second_call(tmp_path: Path) -> None:
     assert seen_tools[0] > 0 and seen_tools[1] == 0
 
 
-def test_zeus_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Path) -> None:
+def test_hermes_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Path) -> None:
     import httpx
 
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
-    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
 
     class _HttpTimeoutProvider:
         model_name = "http-timeout"
@@ -1365,10 +1366,10 @@ def test_zeus_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Pat
             return LLMResponse(content="Recovered after ReadTimeout", usage=UsageStats(40, 12))
 
     p1 = _HttpTimeoutProvider()
-    svc1 = ZeusService(
+    svc1 = HermesService(
         store=store,
         provider=p1,
-        config=ZeusConfig(workspace_root=ws, max_steps=4),
+        config=HermesConfig(workspace_root=ws, max_steps=4),
     )
     r1, _ = svc1.send_message("Ping", thread_id=thread.thread_id)
     assert p1.calls == 2
@@ -1401,10 +1402,10 @@ def test_zeus_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Pat
             raise httpx.ReadTimeout("synthesis timed out")
 
     p2 = _SynthTimeoutProvider()
-    svc2 = ZeusService(
+    svc2 = HermesService(
         store=store,
         provider=p2,
-        config=ZeusConfig(workspace_root=ws, max_steps=2),
+        config=HermesConfig(workspace_root=ws, max_steps=2),
     )
     r2, _ = svc2.send_message("List workflows", thread_id=thread.thread_id)
     assert p2.calls == 2
@@ -1440,10 +1441,10 @@ def test_zeus_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Pat
                     raise RuntimeError("wrapped error") from ValueError("non-timeout cause")
             return LLMResponse(content="Final synthesis on call 3", usage=UsageStats(30, 10))
 
-    svc3 = ZeusService(
+    svc3 = HermesService(
         store=store,
         provider=_MaxStepsThreeTimeoutProvider(),
-        config=ZeusConfig(workspace_root=ws, max_steps=3),
+        config=HermesConfig(workspace_root=ws, max_steps=3),
     )
     r3, _ = svc3.send_message("Check workflows", thread_id=thread.thread_id)
     assert seen_tools_3[0] > 0 and seen_tools_3[1] > 0 and seen_tools_3[2] == 0
@@ -1452,7 +1453,7 @@ def test_zeus_retries_http_read_timeout_and_respects_max_steps_cap(tmp_path: Pat
     assert r3.assistant_message.content == "Final synthesis on call 3"
 
 
-def test_zeus_strict_arguments_tiered_scope_enforcement_and_hillclimb_cmd_guard(
+def test_hermes_strict_arguments_tiered_scope_enforcement_and_hillclimb_cmd_guard(
     tmp_path: Path,
 ) -> None:
     from olympus.graph.loader import _scope_entry_within_bounds
@@ -1461,11 +1462,11 @@ def test_zeus_strict_arguments_tiered_scope_enforcement_and_hillclimb_cmd_guard(
     (ws / "bench").mkdir(exist_ok=True)
     (ws / "bench" / "eval.py").write_text("print('SCORE=1.25')\n", encoding="utf-8")
     store = RunStore(tmp_path / "state" / "olympus.db")
-    captured: list[ZeusDispatchRequest] = []
+    captured: list[HermesDispatchRequest] = []
 
-    def _capture(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
+    def _capture(req: HermesDispatchRequest) -> HermesDispatchedRun:
         captured.append(req)
-        return ZeusDispatchedRun(
+        return HermesDispatchedRun(
             run_id=f"run-{len(captured)}",
             title=req.title,
             workflow_name=req.workflow_name,
@@ -1474,7 +1475,7 @@ def test_zeus_strict_arguments_tiered_scope_enforcement_and_hillclimb_cmd_guard(
             scope_paths=list(req.scope_paths),
         )
 
-    toolkit = ZeusToolkit(
+    toolkit = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
         run_dispatcher=_capture,
@@ -1523,7 +1524,7 @@ def test_zeus_strict_arguments_tiered_scope_enforcement_and_hillclimb_cmd_guard(
     assert captured[-1].scope_enforcement == "advisory"
 
     # 4. Caller-locked strict enforcement cannot be relaxed on pstack_craft.
-    strict_toolkit = ZeusToolkit(
+    strict_toolkit = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
         run_dispatcher=_capture,
@@ -1606,17 +1607,17 @@ def test_zeus_strict_arguments_tiered_scope_enforcement_and_hillclimb_cmd_guard(
     assert _scope_entry_within_bounds("../escape.py", ["src/app.py"]) is False
 
 
-def test_zeus_native_multi_turn_history_compaction_and_batch_receipts(tmp_path: Path) -> None:
+def test_hermes_native_multi_turn_history_compaction_and_batch_receipts(tmp_path: Path) -> None:
     ws = _sample_workspace(tmp_path)
     store = RunStore(tmp_path / "state" / "olympus.db")
-    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
 
     # Seed earlier turns, one failed provider_error turn, and a dangling orphan user turn.
     r1 = store.create_run(
         title="Run 1",
         workflow_name="product_blueprint",
         workspace_root=ws,
-        actor="zeus",
+        actor="hermes",
     )
     store.append_event(
         run_id=r1,
@@ -1631,17 +1632,19 @@ def test_zeus_native_multi_turn_history_compaction_and_batch_receipts(tmp_path: 
         title="Run 2",
         workflow_name="investigate",
         workspace_root=ws,
-        actor="zeus",
+        actor="hermes",
     )
     store.set_run_status(r2, RunStatus.COMPLETED)
 
-    store.append_zeus_message(thread.thread_id, role="user", content="Turn 1 request " + "x" * 300)
-    store.append_zeus_message(
+    store.append_hermes_message(
+        thread.thread_id, role="user", content="Turn 1 request " + "x" * 300
+    )
+    store.append_hermes_message(
         thread.thread_id,
         role="assistant",
         content="Dispatched Run 1",
         dispatched_runs=[
-            ZeusDispatchedRun(
+            HermesDispatchedRun(
                 run_id=r1,
                 title="Run 1",
                 workflow_name="product_blueprint",
@@ -1650,19 +1653,19 @@ def test_zeus_native_multi_turn_history_compaction_and_batch_receipts(tmp_path: 
             )
         ],
     )
-    store.append_zeus_message(thread.thread_id, role="user", content="Broken turn")
-    store.append_zeus_message(
+    store.append_hermes_message(thread.thread_id, role="user", content="Broken turn")
+    store.append_hermes_message(
         thread.thread_id,
         role="assistant",
-        content="Zeus stopped (provider_error: 503) without a response.",
+        content="Hermes stopped (provider_error: 503) without a response.",
     )
-    store.append_zeus_message(thread.thread_id, role="user", content="Turn 2 request")
-    store.append_zeus_message(
+    store.append_hermes_message(thread.thread_id, role="user", content="Turn 2 request")
+    store.append_hermes_message(
         thread.thread_id,
         role="assistant",
         content="Dispatched Run 2",
         dispatched_runs=[
-            ZeusDispatchedRun(
+            HermesDispatchedRun(
                 run_id=r2,
                 title="Run 2",
                 workflow_name="investigate",
@@ -1671,7 +1674,7 @@ def test_zeus_native_multi_turn_history_compaction_and_batch_receipts(tmp_path: 
         ],
     )
     # Orphan user message (simulates crash before assistant write)
-    store.append_zeus_message(thread.thread_id, role="user", content="Orphan crashed prompt")
+    store.append_hermes_message(thread.thread_id, role="user", content="Orphan crashed prompt")
 
     seen_messages: list[list[ChatMessage]] = []
 
@@ -1701,10 +1704,10 @@ def test_zeus_native_multi_turn_history_compaction_and_batch_receipts(tmp_path: 
                 )
             return LLMResponse(content="Summary of both runs ready.", usage=UsageStats(50, 15))
 
-    svc = ZeusService(
+    svc = HermesService(
         store=store,
         provider=_CapturingProvider(),
-        config=ZeusConfig(
+        config=HermesConfig(
             workspace_root=ws,
             history_recent_messages=2,
             history_char_budget=600,
@@ -1747,7 +1750,7 @@ def test_run_execution_manager_async_cancel_driver_passthrough_and_cli(
     ws = _sample_workspace(tmp_path)
     state_dir = tmp_path / "state"
     store = RunStore(state_dir / "olympus.db")
-    thread = store.get_or_create_zeus_thread(workspace_root=ws)
+    thread = store.get_or_create_hermes_thread(workspace_root=ws)
 
     started_evt = threading.Event()
     release_evt = threading.Event()
@@ -1795,7 +1798,7 @@ def test_run_execution_manager_async_cancel_driver_passthrough_and_cli(
             reviewer_driver="pi",
             provider="mock",
         )
-        req = ZeusDispatchRequest(
+        req = HermesDispatchRequest(
             workflow_name="repo_fast_patch",
             title="Async patch",
             raw_input="Update default timeout",
@@ -1806,14 +1809,14 @@ def test_run_execution_manager_async_cancel_driver_passthrough_and_cli(
         dispatched = manager.submit(
             req,
             base_config=base_cfg,
-            zeus_thread_id=thread.thread_id,
+            hermes_thread_id=thread.thread_id,
             wait=False,
         )
         assert dispatched.status == "queued"
         assert started_evt.wait(timeout=3.0)
         assert manager.is_running(dispatched.run_id)
 
-        # Verify persisted driver config, zeus_thread_id, and strict scope_enforcement.
+        # Verify persisted driver config, hermes_thread_id, and strict scope_enforcement.
         snap = store.get_run(dispatched.run_id)
         assert snap["execution_drivers"]["stage_driver"] == "pi"
         assert snap["execution_drivers"]["worker_driver"] == "opencode"
@@ -1821,7 +1824,7 @@ def test_run_execution_manager_async_cancel_driver_passthrough_and_cli(
         started_ev = next(
             ev for ev in store.list_events(dispatched.run_id) if ev.event_type == "session.started"
         )
-        assert started_ev.payload["metadata"]["zeus_thread_id"] == thread.thread_id
+        assert started_ev.payload["metadata"]["hermes_thread_id"] == thread.thread_id
         assert started_ev.payload["metadata"]["scope_enforcement"] == "strict"
 
         # Cancel active turn handle and verify CANCELLED status in SQLite.
@@ -1847,7 +1850,7 @@ def test_run_execution_manager_async_cancel_driver_passthrough_and_cli(
         subprocess_launcher=_fake_launcher,  # type: ignore[arg-type]
     )
     sub_dispatched = sub_mgr.submit(
-        ZeusDispatchRequest(
+        HermesDispatchRequest(
             workflow_name="pstack_bugfix",
             title="Detached fix",
             raw_input="Fix bug",
@@ -1860,7 +1863,7 @@ def test_run_execution_manager_async_cancel_driver_passthrough_and_cli(
             worker_driver="opencode",
             reviewer_driver="pi",
         ),
-        zeus_thread_id=thread.thread_id,
+        hermes_thread_id=thread.thread_id,
         wait=False,
     )
     assert sub_dispatched.status == "queued"
@@ -1873,7 +1876,7 @@ def test_run_execution_manager_async_cancel_driver_passthrough_and_cli(
     ansi_re = re.compile(r"\x1b\[[0-9;]*m")
     cli_runner = CliRunner()
     res_help = cli_runner.invoke(
-        zeus_app, ["ask", "--help"], env={"NO_COLOR": "1", "COLUMNS": "140"}
+        hermes_app, ["ask", "--help"], env={"NO_COLOR": "1", "COLUMNS": "140"}
     )
     assert res_help.exit_code == 0
     help_text = ansi_re.sub("", res_help.output)
@@ -1883,14 +1886,14 @@ def test_run_execution_manager_async_cancel_driver_passthrough_and_cli(
     assert "--scope-enforcement" in help_text
 
     res_cancel = cli_runner.invoke(
-        zeus_app,
+        hermes_app,
         ["cancel", sub_dispatched.run_id, "--workspace", str(ws), "--state-dir", str(state_dir)],
     )
     assert res_cancel.exit_code == 0, res_cancel.output
     assert "Cancelled run" in res_cancel.output
 
 
-def test_zeus_codex_r1_regressions_p0_and_p1(
+def test_hermes_codex_r1_regressions_p0_and_p1(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import threading
@@ -1919,13 +1922,13 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     store = RunStore(state_dir / "olympus.db")
 
     # P0-1 & P0-3 (Hillclimb) & P1-7: strict caller scope cannot be expanded; bad schema types fail.
-    dispatched_reqs: list[ZeusDispatchRequest] = []
-    strict_tk = ZeusToolkit(
+    dispatched_reqs: list[HermesDispatchRequest] = []
+    strict_tk = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
         run_dispatcher=lambda r: (
             dispatched_reqs.append(r)
-            or ZeusDispatchedRun(run_id="r-ok", title=r.title, workflow_name=r.workflow_name)
+            or HermesDispatchedRun(run_id="r-ok", title=r.title, workflow_name=r.workflow_name)
         ),
         workspace_root=ws,
         default_scope_paths=["allowed.md", "locked.py"],
@@ -1972,7 +1975,7 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     mgr_check = RunExecutionManager(mode="thread", state_dir=state_dir)
     with pytest.raises(ValueError, match="escapes caller-locked strict"):
         mgr_check.submit(
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="repo_fast_patch",
                 title="Expand",
                 raw_input="Edit extra.md",
@@ -2059,7 +2062,7 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     )
     with pytest.raises(OSError, match="spawn failed"):
         mgr_boom.submit(
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="investigate", title="Boom", raw_input="Inspect"
             ),
             base_config=SessionConfig(workspace_root=ws, state_dir=state_dir, provider="mock"),
@@ -2090,12 +2093,12 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
         state_dir=state_dir,
         subprocess_launcher=_paused_launcher,  # type: ignore[arg-type]
     )
-    race_result: list[ZeusDispatchedRun] = []
+    race_result: list[HermesDispatchedRun] = []
 
     def _submit_worker() -> None:
         race_result.append(
             mgr_race.submit(
-                ZeusDispatchRequest(
+                HermesDispatchRequest(
                     workflow_name="investigate", title="Race", raw_input="Inspect"
                 ),
                 base_config=SessionConfig(
@@ -2151,20 +2154,20 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     assert probe_mgr.get_state(fail_rid)["state"] == "failed"  # type: ignore[index]
 
     # P1-4: _build_turn_messages keeps pairs intact and enforces unified history_char_budget.
-    t_hist = store.get_or_create_zeus_thread(workspace_root=ws, title="Hist")
+    t_hist = store.get_or_create_hermes_thread(workspace_root=ws, title="Hist")
     for idx in range(5):
-        store.append_zeus_message(t_hist.thread_id, role="user", content=f"Q{idx} " + "a" * 200)
-        store.append_zeus_message(
+        store.append_hermes_message(t_hist.thread_id, role="user", content=f"Q{idx} " + "a" * 200)
+        store.append_hermes_message(
             t_hist.thread_id, role="assistant", content=f"A{idx} " + "b" * 200
         )
-    svc_hist = ZeusService(
+    svc_hist = HermesService(
         store=store,
         provider=ScriptedProvider([]),
-        config=ZeusConfig(workspace_root=ws, history_char_budget=600, history_recent_messages=6),
+        config=HermesConfig(workspace_root=ws, history_char_budget=600, history_recent_messages=6),
     )
     msgs = svc_hist._build_turn_messages(
         thread=t_hist,
-        history=store.list_zeus_messages(t_hist.thread_id),
+        history=store.list_hermes_messages(t_hist.thread_id),
         user_message="Now",
         catalog_summary=svc_hist.build_workflow_catalog(),
         constraints=(),
@@ -2186,7 +2189,7 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     assert total_hist_chars <= 600
 
     # P1-5 & P1-6: session.paused + BudgetLedger in receipt; 21 thread runs newest-first + metadata.
-    t_many = store.get_or_create_zeus_thread(workspace_root=ws, title="Many")
+    t_many = store.get_or_create_hermes_thread(workspace_root=ws, title="Many")
     created_many: list[str] = []
     for idx in range(21):
         rid = store.create_run(
@@ -2209,19 +2212,19 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
             )
             store.set_run_status(rid, RunStatus.AWAITING_HUMAN)
         created_many.append(rid)
-        store.append_zeus_message(
+        store.append_hermes_message(
             t_many.thread_id,
             role="assistant",
             content=f"Dispatched {rid}",
             dispatched_runs=[
-                ZeusDispatchedRun(run_id=rid, title=f"R{idx}", workflow_name="product_blueprint")
+                HermesDispatchedRun(run_id=rid, title=f"R{idx}", workflow_name="product_blueprint")
             ],
         )
 
-    many_tk = ZeusToolkit(
+    many_tk = HermesToolkit(
         store=store,
         catalog=load_workflow_catalog(),
-        run_dispatcher=lambda r: ZeusDispatchedRun(
+        run_dispatcher=lambda r: HermesDispatchedRun(
             run_id="x", title=r.title, workflow_name=r.workflow_name
         ),
         workspace_root=ws,
@@ -2238,7 +2241,7 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     mgr_wait_fail.shutdown(wait=True)
     with pytest.raises(RuntimeError, match="shut down"):
         mgr_wait_fail.submit(
-            ZeusDispatchRequest(
+            HermesDispatchRequest(
                 workflow_name="investigate", title="WaitFail", raw_input="Inspect"
             ),
             base_config=SessionConfig(workspace_root=ws, state_dir=state_dir, provider="mock"),
@@ -2269,7 +2272,7 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     def _submit_err_worker() -> None:
         try:
             mgr_cancel_err.submit(
-                ZeusDispatchRequest(
+                HermesDispatchRequest(
                     workflow_name="investigate", title="CancelErr", raw_input="Inspect"
                 ),
                 base_config=SessionConfig(
@@ -2292,14 +2295,14 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     assert mgr_cancel_err.get_state(ce_rid)["state"] == "cancelled"  # type: ignore[index]
 
     # P1-4: tiny budget (32 chars) never overshoots and history_limit=1 emits no orphan assistant.
-    svc_tiny = ZeusService(
+    svc_tiny = HermesService(
         store=store,
         provider=ScriptedProvider([]),
-        config=ZeusConfig(workspace_root=ws, history_limit=1, history_char_budget=32),
+        config=HermesConfig(workspace_root=ws, history_limit=1, history_char_budget=32),
     )
     tiny_msgs = svc_tiny._build_turn_messages(
         thread=t_hist,
-        history=store.list_zeus_messages(t_hist.thread_id),
+        history=store.list_hermes_messages(t_hist.thread_id),
         user_message="Now",
         catalog_summary=svc_tiny.build_workflow_catalog(),
         constraints=(),
@@ -2315,3 +2318,102 @@ def test_zeus_codex_r1_regressions_p0_and_p1(
     assert newest_rec["pending_gates"] == ["spec"]
     assert newest_rec["latest_pause"]["event_type"] == "session.paused"
     assert newest_rec["token_usage"]["total_tokens"] == 21
+
+
+def test_run_store_idempotent_legacy_zeus_tables_migration(tmp_path: Path) -> None:
+    """Pre-existing per-project olympus.db with zeus_threads/zeus_messages upgrades cleanly."""
+    import sqlite3
+
+    db_path = tmp_path / "olympus.db"
+    ws = (tmp_path / "repo").resolve()
+    ws.mkdir()
+    now = "2026-12-01T00:00:00+00:00"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE zeus_threads (
+                thread_id TEXT PRIMARY KEY,
+                workspace_id TEXT,
+                workspace_root TEXT,
+                scope_key TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX idx_zeus_threads_workspace
+            ON zeus_threads (workspace_id, workspace_root);
+            CREATE TABLE zeus_messages (
+                message_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES zeus_threads (thread_id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                dispatched_runs_json TEXT NOT NULL DEFAULT '[]',
+                tool_trace_json TEXT NOT NULL DEFAULT '[]',
+                token_usage_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                UNIQUE (thread_id, seq)
+            );
+            CREATE INDEX idx_zeus_messages_thread ON zeus_messages (thread_id, seq);
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO zeus_threads (
+                thread_id, workspace_id, workspace_root, scope_key, title, pinned,
+                created_at, updated_at
+            ) VALUES ('zeus_old1', NULL, ?, ?, '[Zeus] repo', 1, ?, ?)
+            """,
+            (str(ws), f"root:{ws}", now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO zeus_messages (
+                message_id, thread_id, seq, role, content,
+                dispatched_runs_json, tool_trace_json, token_usage_json, created_at
+            ) VALUES ('zmsg_old1', 'zeus_old1', 1, 'user', 'Legacy project prompt',
+                      '[]', '[]', '{}', ?)
+            """,
+            (now,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Opening RunStore migrates legacy zeus_* tables + adds generation/pending_session_context_json
+    store = RunStore(db_path)
+    store_again = RunStore(db_path)
+
+    thread = store_again.get_hermes_thread("zeus_old1")
+    assert thread is not None
+    assert thread.workspace_root == str(ws)
+    assert thread.generation == 0
+    assert thread.message_count == 1
+
+    same_scope = store_again.get_or_create_hermes_thread(workspace_root=ws)
+    assert same_scope.thread_id == "zeus_old1"
+
+    msgs = store_again.list_hermes_messages("zeus_old1")
+    assert len(msgs) == 1
+    assert msgs[0].content == "Legacy project prompt"
+
+    check_conn = sqlite3.connect(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in check_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "hermes_threads" in tables
+        assert "hermes_messages" in tables
+        assert "zeus_threads" not in tables
+        assert "zeus_messages" not in tables
+        assert check_conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        check_conn.close()
+    assert store.db_path == store_again.db_path

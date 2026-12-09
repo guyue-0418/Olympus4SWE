@@ -25,7 +25,8 @@ Olympus4SWE is designed from first principles around four irreducible failure mo
 
 ```mermaid
 flowchart LR
-    Zeus["Zeus (Human Operator)"] -->|Oracle: Scope x Task Type| Prometheus["Prometheus · Align\n(GoalSpec)"]
+    Zeus["Zeus · Global CoS\n(Multi-Project Orchestrator & Approvals)"] -->|Delegate per Project| Hermes["Hermes · Project CoS\n(Read-Only Workspace Router)"]
+    Hermes -->|Oracle: Scope x Task Type| Prometheus["Prometheus · Align\n(GoalSpec)"]
     Prometheus -->|Gate 1 · SHA-256| Athena["Athena · Design & Plan\n(DesignSpec + TaskPlan DAG)"]
     Athena -->|Gate 2 · Disjoint write_scope| Hephaestus["Hephaestus · Build\n(Worktree Sandbox + AgentDriver)"]
     Hephaestus -->|Post-flight Diff Gate| Momus["Momus · Review\n(Cold-Start Diff Audit)"]
@@ -35,14 +36,15 @@ flowchart LR
 
 | Role | Responsibility |
 | :--- | :--- |
-| **Zeus** *(Human)* | Issues **Oracles** scoped to a workspace (`brownfield` / `greenfield` / `spec_only` × `feature` / `fix` / `refactor` / `blueprint`), answers clarifications, and approves hash-bound gates. |
+| **Zeus** *(Global CoS & Authority)* | Unique top-level cross-project Chief of Staff (`olympus zeus`) coordinating registered projects, global memory/handoffs, multi-project delegations, and hash-bound operator approvals. |
+| **Hermes** *(Project CoS)* | Per-project, strictly read-only workspace router (`olympus hermes`) that inspects repository context, scopes **Oracles** (`brownfield` / `greenfield` / `spec_only` × `feature` / `fix` / `refactor` / `blueprint`), dispatches the right Pantheon workflow, and tracks run receipts. |
 | **Prometheus** *(Align)* | Gathers read-only repository evidence, surfaces blocking ambiguities, and freezes the human-approved `GoalSpec`. |
 | **Athena** *(Design & Plan)* | Authors the white-box `DesignSpec` (modules, data models, interfaces) and decomposes work into a validated dependency `TaskPlan` DAG. |
 | **Hephaestus** *(Build)* | Implements each `TaskNode` inside an isolated sandbox via its configured `AgentDriver` (`auto`, `pi`, or `native`). |
 | **Momus** *(Review & Audit)* | Cold-start diff reviewer classifying `Important` vs. `Nit` defects and enforcing bounded convergence. |
 | **Argus** *(Verify)* | Cold-start read-only verifier (defaulting to `pi` when installed on an eligible remote provider) auditing sandbox diffs, post-DAG unified multi-task reviews, and orchestrator-run delivery/E2E evidence (`verify_product`) against frozen upstream contracts. |
 
-The **Web Workbench** exposes two coordinated surfaces over the same SQLite event stream:
+The **Ariadne Web Workbench** exposes two coordinated surfaces over the same SQLite event stream:
 - **L1 · Oracle Board**: Multi-workspace switching, Ball-in-Court columns (`Awaiting Your Ruling` · `In Flight · Pantheon Active` · `Delivered & Verified`), inline **Quick Ruling Drawer** for clarifications/approvals/revisions, and the pinned five-seat **Pantheon Dock**.
 - **L2 · Ariadne Cockpit**: Deep-dive tabs per Oracle featuring dual live topologies (Workflow Graph + Task DAG via React Flow + ELK), hash-bound contract diff reviews with explicit revision gates, Product E2E screenshots and Post-DAG timelines, task matrix, event waterfall, and resizable inspector dock.
 

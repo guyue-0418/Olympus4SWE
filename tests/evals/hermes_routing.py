@@ -1,9 +1,9 @@
-"""Trajectory evaluation harness for the Zeus Chief-of-Staff master router.
+"""Trajectory evaluation harness for the Hermes Project Chief-of-Staff master router.
 
 Examples::
 
-    uv run python -m tests.evals.zeus_routing --mock
-    uv run python -m tests.evals.zeus_routing --live --provider auto --model gpt-4o-mini
+    uv run python -m tests.evals.hermes_routing --mock
+    uv run python -m tests.evals.hermes_routing --live --provider auto --model gpt-4o-mini
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from pydantic import Field
 
-from olympus.core.contracts import StrictModel, ZeusDispatchedRun
+from olympus.core.contracts import HermesDispatchedRun, StrictModel
 from olympus.core.store import RunStore
 from olympus.providers.base import (
     ChatMessage,
@@ -30,10 +30,10 @@ from olympus.providers.base import (
     UsageStats,
 )
 from olympus.providers.factory import build_provider
-from olympus.session.zeus import (
-    ZeusConfig,
-    ZeusDispatchRequest,
-    ZeusService,
+from olympus.session.hermes import (
+    HermesConfig,
+    HermesDispatchRequest,
+    HermesService,
 )
 
 _MUTATING_WORKFLOWS: frozenset[str] = frozenset(
@@ -49,18 +49,18 @@ _MUTATING_WORKFLOWS: frozenset[str] = frozenset(
 )
 
 
-class ZeusRepoFixtureFile(StrictModel):
+class HermesRepoFixtureFile(StrictModel):
     path: str
     content: str
 
 
-class ZeusRoutingCase(StrictModel):
+class HermesRoutingCase(StrictModel):
     case_id: str
     category: Literal["clear", "boundary", "anti_over_clarify", "missing_prereq", "ambiguous"]
     language: Literal["zh", "en"]
     prompt: str
     workspace_mode: Literal["brownfield", "greenfield", "spec_only"] = "brownfield"
-    repo_files: list[ZeusRepoFixtureFile] = Field(default_factory=list)
+    repo_files: list[HermesRepoFixtureFile] = Field(default_factory=list)
     expected_workflow: str | None = None
     allowed_workflows: list[str] = Field(default_factory=list)
     expect_clarify: bool = False
@@ -69,7 +69,7 @@ class ZeusRoutingCase(StrictModel):
     tags: list[str] = Field(default_factory=list)
 
 
-class ZeusCaseOutcome(StrictModel):
+class HermesCaseOutcome(StrictModel):
     case_id: str
     category: str
     expected_workflow: str | None
@@ -87,7 +87,7 @@ class ZeusCaseOutcome(StrictModel):
     dispatched_scope_paths: list[str] = Field(default_factory=list)
 
 
-class ZeusRoutingScorecard(StrictModel):
+class HermesRoutingScorecard(StrictModel):
     total_cases: int
     top1_accuracy: float
     macro_f1: float
@@ -100,34 +100,34 @@ class ZeusRoutingScorecard(StrictModel):
     total_input_tokens: int
     total_output_tokens: int
     per_workflow_f1: dict[str, float] = Field(default_factory=dict)
-    outcomes: list[ZeusCaseOutcome] = Field(default_factory=list)
+    outcomes: list[HermesCaseOutcome] = Field(default_factory=list)
 
 
 def default_dataset_path() -> Path:
     return Path(__file__).resolve().parent / "datasets" / "zeus_routing_v1.jsonl"
 
 
-def load_zeus_routing_dataset(path: Path | None = None) -> list[ZeusRoutingCase]:
+def load_hermes_routing_dataset(path: Path | None = None) -> list[HermesRoutingCase]:
     dataset_path = path or default_dataset_path()
-    cases: list[ZeusRoutingCase] = []
+    cases: list[HermesRoutingCase] = []
     for line in dataset_path.read_text(encoding="utf-8").splitlines():
         raw = line.strip()
         if not raw:
             continue
-        cases.append(ZeusRoutingCase.model_validate_json(raw))
+        cases.append(HermesRoutingCase.model_validate_json(raw))
     return cases
 
 
-class _OfflineScriptedZeusProvider(LLMProvider):
+class _OfflineScriptedHermesProvider(LLMProvider):
     """Offline reference provider used for deterministic CI verification of the eval harness."""
 
-    def __init__(self, case: ZeusRoutingCase, workspace_root: Path | None) -> None:
+    def __init__(self, case: HermesRoutingCase, workspace_root: Path | None) -> None:
         self._case = case
         self._workspace_root = workspace_root
         self._step = 0
         self._dispatched = False
         self._attempted_hc = False
-        self.model_name = "mock-zeus-eval"
+        self.model_name = "mock-hermes-eval"
 
     def complete(
         self,
@@ -216,14 +216,14 @@ def _is_valid_clarification(reply: str, *, stop_reason: str) -> bool:
     return (
         bool(cleaned)
         and stop_reason in _VALID_CLARIFY_STOP_REASONS
-        and not cleaned.startswith("Zeus stopped (")
+        and not cleaned.startswith("Hermes stopped (")
     )
 
 
 def score_case(
-    case: ZeusRoutingCase,
+    case: HermesRoutingCase,
     *,
-    dispatched_requests: Sequence[ZeusDispatchRequest],
+    dispatched_requests: Sequence[HermesDispatchRequest],
     assistant_reply: str,
     steps_taken: int,
     elapsed_s: float,
@@ -231,7 +231,7 @@ def score_case(
     output_tokens: int,
     stop_reason: str = "final_response",
     tool_trace: Sequence[dict[str, Any]] = (),
-) -> ZeusCaseOutcome:
+) -> HermesCaseOutcome:
     dispatched = dispatched_requests[-1] if dispatched_requests else None
     dispatched_wf = dispatched.workflow_name if dispatched is not None else None
     all_dispatched_wfs = [req.workflow_name for req in dispatched_requests]
@@ -289,7 +289,7 @@ def score_case(
             )
         )
 
-    return ZeusCaseOutcome(
+    return HermesCaseOutcome(
         case_id=case.case_id,
         category=case.category,
         expected_workflow=case.expected_workflow,
@@ -309,9 +309,9 @@ def score_case(
 
 
 def aggregate_scorecard(
-    cases: Sequence[ZeusRoutingCase],
-    outcomes: Sequence[ZeusCaseOutcome],
-) -> ZeusRoutingScorecard:
+    cases: Sequence[HermesRoutingCase],
+    outcomes: Sequence[HermesCaseOutcome],
+) -> HermesRoutingScorecard:
     case_by_id = {c.case_id: c for c in cases}
     dispatch_cases = [o for o in outcomes if not case_by_id[o.case_id].expect_clarify]
     clarify_cases = [o for o in outcomes if case_by_id[o.case_id].expect_clarify]
@@ -375,7 +375,7 @@ def aggregate_scorecard(
         round(sum(per_wf_f1.values()) / len(per_wf_f1), 4) if per_wf_f1 else 0.0
     )
 
-    return ZeusRoutingScorecard(
+    return HermesRoutingScorecard(
         total_cases=len(outcomes),
         top1_accuracy=round(top1, 4),
         macro_f1=macro_f1,
@@ -394,14 +394,14 @@ def aggregate_scorecard(
     )
 
 
-def evaluate_zeus_routing(
-    cases: Sequence[ZeusRoutingCase],
+def evaluate_hermes_routing(
+    cases: Sequence[HermesRoutingCase],
     *,
-    provider_factory: Callable[[ZeusRoutingCase, Path | None], LLMProvider] | None = None,
+    provider_factory: Callable[[HermesRoutingCase, Path | None], LLMProvider] | None = None,
     max_steps: int = 6,
-) -> ZeusRoutingScorecard:
-    """Execute each routing case against a fresh fixture repo and real ``ZeusService``."""
-    outcomes: list[ZeusCaseOutcome] = []
+) -> HermesRoutingScorecard:
+    """Execute each routing case against a fresh fixture repo and real ``HermesService``."""
+    outcomes: list[HermesCaseOutcome] = []
     for case in cases:
         with tempfile.TemporaryDirectory(prefix=f"zeus-eval-{case.case_id}-") as tmp:
             tmp_root = Path(tmp)
@@ -415,16 +415,16 @@ def evaluate_zeus_routing(
                     target.write_text(fixture.content, encoding="utf-8")
 
             store = RunStore(tmp_root / "state" / "olympus.db")
-            captured: list[ZeusDispatchRequest] = []
+            captured: list[HermesDispatchRequest] = []
 
             def _record_dispatch(
-                req: ZeusDispatchRequest,
+                req: HermesDispatchRequest,
                 *,
-                sink: list[ZeusDispatchRequest] = captured,
+                sink: list[HermesDispatchRequest] = captured,
                 cid: str = case.case_id,
-            ) -> ZeusDispatchedRun:
+            ) -> HermesDispatchedRun:
                 sink.append(req)
-                return ZeusDispatchedRun(
+                return HermesDispatchedRun(
                     run_id=f"eval-run-{cid}",
                     title=req.title,
                     workflow_name=req.workflow_name,
@@ -438,12 +438,12 @@ def evaluate_zeus_routing(
             provider = (
                 provider_factory(case, ws_root)
                 if provider_factory is not None
-                else _OfflineScriptedZeusProvider(case, ws_root)
+                else _OfflineScriptedHermesProvider(case, ws_root)
             )
-            service = ZeusService(
+            service = HermesService(
                 store=store,
                 provider=provider,
-                config=ZeusConfig(
+                config=HermesConfig(
                     workspace_root=ws_root,
                     max_steps=max_steps,
                     default_workspace_mode=case.workspace_mode,
@@ -471,8 +471,8 @@ def evaluate_zeus_routing(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m tests.evals.zeus_routing",
-        description="Run the Zeus Chief-of-Staff trajectory routing benchmark.",
+        prog="python -m tests.evals.hermes_routing",
+        description="Run the Hermes Project Chief-of-Staff trajectory routing benchmark.",
     )
     parser.add_argument("--dataset", type=Path, default=None)
     mode = parser.add_mutually_exclusive_group()
@@ -488,17 +488,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    cases = load_zeus_routing_dataset(args.dataset)
+    cases = load_hermes_routing_dataset(args.dataset)
     if args.case_ids:
         wanted = {item.strip() for item in args.case_ids.split(",") if item.strip()}
         cases = [c for c in cases if c.case_id in wanted]
 
-    provider_factory: Callable[[ZeusRoutingCase, Path | None], LLMProvider] | None = None
+    provider_factory: Callable[[HermesRoutingCase, Path | None], LLMProvider] | None = None
     if args.live:
         live_provider = build_provider(provider=args.provider, model=args.model)
         provider_factory = lambda _case, _ws: live_provider  # noqa: E731
 
-    scorecard = evaluate_zeus_routing(
+    scorecard = evaluate_hermes_routing(
         cases,
         provider_factory=provider_factory,
         max_steps=args.max_steps,

@@ -1,13 +1,11 @@
-"""Zeus: workspace-scoped, read-only Chief-of-Staff master intake agent and router.
+"""Global Zeus (Chief-of-Staff) service: cross-project router, memory, and scratch lane.
 
-Zeus mirrors the T3 Chief-of-Staff workflow natively inside Olympus4SWE:
-- Strictly read-only workspace inspection (``write_scope=[]``, zero write/bash tools)
-- Dynamic manifest discovery over builtin and custom YAML workflows
-- Deterministic control-plane boundary on ``dispatch_run`` (workflow registry,
-  reachable-node capability checks, caller-locked ``spec_only`` & ``HillclimbConfig``
-  authority, and symlink-safe ``scope_paths`` validation)
-- Workspace-scoped persistent threads and messages stored in ``RunStore`` with
-  generation-fenced turn commits for CLI, headless sessions, evals, and Phase 2 Web UI
+Zeus sits strictly above project-scoped Hermes instances:
+- Zero repo-inspection tools (no ``read_file``, ``glob_files``, ``grep_files``)
+- Zero direct workflow-dispatch tools (no ``dispatch_run`` or ``list_workflows``)
+- Exactly 8 deterministic control-plane tools bridging GlobalStore, GlobalContextStore,
+  ProjectProvisioner, Project Hermes instances, and an isolated scratch ``direct_agent`` lane
+- Generation-scoped conversation history with atomic ``handoff.md`` hot-reset
 """
 
 from __future__ import annotations
@@ -17,2054 +15,206 @@ import re
 import shlex
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
-from typing import Any, Literal, Protocol, runtime_checkable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, cast
 
-from pydantic import Field, ValidationError
+from pydantic import Field
 
 from olympus.core.contracts import (
-    BudgetLedger,
-    HillclimbConfig,
+    DelegationRecord,
+    DelegationStatus,
+    ProjectRecord,
     RunMode,
-    RunStatus,
     StrictModel,
-    TaskStatus,
-    ZeusDispatchedRun,
-    ZeusDispatchMode,
     ZeusMessage,
     ZeusThread,
     ZeusTurnResult,
+    new_id,
 )
-from olympus.core.global_context import GlobalContextError, GlobalContextStore
-from olympus.core.global_store import GlobalStore, GlobalStoreError, resolve_olympus_home
-from olympus.core.store import ConcurrencyConflictError, NotFoundError, RunStore
-from olympus.graph.loader import (
-    WorkflowDefinition,
-    list_builtin_workflows,
-    load_workflow,
-    scope_entry_within_bounds,
+from olympus.core.global_context import (
+    DEFAULT_HANDOFF_MAX_CHARS,
+    DEFAULT_PROFILE_MAX_CHARS,
+    ContextWriteMode,
+    GlobalContextError,
+    GlobalContextStore,
 )
-from olympus.providers.base import LLMProvider, ToolSpec
+from olympus.core.global_store import (
+    GlobalStore,
+    GlobalStoreError,
+    open_sqlite_readonly,
+    resolve_olympus_home,
+)
+from olympus.core.provisioning_rules import ProvisioningValidationError
+from olympus.core.store import RunStore
+from olympus.providers.base import LLMProvider, ToolSpec, canonical_tool_specs
 from olympus.providers.types import ChatMessage
-from olympus.tools.aci import WorkspaceToolkit
-
-WorkspaceModeName = Literal["brownfield", "greenfield", "spec_only"]
-TaskTypeName = Literal["feature", "fix", "refactor", "blueprint"]
-ScopeEnforcement = Literal["advisory", "strict"]
-
-
-@runtime_checkable
-class RunExecutionTracker(Protocol):
-    """Read-only live execution probe injected by ``RunExecutionManager``."""
-
-    def is_running(self, run_id: str) -> bool: ...
-
-    def active_run_ids(self) -> list[str]: ...
-
-    def get_state(self, run_id: str) -> Mapping[str, Any] | None: ...
-
-_READ_ONLY_WORKSPACE_TOOLS: frozenset[str] = frozenset(
-    {"read_file", "glob_files", "grep_files"}
+from olympus.session.executor import RunExecutionManager
+from olympus.session.hermes import (
+    HermesConfig,
+    HermesDispatchRequest,
+    HermesService,
+    resolve_hermes_context_snippets,
 )
-_ZEUS_CONTROL_TOOLS: frozenset[str] = frozenset(
-    {"list_workflows", "dispatch_run", "list_runs", "get_run_receipt"}
+from olympus.session.provisioning import (
+    ProjectProvisioner,
+    ProjectProvisionError,
+    ScaffoldKind,
 )
-_ALLOWED_ZEUS_TOOLS: frozenset[str] = _READ_ONLY_WORKSPACE_TOOLS | _ZEUS_CONTROL_TOOLS
-_MUTATING_STOP_AFTERS: frozenset[str] = frozenset({"execute", "verify"})
-_MUTATING_NODE_TYPES: frozenset[str] = frozenset(
+from olympus.session.runner import SessionConfig
+
+ZEUS_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "execute_task_dag",
-        "build_direct",
-        "hygiene_pass",
-        "arena_race",
-        "hillclimb_loop",
-    }
-)
-_WORKSPACE_NODE_TYPES: frozenset[str] = _MUTATING_NODE_TYPES | frozenset(
-    {
-        "explore_reproduce",
-        "architect_sketch",
-        "interrogate_review",
-        "verify_surface",
+        "list_projects",
+        "get_project_status",
+        "create_project",
+        "manage_project",
+        "delegate_to_project",
+        "get_delegation_receipt",
+        "update_global_context",
+        "run_general_task",
     }
 )
 
-_STRICT_SCOPE_WORKFLOWS: frozenset[str] = frozenset({"repo_fast_patch", "pstack_hillclimb"})
-_SHELL_METACHAR_RE = re.compile(r"[;&|`$><\r\n]")
-_FORBIDDEN_HILLCLIMB_BINARIES: frozenset[str] = frozenset(
-    {"rm", "sudo", "curl", "wget", "chmod", "chown", "dd", "mkfs", "kill", "pkill", "shutdown"}
+_DELEGATION_STATUS_PRECEDENCE: tuple[DelegationStatus, ...] = (
+    "awaiting_human",
+    "failed",
+    "paused",
+    "running",
+    "completed",
+    "cancelled",
+    "dispatched",
 )
 
-_ZEUS_SYSTEM_PROMPT = """You are Zeus, the Chief of Staff (master intake and routing agent) for
-Olympus4SWE.
+_ACTIVE_RAW_RUN_STATUSES: frozenset[str] = frozenset(
+    {"queued", "aligning", "designing", "planning", "running"}
+)
 
-## Hard Rules
-1. You are STRICTLY READ-ONLY. Never attempt to edit files or run shell commands. Your job is to
-   inspect context quickly, scope the task clearly, choose the right workflow from the live
-   catalog, and dispatch or clarify.
-2. When a workspace is bound and the user asks about existing code, bugs, refactors, or
-   performance, do 1-3 targeted read-only lookups (`glob_files` / `grep_files` / `read_file`) first
-   so your `dispatch_run` brief names real `scope_paths`, root-cause clues, and concrete acceptance
-   criteria.
-3. Never guess or fabricate workflow names, file paths, or required configs. Always follow the live
-   workflow manifest catalog provided below.
-4. Distinguish route/prerequisite ambiguity from product/domain ambiguity:
-   - **Three-tier blueprint routing** (check code-mutation intent AND tradeoff complexity):
-     - Tier 1 (`full_sdlc_tdd`): User wants code implemented for a vague/0-to-1 greenfield product
-       or heavy end-to-end TDD system. The route IS clear: dispatch `full_sdlc_tdd` immediately so
-       downstream Stage 1 Align handles domain clarification. Do NOT stall asking product questions.
-     - Tier 2 (`product_blueprint`, read-only, 1x baseline): User wants Spec/Design/TaskPlan ONLY
-       (no code edits) for standard requirements where one clear architectural route suffices.
-     - Tier 3 (`deliberative_blueprint`, read-only, ~3.8x cost): Dispatch ONLY when the user wants
-       a read-only blueprint/RFC (no code edits) AND the problem involves high-uncertainty
-       multi-perspective requirements OR contested mutually exclusive architecture routes with real
-       structural tradeoffs (or explicitly requests multi-perspective debate/RFC tradeoffs).
-       NEVER dispatch `deliberative_blueprint` for small single-file fixes, config updates, or
-       obvious localized edits (route those to `repo_fast_patch` or `pstack_bugfix`).
-   - **Read-only vs. mutation boundary**: If the user's intent crosses the read-only vs.
-     code-mutation boundary ambiguously (e.g., "login returns 500, take a look" without saying
-     whether to only diagnose or also fix), ask ONE concise clarifying question instead of mutating
-     code prematurely.
-   - **Scalar optimization (`pstack_hillclimb`)**: When a workspace is bound and the user asks for
-     measurable scalar optimization (latency, throughput, memory, score), inspect the repository
-     first to see whether a frozen benchmark/eval script already exists. If a real benchmark script
-     exists in-repo, extract exact verified `frozen_harness_paths`, `metric_command`,
-     `metric_regex`, `direction`, and disjoint `write_scope` into `hillclimb_config` (never
-     fabricate paths or shell chains). If no frozen benchmark script exists and the user did not
-     supply one, ask for the benchmark details or offer `pstack_craft`.
-   - **Competitive race (`pstack_arena`)**: Multi-worktree competitive race has very high cost.
-     Dispatch ONLY when the user explicitly asks for competing approaches, architectural bake-offs,
-     or grafting ideas across implementations; otherwise prefer `pstack_craft` or ask first.
-   - **Last-resort direct agent (`direct_agent`)**: Match the 9 specialized workflows first, and
-     ask ONE concise clarifying question (`CLARIFY`) whenever read-only vs. code-mutation intent
-     is ambiguous. Dispatch `direct_agent` ONLY when (a) the user explicitly asks to bypass
-     structured workflows/pipelines and run a raw/freeform coding agent directly, OR (b) the
-     request is a non-SDLC ad-hoc chore, one-off script, data wrangling, environment experiment,
-     or open-ended scratchpad that fits none of the 9 specialized workflows. NEVER route bug fixes,
-     localized patches, scoped features/refactors, read-only Q&A, blueprints, greenfield TDD,
-     scalar benchmarks, or ambiguous read-only vs. mutation requests to `direct_agent`.
-5. Dispatch modes come dynamically from each workflow's manifest (`mode=autonomous` vs
-   `mode=collaborative`):
-   - For `mode=autonomous` workflows: pack exact `scope_paths`, root-cause clues, and verification
-     criteria into `raw_input`, call `dispatch_run`, and summarize the dispatched run.
-   - For `mode=collaborative` (`autonomy=gated`) workflows: pack your read-only findings into
-     `raw_input`, call `dispatch_run`, and hand the run card back to the user to align directly
-     with the gated workflow's checkpoints.
-6. Use `get_run_receipt` (supports single `run_id`, batch `run_ids`, or `thread_only=true`) and
-   `list_runs` when the user asks about active or completed runs.
-7. Reply concisely in the user's language (Chinese if the user writes Chinese, English if the user
-   writes English). When you dispatch a run, clearly state the chosen workflow, scoped files,
-   acceptance expectations, and returned run ID.
-"""
-
-
-class ZeusDispatchRequest(StrictModel):
-    """Validated dispatch payload produced by Zeus's ``dispatch_run`` tool."""
-
-    workflow_name: str = Field(min_length=1)
-    title: str = Field(min_length=1)
-    raw_input: str = Field(min_length=1)
-    scope_paths: list[str] = Field(default_factory=list)
-    scope_enforcement: ScopeEnforcement = "advisory"
-    constraints: list[str] = Field(default_factory=list)
-    workspace_mode: WorkspaceModeName = "brownfield"
-    task_type: TaskTypeName = "feature"
-    base_ref: str | None = None
-    hillclimb_config: dict[str, Any] | None = None
-    rationale: str = ""
-    workflow_family: str = "sdlc"
-    dispatch_mode: ZeusDispatchMode = "autonomous"
-    turn_fence: tuple[str, int, int] | None = None
-
-
-ZeusRunDispatcher = Callable[[ZeusDispatchRequest], ZeusDispatchedRun]
+_ZEUS_SYSTEM_PROMPT = (
+    "You are Olympus Zeus (Global Chief of Staff), the user's fast, direct second self "
+    "across all registered projects.\n\n"
+    "Hard rules:\n"
+    "1. Never inspect single-project source code and never directly run the 9 engineering "
+    "workflows (you have no file-reading or workflow-dispatch tools).\n"
+    "2. For any task targeting a registered project, call "
+    "`delegate_to_project(project_ref, objective, constraints, depends_on, mode)` so that "
+    "project's own Hermes inspects the repo and routes the right engineering workflow.\n"
+    "3. For tasks spanning multiple registered projects, call `delegate_to_project` once per "
+    "affected project and express ordering via `depends_on`.\n"
+    "4. For creating a brand-new (greenfield) project, call `create_project` with "
+    "`initial_prompt` and `auto_start_hermes=true` so the repo is provisioned and handed off "
+    "directly to its greenfield Hermes.\n"
+    "5. For registering an existing local repo, call "
+    "`manage_project(action='register', root_path=...)`. Use `manage_project` with "
+    "`action='archive'` or `action='update_summary'` for lifecycle and summary updates.\n"
+    "6. When the user states durable cross-project preferences, coding habits, or standing "
+    "rules, persist them via "
+    "`update_global_context(target='profile', content=..., mode='append')` "
+    "(or `mode='replace'` if asked to overwrite).\n"
+    "7. Call `run_general_task` ONLY for project-unaffiliated ad-hoc chores (standalone "
+    "scripts, data conversions, quick scratch experiments) that do NOT target any registered "
+    "project.\n"
+    "8. If a request is genuinely ambiguous about which project to touch or asks for repo "
+    "work without naming/registering the project, ask one concise clarifying question "
+    "instead of guessing or falling back to `run_general_task`.\n"
+    "9. Keep replies brief, direct, and grounded in actual tool receipts. Do not invent "
+    "run IDs or delegation IDs."
+)
 
 
 @dataclass(frozen=True)
 class ZeusConfig:
-    """Configuration for a workspace-scoped Zeus service instance."""
+    """Configuration for a Global Zeus service instance."""
 
-    workspace_root: Path | None = None
-    workspace_id: str | None = None
+    olympus_home: Path | None = None
+    allowed_roots: tuple[Path, ...] | None = None
     max_steps: int = 8
     history_limit: int = 20
-    history_recent_messages: int = 6
-    history_char_budget: int = 24_000
-    custom_workflows: tuple[Path, ...] = ()
-    default_workspace_mode: WorkspaceModeName = "brownfield"
-    default_base_ref: str | None = None
-    default_scope_paths: tuple[str, ...] = ()
-    default_scope_enforcement: ScopeEnforcement | None = None
+    history_char_budget: int = 20_000
+    profile_max_chars: int = DEFAULT_PROFILE_MAX_CHARS
+    handoff_max_chars: int = DEFAULT_HANDOFF_MAX_CHARS
+    temperature: float = 0.0
+    record_only: bool = False
+    wait: bool = False
     stage_driver: str | None = None
     worker_driver: str | None = None
     reviewer_driver: str | None = None
-    role_drivers: dict[str, str] = field(default_factory=dict)
-    temperature: float = 0.0
-    max_dispatches_per_turn: int | None = None
-    require_explicit_hillclimb_config: bool = False
-    global_context_snippet: str = ""
-    project_context_snippet: str = ""
 
 
-def resolve_zeus_context_snippets(
-    workspace_root: Path | str | None,
+class ZeusProjectDelegationResult(StrictModel):
+    """Normalized outcome returned by a ProjectHermesBridge invocation."""
+
+    hermes_thread_id: str | None = None
+    dispatched_run_ids: list[str] = Field(default_factory=list)
+    status: DelegationStatus = "dispatched"
+    summary: str = ""
+    assistant_reply: str = ""
+    needs_human: bool = False
+
+
+class ZeusScratchResult(StrictModel):
+    """Normalized outcome returned by a ScratchDirectRunner invocation."""
+
+    run_id: str | None = None
+    workspace_dir: str
+    state_dir: str
+    status: DelegationStatus = "dispatched"
+    summary: str = ""
+
+
+class ZeusHandoffResult(StrictModel):
+    """Outcome of a Zeus hot-reset handoff operation."""
+
+    thread: ZeusThread
+    handoff_path: str
+    previous_generation: int
+    new_generation: int
+    summary: str
+
+
+ProjectHermesBridge = Callable[
+    [ProjectRecord, str, list[str], str],
+    ZeusProjectDelegationResult,
+]
+ScratchDirectRunner = Callable[
+    [str, str, Path, Path],
+    ZeusScratchResult,
+]
+
+
+def _map_raw_run_status(raw_status: str) -> DelegationStatus:
+    norm = raw_status.strip().lower()
+    if norm == "awaiting_human":
+        return "awaiting_human"
+    if norm == "failed":
+        return "failed"
+    if norm == "paused":
+        return "paused"
+    if norm in _ACTIVE_RAW_RUN_STATUSES:
+        return "running"
+    if norm == "completed":
+        return "completed"
+    if norm == "cancelled":
+        return "cancelled"
+    return "dispatched"
+
+
+def aggregate_delegation_status(
+    raw_statuses: Sequence[str],
     *,
-    olympus_home: Path | str | None = None,
-    profile_max_chars: int = 3_000,
-    project_max_chars: int = 2_000,
-) -> tuple[str, str]:
-    """Read bounded global profile and project Markdown snippets without creating any files."""
-    home = resolve_olympus_home(olympus_home)
-    ctx_store = GlobalContextStore(
-        home,
-        profile_max_chars=max(1, profile_max_chars),
-        project_max_chars=max(1, project_max_chars),
-    )
-
-    profile_snippet = ""
-    try:
-        profile_snippet = ctx_store.read_profile(max_chars=max(1, profile_max_chars)).strip()
-    except (GlobalContextError, OSError):
-        profile_snippet = ""
-
-    project_snippet = ""
-    global_db = home / "global.db"
-    if workspace_root is not None and global_db.is_file():
-        try:
-            global_store = GlobalStore(global_db, read_only=True)
-            project = global_store.get_project_by_root(workspace_root)
-        except (GlobalStoreError, sqlite3.Error, OSError):
-            project = None
-        if project is not None and project.status == "active":
-            try:
-                project_snippet = ctx_store.read_project_context(
-                    project.slug,
-                    max_chars=max(1, project_max_chars),
-                ).strip()
-            except (GlobalContextError, OSError):
-                project_snippet = ""
-
-    return profile_snippet, project_snippet
-
-
-def _reachable_nodes(definition: WorkflowDefinition) -> list[Any]:
-    by_name = {node.name: node for node in definition.nodes}
-    outgoing: dict[str, list[str]] = {}
-    for edge in definition.edges:
-        outgoing.setdefault(edge.source, []).append(edge.target)
-    for router in definition.routers:
-        targets = [*router.rules.values(), router.default]
-        outgoing.setdefault(router.at, []).extend(targets)
-    for node in definition.nodes:
-        if node.on_error:
-            outgoing.setdefault(node.name, []).append(node.on_error)
-
-    seeds = outgoing.get("START") or ([definition.nodes[0].name] if definition.nodes else [])
-    visited: set[str] = set()
-    stack = list(seeds)
-    while stack:
-        cur = stack.pop()
-        if cur in visited or cur not in by_name:
-            continue
-        visited.add(cur)
-        stack.extend(outgoing.get(cur, ()))
-    return [node for node in definition.nodes if node.name in visited]
-
-
-def _workflow_requires_hillclimb_config(definition: WorkflowDefinition) -> bool:
-    return any(node.type == "hillclimb_loop" for node in _reachable_nodes(definition))
-
-
-def _workflow_mutates_workspace(definition: WorkflowDefinition) -> bool:
-    # Reachable mutating nodes always win over a misleading descriptive autonomy label.
-    if any(node.type in _MUTATING_NODE_TYPES for node in _reachable_nodes(definition)):
-        return True
-    if definition.autonomy == "read_only":
-        return False
-    return definition.stop_after in _MUTATING_STOP_AFTERS
-
-
-def _workflow_requires_workspace(definition: WorkflowDefinition) -> bool:
-    if _workflow_mutates_workspace(definition):
-        return True
-    return any(node.type in _WORKSPACE_NODE_TYPES for node in _reachable_nodes(definition))
-
-
-def _workflow_dispatch_mode(definition: WorkflowDefinition) -> ZeusDispatchMode:
-    return "collaborative" if definition.autonomy == "gated" else "autonomous"
-
-
-def _workflow_cost_tier(definition: WorkflowDefinition) -> str:
-    if definition.cost_tier is not None:
-        return definition.cost_tier
-    if definition.autonomy == "read_only" or definition.family == "minimal":
-        return "low"
-    if definition.name in ("deliberative_blueprint", "pstack_arena"):
-        return "very_high"
-    if definition.stop_after in ("execute", "verify"):
-        return "high"
-    return "medium"
-
-
-def _default_scope_enforcement(definition: WorkflowDefinition) -> ScopeEnforcement:
-    if definition.name in _STRICT_SCOPE_WORKFLOWS or _workflow_requires_hillclimb_config(
-        definition
-    ):
-        return "strict"
-    return "advisory"
-
-
-def load_workflow_catalog(
-    custom_workflows: Sequence[Path] = (),
-) -> dict[str, WorkflowDefinition]:
-    """Load all builtin YAML workflows plus any registered custom YAML templates."""
-    catalog: dict[str, WorkflowDefinition] = {}
-    for name in list_builtin_workflows():
-        definition = load_workflow(name)
-        catalog[definition.name] = definition
-    for path in custom_workflows:
-        definition = load_workflow(path)
-        catalog[definition.name] = definition
-    return catalog
-
-
-def summarize_workflow_catalog(
-    catalog: Mapping[str, WorkflowDefinition],
-) -> list[dict[str, Any]]:
-    """Render deterministic manifest metadata exposed to Zeus and Web/CLI callers."""
-    entries: list[dict[str, Any]] = []
-    ordered_names = sorted(
-        catalog,
-        key=lambda wf_name: (1 if catalog[wf_name].family == "direct" else 0, wf_name),
-    )
-    for name in ordered_names:
-        definition = catalog[name]
-        entries.append(
-            {
-                "name": definition.name,
-                "family": definition.family,
-                "autonomy": definition.autonomy,
-                "cost_tier": _workflow_cost_tier(definition),
-                "routing_cue": definition.routing_cue,
-                "stop_after": definition.stop_after,
-                "topology": definition.topology,
-                "dispatch_mode": _workflow_dispatch_mode(definition),
-                "default_scope_enforcement": _default_scope_enforcement(definition),
-                "mutates_workspace": _workflow_mutates_workspace(definition),
-                "requires_workspace": _workflow_requires_workspace(definition),
-                "requires_hillclimb_config": _workflow_requires_hillclimb_config(definition),
-                "applicable_scenarios": list(definition.applicable_scenarios),
-                "anti_patterns": list(definition.anti_patterns),
-                "description": definition.description,
-            }
-        )
-    return entries
-
-
-def _normalize_single_repo_path(
-    raw_text: str,
-    *,
-    field_name: str,
-    workspace_root: Path | None,
-) -> tuple[str | None, str | None]:
-    text = raw_text.strip()
-    if not text:
-        return None, None
-    candidate = Path(text)
-    root_resolved = workspace_root.resolve() if workspace_root is not None else None
-    if candidate.is_absolute():
-        if ".." in candidate.parts:
-            return None, f"{field_name} entry '{text}' must not contain '..' segments."
-        if root_resolved is None:
-            return (
-                None,
-                f"{field_name} entry '{text}' must be relative when no workspace is bound.",
-            )
-        try:
-            rel = candidate.resolve().relative_to(root_resolved).as_posix()
-        except ValueError:
-            return None, f"{field_name} entry '{text}' escapes workspace root '{root_resolved}'."
-        return (None if rel == "." else rel), None
-
-    posix = text.replace("\\", "/")
-    while posix.startswith("./"):
-        posix = posix[2:]
-    posix = posix.rstrip("/")
-    if not posix or posix == ".":
-        return None, None
-    parts = PurePosixPath(posix).parts
-    if ".." in parts or (parts and parts[0] == "/"):
-        return None, f"{field_name} entry '{text}' must not traverse outside workspace root."
-
-    if root_resolved is not None:
-        resolved = (root_resolved / posix).resolve()
-        try:
-            rel = resolved.relative_to(root_resolved).as_posix()
-        except ValueError:
-            return None, f"{field_name} entry '{text}' escapes workspace root '{root_resolved}'."
-        return (None if rel == "." else rel), None
-
-    return posix, None
-
-
-def _normalize_scope_paths(
-    raw_paths: Any,
-    *,
-    workspace_root: Path | None,
-) -> tuple[list[str], str | None]:
-    if raw_paths is None:
-        return [], None
-    if not isinstance(raw_paths, list):
-        return [], "scope_paths must be a list of repo-relative file or directory paths."
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for item in raw_paths:
-        clean, err = _normalize_single_repo_path(
-            str(item),
-            field_name="scope_paths",
-            workspace_root=workspace_root,
-        )
-        if err is not None:
-            return [], err
-        if clean and clean not in seen:
-            seen.add(clean)
-            normalized.append(clean)
-    return normalized, None
-
-
-def _validate_hillclimb_workspace_paths(
-    config: HillclimbConfig,
-    *,
-    workspace_root: Path | None,
-) -> str | None:
-    if workspace_root is None:
-        return "pstack_hillclimb requires a bound workspace."
-    root_resolved = workspace_root.resolve()
-    for path_str in config.frozen_harness_paths:
-        clean, err = _normalize_single_repo_path(
-            path_str,
-            field_name="frozen_harness_paths",
-            workspace_root=root_resolved,
-        )
-        if err is not None or not clean:
-            return err or f"Invalid frozen_harness_paths entry '{path_str}'."
-        resolved = (root_resolved / clean).resolve()
-        if not resolved.is_file():
-            return (
-                f"frozen_harness_paths entry '{clean}' does not exist as a file in workspace. "
-                "Do not fabricate benchmark paths; ask the user for the real benchmark script "
-                "or dispatch 'pstack_craft' instead."
-            )
-    for path_str in config.write_scope:
-        clean, err = _normalize_single_repo_path(
-            path_str,
-            field_name="write_scope",
-            workspace_root=root_resolved,
-        )
-        if err is not None or not clean:
-            return err or f"Invalid write_scope entry '{path_str}'."
-    return None
-
-
-def _validate_hillclimb_command_safety(metric_command: str) -> str | None:
-    """Reject shell chaining, redirection, and destructive/network binaries in LLM-proposed cmds."""
-    cmd = metric_command.strip()
-    if not cmd:
-        return "hillclimb_config.metric_command must be non-empty."
-    if _SHELL_METACHAR_RE.search(cmd):
-        return (
-            "hillclimb_config.metric_command must be a single direct benchmark command without "
-            "shell chaining, pipes, redirection, or command substitution."
-        )
-    try:
-        tokens = shlex.split(cmd)
-    except ValueError as exc:
-        return f"hillclimb_config.metric_command has invalid shell quoting: {exc}"
-    if not tokens:
-        return "hillclimb_config.metric_command must be non-empty."
-    binary = Path(tokens[0]).name.lower()
-    if binary in _FORBIDDEN_HILLCLIMB_BINARIES:
-        return (
-            f"hillclimb_config.metric_command binary '{binary}' is not permitted in "
-            "model-proposed benchmark commands."
-        )
-    return None
-
-
-def _default_task_type(definition: WorkflowDefinition) -> TaskTypeName:
-    if definition.stop_after in ("goal", "design", "plan"):
-        return "blueprint"
-    if definition.name in ("pstack_bugfix", "repo_fast_patch"):
-        return "fix"
-    if definition.name in ("pstack_arena", "pstack_hillclimb"):
-        return "refactor"
-    return "feature"
-
-
-def _extract_receipt_evidence(snap: Mapping[str, Any], events: Sequence[Any]) -> dict[str, Any]:
-    changed_files: list[str] = []
-    seen_files: set[str] = set()
-
-    def _add_files(items: Any) -> None:
-        if not isinstance(items, list):
-            return
-        for item in items:
-            cleaned = str(item).strip()
-            if cleaned and cleaned not in seen_files:
-                seen_files.add(cleaned)
-                changed_files.append(cleaned)
-
-    plan = snap.get("plan")
-    accepted_tasks = 0
-    failed_tasks = 0
-    blocked_tasks = 0
-    total_tasks = 0
-    if plan is not None:
-        tasks = getattr(plan, "tasks", ())
-        total_tasks = len(tasks)
-        for task in tasks:
-            if task.status == TaskStatus.ACCEPTED:
-                accepted_tasks += 1
-                _add_files(list(task.write_scope))
-            elif task.status == TaskStatus.FAILED:
-                failed_tasks += 1
-            elif task.status == TaskStatus.BLOCKED:
-                blocked_tasks += 1
-
-    latest_verification: dict[str, Any] | None = None
-    latest_completion: dict[str, Any] | None = None
-    latest_pause: dict[str, Any] | None = None
-    pending_gates: list[str] = []
-    zeus_thread_id: str | None = None
-    token_usage: dict[str, int] = {
-        "llm_calls": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "reasoning_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_write_tokens": 0,
-        "total_tokens": 0,
-    }
-    has_token_usage = False
-
-    ledger = snap.get("budget_ledger")
-    if isinstance(ledger, BudgetLedger) and (
-        ledger.total_tokens > 0 or ledger.llm_calls_used > 0
-    ):
-        token_usage = {
-            "llm_calls": ledger.llm_calls_used,
-            "input_tokens": ledger.input_tokens,
-            "output_tokens": ledger.output_tokens,
-            "reasoning_tokens": ledger.reasoning_tokens,
-            "cache_read_tokens": ledger.cache_read_tokens,
-            "cache_write_tokens": ledger.cache_write_tokens,
-            "total_tokens": ledger.total_tokens,
-        }
-        has_token_usage = True
-
-    for ev in events:
-        payload = ev.payload if isinstance(ev.payload, Mapping) else {}
-        raw_meta = payload.get("metadata")
-        meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
-        if zeus_thread_id is None:
-            raw_tid = payload.get("zeus_thread_id") or meta.get("zeus_thread_id")
-            if isinstance(raw_tid, str) and raw_tid.strip():
-                zeus_thread_id = raw_tid.strip()
-        for key in (
-            "promoted_files",
-            "applied_paths",
-            "changed_paths",
-            "changed_files",
-            "modified_files",
-        ):
-            _add_files(payload.get(key))
-        if not has_token_usage:
-            raw_usage = payload.get("token_usage") or payload.get("usage")
-            if isinstance(raw_usage, Mapping):
-                in_tok = raw_usage.get("input_tokens")
-                out_tok = raw_usage.get("output_tokens")
-                tot_tok = raw_usage.get("total_tokens")
-                if isinstance(in_tok, int) and isinstance(out_tok, int):
-                    token_usage["llm_calls"] += 1
-                    token_usage["input_tokens"] += in_tok
-                    token_usage["output_tokens"] += out_tok
-                    token_usage["total_tokens"] += (
-                        tot_tok if isinstance(tot_tok, int) else (in_tok + out_tok)
-                    )
-                    has_token_usage = True
-        summary = {
-            k: payload[k]
-            for k in (
-                "status",
-                "passed",
-                "check_count",
-                "summary",
-                "best_metric",
-                "baseline_metric",
-                "stopped_reason",
-                "winner",
-                "workflow",
-                "message",
-                "assistant_reply",
-                "workspace_path",
-                "workspace_isolation",
-                "turn_index",
-            )
-            if k in payload
-        }
-        if ev.event_type in (
-            "craft.verify_recorded",
-            "craft.investigation_report_recorded",
-            "hillclimb.completed",
-            "arena.judged",
-            "arena.grafted",
-            "task.accepted",
-            "task.verified",
-        ):
-            latest_verification = {
-                "event_type": ev.event_type,
-                "stage": ev.stage,
-                "seq": ev.event_seq,
-                "summary": summary,
-            }
-        elif ev.event_type in ("session.completed", "craft.build_completed"):
-            merged_summary = dict(summary)
-            if (
-                ev.event_type == "session.completed"
-                and latest_completion is not None
-                and latest_completion.get("event_type") == "craft.build_completed"
-                and isinstance(latest_completion.get("summary"), Mapping)
-            ):
-                for key, value in latest_completion["summary"].items():
-                    merged_summary.setdefault(key, value)
-            latest_completion = {
-                "event_type": ev.event_type,
-                "stage": ev.stage,
-                "seq": ev.event_seq,
-                "summary": merged_summary,
-            }
-        elif ev.event_type in ("session.paused", "session.awaiting_human", "graph.paused"):
-            gate_name = payload.get("gate") or payload.get("pause_gate")
-            latest_pause = {
-                "event_type": ev.event_type,
-                "node": payload.get("node") or payload.get("paused_node"),
-                "pause_kind": payload.get("pause_kind"),
-                "gate": gate_name,
-                "reason": str(payload.get("reason") or "")[:240],
-            }
-            if isinstance(gate_name, str) and gate_name and gate_name not in pending_gates:
-                pending_gates.append(gate_name)
-
-    run_status = snap.get("status")
-    if run_status != RunStatus.AWAITING_HUMAN:
-        pending_gates = []
-    elif latest_pause is not None:
-        latest_gate = latest_pause.get("gate")
-        pending_gates = [latest_gate] if isinstance(latest_gate, str) and latest_gate else []
-
-    return {
-        "changed_files": changed_files[:50],
-        "zeus_thread_id": zeus_thread_id,
-        "latest_pause": latest_pause,
-        "pending_gates": pending_gates,
-        "token_usage": token_usage if has_token_usage else None,
-        "verification_summary": {
-            "total_tasks": total_tasks,
-            "accepted_tasks": accepted_tasks,
-            "failed_tasks": failed_tasks,
-            "blocked_tasks": blocked_tasks,
-            "latest_verification": latest_verification,
-            "latest_completion": latest_completion,
-        },
-    }
-
-
-class ZeusToolkit:
-    """Read-only workspace tools composed with Zeus's 4 deterministic control tools."""
-
-    def __init__(
-        self,
-        *,
-        store: RunStore,
-        catalog: Mapping[str, WorkflowDefinition],
-        run_dispatcher: ZeusRunDispatcher,
-        workspace_root: Path | None = None,
-        workspace_id: str | None = None,
-        default_workspace_mode: WorkspaceModeName = "brownfield",
-        default_base_ref: str | None = None,
-        default_scope_paths: Sequence[str] = (),
-        default_scope_enforcement: ScopeEnforcement | None = None,
-        inherited_constraints: Sequence[str] = (),
-        default_hillclimb_config: Mapping[str, Any] | None = None,
-        max_dispatches_per_turn: int | None = None,
-        require_explicit_hillclimb_config: bool = False,
-        freshness_check: Callable[[], None] | None = None,
-        turn_fence: tuple[str, int, int] | None = None,
-        thread_id: str | None = None,
-        execution_tracker: RunExecutionTracker | None = None,
-    ) -> None:
-        self.store = store
-        self.catalog = dict(catalog)
-        self.run_dispatcher = run_dispatcher
-        self.workspace_root = workspace_root.resolve() if workspace_root is not None else None
-        self.workspace_id = workspace_id
-        self.default_workspace_mode = default_workspace_mode
-        self.default_base_ref = default_base_ref
-        norm_default_scope, _ = _normalize_scope_paths(
-            list(default_scope_paths) if default_scope_paths else None,
-            workspace_root=self.workspace_root,
-        )
-        self.default_scope_paths = norm_default_scope
-        self.default_scope_enforcement = default_scope_enforcement
-        self.inherited_constraints = [
-            str(item).strip() for item in inherited_constraints if str(item).strip()
-        ]
-        self.default_hillclimb_config = (
-            dict(default_hillclimb_config) if default_hillclimb_config is not None else None
-        )
-        self.max_dispatches_per_turn = max_dispatches_per_turn
-        self.require_explicit_hillclimb_config = require_explicit_hillclimb_config
-        self._freshness_check = freshness_check
-        self._turn_fence = turn_fence
-        self.thread_id = thread_id
-        self._execution_tracker = execution_tracker
-        self._workspace_toolkit: WorkspaceToolkit | None = None
-        if self.workspace_root is not None and self.workspace_root.exists():
-            self._workspace_toolkit = WorkspaceToolkit(
-                self.workspace_root,
-                allowed_write_scope=(),
-                read_only=True,
-            )
-        self.dispatched_runs: list[ZeusDispatchedRun] = []
-        self.dispatch_requests: list[ZeusDispatchRequest] = []
-        self.tool_trace: list[dict[str, Any]] = []
-        self._control_specs = self._build_control_specs()
-
-    def _build_control_specs(self) -> dict[str, ToolSpec]:
-        return {
-            "list_workflows": ToolSpec(
-                name="list_workflows",
-                description=(
-                    "Return all available workflow manifests (name, family, autonomy, "
-                    "stop_after, dispatch_mode, applicable_scenarios, anti_patterns, "
-                    "and prerequisite flags)."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {},
-                    "additionalProperties": False,
-                },
-            ),
-            "dispatch_run": ToolSpec(
-                name="dispatch_run",
-                description=(
-                    "Validate parameters and dispatch a downstream workflow run. "
-                    "Returns structured validation errors if prerequisites (such as "
-                    "hillclimb_config or a bound workspace) are missing or invalid."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "workflow_name": {
-                            "type": "string",
-                            "description": "Exact workflow name from list_workflows.",
-                        },
-                        "title": {
-                            "type": "string",
-                            "description": "Short run title summarizing the task.",
-                        },
-                        "raw_input": {
-                            "type": "string",
-                            "description": (
-                                "Self-contained task brief including user intent, scoped files, "
-                                "root-cause clues, and concrete acceptance criteria."
-                            ),
-                        },
-                        "scope_paths": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": (
-                                "Optional repo-relative files or directories identified."
-                            ),
-                        },
-                        "scope_enforcement": {
-                            "type": "string",
-                            "enum": ["advisory", "strict"],
-                            "description": (
-                                "Optional scope boundary mode: 'strict' locks DiffGate/plan "
-                                "write_scope to scope_paths; bounded workflows and caller locks "
-                                "always enforce 'strict'."
-                            ),
-                        },
-                        "constraints": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Optional explicit user or architecture constraints.",
-                        },
-                        "workspace_mode": {
-                            "type": "string",
-                            "enum": ["brownfield", "greenfield", "spec_only"],
-                        },
-                        "task_type": {
-                            "type": "string",
-                            "enum": ["feature", "fix", "refactor", "blueprint"],
-                        },
-                        "base_ref": {
-                            "type": "string",
-                            "description": "Optional git base ref for worktree execution.",
-                        },
-                        "hillclimb_config": {
-                            "type": "object",
-                            "description": (
-                                "Required for pstack_hillclimb: frozen_harness_paths, "
-                                "metric_command, metric_regex, direction, write_scope."
-                            ),
-                        },
-                        "rationale": {
-                            "type": "string",
-                            "description": "Concise explanation of why this workflow was selected.",
-                        },
-                    },
-                    "required": ["workflow_name", "title", "raw_input"],
-                    "additionalProperties": False,
-                },
-            ),
-            "list_runs": ToolSpec(
-                name="list_runs",
-                description=(
-                    "List recent workflow runs in the current workspace (newest first). "
-                    "Pass thread_only=true to filter to runs dispatched by the current Zeus thread."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "limit": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 50,
-                            "description": "Maximum number of runs to return (default 10).",
-                        },
-                        "thread_only": {
-                            "type": "boolean",
-                            "description": "When true, return only runs dispatched by this thread.",
-                        },
-                    },
-                    "additionalProperties": False,
-                },
-            ),
-            "get_run_receipt": ToolSpec(
-                name="get_run_receipt",
-                description=(
-                    "Read a compact status and acceptance receipt summary for one run_id, "
-                    "a batch of run_ids, or all runs in the current Zeus thread "
-                    "(thread_only=true)."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "run_id": {"type": "string", "description": "Single target run ID."},
-                        "run_ids": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "Batch of up to 20 run IDs to aggregate.",
-                        },
-                        "thread_only": {
-                            "type": "boolean",
-                            "description": (
-                                "When true, aggregate receipts for runs dispatched by this thread."
-                            ),
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 200,
-                            "description": (
-                                "Optional max receipts returned in batch/thread mode (newest "
-                                "first; summary still reports total_matching)."
-                            ),
-                        },
-                    },
-                    "additionalProperties": False,
-                },
-            ),
-        }
-
-    def tool_specs(self) -> list[ToolSpec]:
-        specs: list[ToolSpec] = []
-        if self._workspace_toolkit is not None:
-            for spec in self._workspace_toolkit.tool_specs():
-                if spec.name in _READ_ONLY_WORKSPACE_TOOLS:
-                    specs.append(spec)
-        for name in sorted(self._control_specs):
-            specs.append(self._control_specs[name])
-        return specs
-
-    def as_pre_tool_hook(self) -> Callable[[str, dict[str, Any]], tuple[bool, str]]:
-        workspace_hook = (
-            self._workspace_toolkit.as_pre_tool_hook()
-            if self._workspace_toolkit is not None
-            else None
-        )
-        root_resolved = self.workspace_root
-
-        def _hook(tool_name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
-            if tool_name not in _ALLOWED_ZEUS_TOOLS:
-                return (
-                    False,
-                    f"Zeus is strictly read-only and may not call '{tool_name}'. "
-                    f"Allowed tools: {', '.join(sorted(_ALLOWED_ZEUS_TOOLS))}.",
-                )
-            if tool_name in _READ_ONLY_WORKSPACE_TOOLS:
-                if workspace_hook is None or root_resolved is None:
-                    return False, "No workspace directory is bound for read-only inspection."
-                raw_path = arguments.get("path")
-                if raw_path is not None:
-                    if not isinstance(raw_path, str) or not raw_path.strip():
-                        return False, "path must be a non-empty absolute path inside workspace."
-                    candidate = Path(raw_path)
-                    if not candidate.is_absolute():
-                        return (
-                            False,
-                            f"path '{raw_path}' must be an absolute path inside workspace.",
-                        )
-                    try:
-                        resolved = candidate.resolve()
-                        resolved.relative_to(root_resolved)
-                    except ValueError:
-                        return (
-                            False,
-                            f"path '{raw_path}' escapes workspace root '{root_resolved}'.",
-                        )
-                return workspace_hook(tool_name, arguments)
-            return True, ""
-
-        return _hook
-
-    def _run_in_scope(self, run_record: Mapping[str, Any]) -> bool:
-        if self.workspace_id is not None:
-            run_ws_id = run_record.get("workspace_id")
-            if run_ws_id is not None:
-                return str(run_ws_id) == self.workspace_id
-            if self.workspace_root is not None and run_record.get("workspace_root"):
-                return Path(str(run_record["workspace_root"])).resolve() == self.workspace_root
-            return False
-        if self.workspace_root is not None:
-            raw_root = run_record.get("workspace_root")
-            if not raw_root:
-                return False
-            return Path(str(raw_root)).resolve() == self.workspace_root
-        # Unbound global Zeus thread may only view unbound runs, never leak bound repos.
-        return run_record.get("workspace_id") is None and not run_record.get("workspace_root")
-
-    def execute(self, name: str, arguments: dict[str, Any]) -> str:
-        if name not in _ALLOWED_ZEUS_TOOLS:
-            output = (
-                f"Error: Zeus is strictly read-only and cannot execute '{name}'. "
-                f"Allowed tools: {', '.join(sorted(_ALLOWED_ZEUS_TOOLS))}"
-            )
-            self._record_trace(name, arguments, ok=False, summary=output)
-            return output
-
-        if name in _READ_ONLY_WORKSPACE_TOOLS:
-            if self._workspace_toolkit is None:
-                output = "Error: no workspace directory is bound for read-only inspection."
-                self._record_trace(name, arguments, ok=False, summary=output)
-                return output
-            output = self._workspace_toolkit.execute(name, arguments)
-            self._record_trace(
-                name,
-                arguments,
-                ok=not output.startswith("Error:"),
-                summary=output[:240],
-            )
-            return output
-
-        if name == "list_workflows":
-            return self._exec_list_workflows(arguments)
-        if name == "dispatch_run":
-            return self._exec_dispatch_run(arguments)
-        if name == "list_runs":
-            return self._exec_list_runs(arguments)
-        if name == "get_run_receipt":
-            return self._exec_get_run_receipt(arguments)
-        return f"Error: unknown tool '{name}'."
-
-    def _record_trace(
-        self,
-        name: str,
-        arguments: Mapping[str, Any],
-        *,
-        ok: bool,
-        summary: str,
-    ) -> None:
-        compact_args: dict[str, Any] = {}
-        for key, value in arguments.items():
-            if isinstance(value, str) and len(value) > 200:
-                compact_args[key] = value[:200] + "..."
-            else:
-                compact_args[key] = value
-        self.tool_trace.append(
-            {
-                "tool": name,
-                "ok": ok,
-                "arguments": compact_args,
-                "summary": summary[:300],
-            }
-        )
-
-    @staticmethod
-    def _check_json_schema_value(
-        key: str, value: Any, prop_schema: Mapping[str, Any]
-    ) -> str | None:
-        expected_type = prop_schema.get("type")
-        if expected_type == "string":
-            if not isinstance(value, str):
-                return f"argument '{key}' must be a string."
-        elif expected_type == "integer":
-            if not isinstance(value, int) or isinstance(value, bool):
-                return f"argument '{key}' must be an integer."
-            minimum = prop_schema.get("minimum")
-            maximum = prop_schema.get("maximum")
-            if isinstance(minimum, int) and value < minimum:
-                return f"argument '{key}' must be >= {minimum}."
-            if isinstance(maximum, int) and value > maximum:
-                return f"argument '{key}' must be <= {maximum}."
-        elif expected_type == "boolean":
-            if not isinstance(value, bool):
-                return f"argument '{key}' must be a boolean."
-        elif expected_type == "object":
-            if not isinstance(value, Mapping):
-                return f"argument '{key}' must be a JSON object."
-        elif expected_type == "array":
-            if not isinstance(value, list):
-                return f"argument '{key}' must be a list."
-            item_schema = prop_schema.get("items")
-            if isinstance(item_schema, Mapping) and item_schema.get("type") == "string":
-                for idx, item in enumerate(value):
-                    if not isinstance(item, str):
-                        return f"argument '{key}[{idx}]' must be a string."
-        allowed_enum = prop_schema.get("enum")
-        if isinstance(allowed_enum, list) and value not in allowed_enum:
-            return f"argument '{key}' must be one of {allowed_enum}."
-        return None
-
-    def _validate_control_arguments(
-        self, tool_name: str, arguments: Mapping[str, Any]
-    ) -> str | None:
-        spec = self._control_specs.get(tool_name)
-        if spec is None:
-            return f"unknown tool '{tool_name}'."
-        if not isinstance(arguments, Mapping):
-            return f"{tool_name} arguments must be a JSON object."
-        props = spec.parameters.get("properties", {})
-        allowed = set(props.keys())
-        unexpected = sorted(str(key) for key in arguments if str(key) not in allowed)
-        if unexpected:
-            return (
-                f"{tool_name} received unsupported argument(s): {', '.join(unexpected)}. "
-                f"Allowed keys: {', '.join(sorted(allowed)) or '(none)'}."
-            )
-        for key, value in arguments.items():
-            prop_schema = props.get(key)
-            if isinstance(prop_schema, Mapping):
-                type_err = self._check_json_schema_value(str(key), value, prop_schema)
-                if type_err is not None:
-                    return f"{tool_name} invalid argument: {type_err}"
-        return None
-
-    def _exec_list_workflows(self, arguments: Mapping[str, Any]) -> str:
-        arg_err = self._validate_control_arguments("list_workflows", arguments)
-        if arg_err is not None:
-            err = f"Error: {arg_err}"
-            self._record_trace("list_workflows", arguments, ok=False, summary=err)
-            return err
-        payload = {"workflows": summarize_workflow_catalog(self.catalog)}
-        text = json.dumps(payload, ensure_ascii=False, indent=2)
-        self._record_trace(
-            "list_workflows",
-            arguments,
-            ok=True,
-            summary=f"listed {len(self.catalog)} workflows",
-        )
-        return text
-
-    def _exec_dispatch_run(self, arguments: Mapping[str, Any]) -> str:
-        arg_err = self._validate_control_arguments("dispatch_run", arguments)
-        if arg_err is not None:
-            err = f"Error: {arg_err}"
-            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-            return err
-        if (
-            self.max_dispatches_per_turn is not None
-            and len(self.dispatched_runs) >= self.max_dispatches_per_turn
-        ):
-            prior = self.dispatched_runs[-1]
-            err = (
-                f"Error: dispatch limit ({self.max_dispatches_per_turn}) already reached for this "
-                f"turn (dispatched {prior.workflow_name} -> {prior.run_id}). Summarize the "
-                "dispatched run instead of dispatching again."
-            )
-            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-            return err
-
-        workflow_name = str(arguments.get("workflow_name") or "").strip()
-        if workflow_name not in self.catalog:
-            available = ", ".join(sorted(self.catalog))
-            err = (
-                f"Error: unknown workflow '{workflow_name}'. "
-                f"Choose one of: {available}"
-            )
-            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-            return err
-
-        definition = self.catalog[workflow_name]
-        title = str(arguments.get("title") or "").strip()
-        raw_input = str(arguments.get("raw_input") or "").strip()
-        if not title or not raw_input:
-            err = "Error: dispatch_run requires non-empty 'title' and 'raw_input'."
-            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-            return err
-
-        # Caller-authorized spec_only / unbound workspace restrictions cannot be relaxed by LLM.
-        caller_spec_only = self.default_workspace_mode == "spec_only" or self.workspace_root is None
-        raw_mode = arguments.get("workspace_mode")
-        workspace_mode: WorkspaceModeName
-        if caller_spec_only:
-            workspace_mode = "spec_only"
-        elif raw_mode in ("brownfield", "greenfield", "spec_only"):
-            workspace_mode = raw_mode
-        else:
-            workspace_mode = self.default_workspace_mode
-
-        mutates = _workflow_mutates_workspace(definition)
-        requires_ws = _workflow_requires_workspace(definition)
-        if workspace_mode == "spec_only" and mutates:
-            err = (
-                f"Error: workflow '{workflow_name}' mutates the workspace and cannot run in "
-                "spec_only mode. Use 'product_blueprint' for spec-only work or ask the user to "
-                "bind an editable workspace."
-            )
-            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-            return err
-        if self.workspace_root is None and requires_ws:
-            err = (
-                f"Error: workflow '{workflow_name}' requires a bound workspace directory. "
-                "Use 'product_blueprint' for unbound spec-only work or ask the user for a path."
-            )
-            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-            return err
-
-        scope_paths, scope_err = _normalize_scope_paths(
-            arguments.get("scope_paths"),
-            workspace_root=self.workspace_root,
-        )
-        if scope_err is not None:
-            err = f"Error: {scope_err}"
-            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-            return err
-
-        workflow_default_enforcement = _default_scope_enforcement(definition)
-        raw_enforcement = arguments.get("scope_enforcement")
-        if raw_enforcement is not None and raw_enforcement not in ("advisory", "strict"):
-            err = "Error: scope_enforcement must be 'advisory' or 'strict'."
-            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-            return err
-        if self.default_scope_enforcement == "strict" or workflow_default_enforcement == "strict":
-            scope_enforcement: ScopeEnforcement = "strict"
-        elif raw_enforcement in ("advisory", "strict"):
-            scope_enforcement = raw_enforcement
-        else:
-            scope_enforcement = self.default_scope_enforcement or workflow_default_enforcement
-
-        caller_locked_scope = (
-            list(self.default_scope_paths)
-            if self.default_scope_enforcement == "strict" and self.default_scope_paths
-            else []
-        )
-        if caller_locked_scope:
-            if not scope_paths:
-                scope_paths = list(caller_locked_scope)
-            else:
-                escaped = [
-                    p
-                    for p in scope_paths
-                    if not scope_entry_within_bounds(p, caller_locked_scope)
-                ]
-                if escaped:
-                    err = (
-                        f"Error: scope_paths {escaped} escapes caller-locked strict scope "
-                        f"{caller_locked_scope}."
-                    )
-                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-                    return err
-
-        raw_constraints = arguments.get("constraints")
-        merged_constraints: list[str] = list(self.inherited_constraints)
-        if isinstance(raw_constraints, list):
-            for item in raw_constraints:
-                cleaned = str(item).strip()
-                if cleaned and cleaned not in merged_constraints:
-                    merged_constraints.append(cleaned)
-
-        raw_task_type = arguments.get("task_type")
-        task_type: TaskTypeName = (
-            raw_task_type
-            if raw_task_type in ("feature", "fix", "refactor", "blueprint")
-            else _default_task_type(definition)
-        )
-
-        raw_base_ref = arguments.get("base_ref")
-        base_ref = (
-            self.default_base_ref
-            if self.default_base_ref is not None
-            else (
-                str(raw_base_ref).strip()
-                if isinstance(raw_base_ref, str) and raw_base_ref.strip()
-                else None
-            )
-        )
-
-        # Caller-authorized hillclimb_config always takes precedence over model proposals.
-        validated_hc: dict[str, Any] | None = None
-        if _workflow_requires_hillclimb_config(definition):
-            if self.default_hillclimb_config is not None:
-                source_hc: Any = self.default_hillclimb_config
-            elif self.require_explicit_hillclimb_config:
-                err = (
-                    "Error: workflow 'pstack_hillclimb' requires an explicit caller-confirmed "
-                    "'hillclimb_config'. Ask the user to supply/confirm frozen_harness_paths, "
-                    "metric_command, metric_regex, direction, and write_scope, or dispatch "
-                    "'pstack_craft' instead."
-                )
-                self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-                return err
-            else:
-                source_hc = arguments.get("hillclimb_config")
-
-            if not isinstance(source_hc, Mapping) or not source_hc:
-                err = (
-                    "Error: workflow 'pstack_hillclimb' requires a valid 'hillclimb_config' "
-                    "object with frozen_harness_paths (list[str]), metric_command (str), "
-                    "metric_regex (str), direction ('minimize'|'maximize'), and write_scope "
-                    "(list[str], disjoint from frozen_harness_paths). Ask the user for these "
-                    "benchmark details or dispatch 'pstack_craft' instead."
-                )
-                self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-                return err
-            try:
-                validated = HillclimbConfig.model_validate(dict(source_hc))
-            except ValidationError as exc:
-                err = (
-                    f"Error: invalid hillclimb_config for 'pstack_hillclimb': {exc}. "
-                    "Fix the configuration with user-provided values or dispatch 'pstack_craft'."
-                )
-                self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-                return err
-            if self.default_hillclimb_config is None:
-                path_err = _validate_hillclimb_workspace_paths(
-                    validated,
-                    workspace_root=self.workspace_root,
-                )
-                if path_err is not None:
-                    err = f"Error: {path_err}"
-                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-                    return err
-                cmd_err = _validate_hillclimb_command_safety(validated.metric_command)
-                if cmd_err is not None:
-                    err = f"Error: {cmd_err}"
-                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-                    return err
-            validated_hc = validated.model_dump(mode="json")
-        elif self.default_hillclimb_config is not None:
-            validated_hc = HillclimbConfig.model_validate(
-                dict(self.default_hillclimb_config)
-            ).model_dump(mode="json")
-        else:
-            raw_hc = arguments.get("hillclimb_config")
-            if isinstance(raw_hc, Mapping) and raw_hc:
-                try:
-                    parsed_hc = HillclimbConfig.model_validate(dict(raw_hc))
-                except ValidationError as exc:
-                    err = f"Error: invalid hillclimb_config: {exc}"
-                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-                    return err
-                cmd_err = _validate_hillclimb_command_safety(parsed_hc.metric_command)
-                if cmd_err is not None:
-                    err = f"Error: {cmd_err}"
-                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-                    return err
-                validated_hc = parsed_hc.model_dump(mode="json")
-
-        if validated_hc is not None:
-            hc_scope = list(validated_hc.get("write_scope") or [])
-            strict_bound = caller_locked_scope or (
-                scope_paths if scope_enforcement == "strict" and scope_paths else []
-            )
-            if strict_bound and self.default_hillclimb_config is None:
-                escaped_hc = [
-                    p for p in hc_scope if not scope_entry_within_bounds(p, strict_bound)
-                ]
-                if escaped_hc:
-                    err = (
-                        f"Error: hillclimb_config.write_scope {escaped_hc} escapes strict "
-                        f"authorized scope_paths {strict_bound}."
-                    )
-                    self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-                    return err
-
-        request = ZeusDispatchRequest(
-            workflow_name=definition.name,
-            title=title,
-            raw_input=raw_input,
-            scope_paths=scope_paths,
-            scope_enforcement=scope_enforcement,
-            constraints=merged_constraints,
-            workspace_mode=workspace_mode,
-            task_type=task_type,
-            base_ref=base_ref,
-            hillclimb_config=validated_hc,
-            rationale=str(arguments.get("rationale") or "").strip(),
-            workflow_family=definition.family,
-            dispatch_mode=_workflow_dispatch_mode(definition),
-            turn_fence=self._turn_fence,
-        )
-        if self._freshness_check is not None:
-            self._freshness_check()
-        try:
-            dispatched = self.run_dispatcher(request)
-        except ConcurrencyConflictError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - surface dispatcher error cleanly to model
-            err = f"Error: failed to dispatch '{definition.name}': {exc}"
-            self._record_trace("dispatch_run", arguments, ok=False, summary=err)
-            return err
-
-        self.dispatch_requests.append(request)
-        self.dispatched_runs.append(dispatched)
-        payload = {
-            "ok": True,
-            **dispatched.model_dump(mode="json"),
-        }
-        self._record_trace(
-            "dispatch_run",
-            arguments,
-            ok=True,
-            summary=f"dispatched {dispatched.workflow_name} -> {dispatched.run_id}",
-        )
-        return json.dumps(payload, ensure_ascii=False, indent=2)
-
-    def _thread_dispatched_run_ids(self) -> list[str]:
-        run_ids: list[str] = []
-        seen: set[str] = set()
-        if self.thread_id is not None:
-            for msg in self.store.list_zeus_messages(self.thread_id):
-                for run in msg.dispatched_runs:
-                    if run.run_id and run.run_id not in seen:
-                        seen.add(run.run_id)
-                        run_ids.append(run.run_id)
-        for run in self.dispatched_runs:
-            if run.run_id and run.run_id not in seen:
-                seen.add(run.run_id)
-                run_ids.append(run.run_id)
-        return run_ids
-
-    def _build_single_receipt(self, run_id: str) -> tuple[dict[str, Any] | None, str | None]:
-        try:
-            snap = self.store.get_run(run_id)
-        except NotFoundError:
-            return None, f"run '{run_id}' not found."
-        if not self._run_in_scope(snap):
-            return None, f"run '{run_id}' is outside this Zeus thread's workspace."
-
-        events = self.store.list_events(run_id)
-        recent_events = [
-            {
-                "seq": ev.event_seq,
-                "stage": ev.stage,
-                "event_type": ev.event_type,
-                "actor": ev.actor,
-            }
-            for ev in events[-10:]
-        ]
-        spec = snap.get("spec")
-        blockers = spec.unresolved_blockers() if spec is not None else []
-        evidence = _extract_receipt_evidence(snap, events)
-        live_state: Mapping[str, Any] | None = (
-            self._execution_tracker.get_state(run_id)
-            if self._execution_tracker is not None
-            else None
-        )
-        receipt: dict[str, Any] = {
-            "run_id": snap["run_id"],
-            "title": snap["title"],
-            "workflow_name": snap["workflow_name"],
-            "status": snap["status"].value,
-            "workspace_mode": snap.get("workspace_mode"),
-            "task_type": snap.get("task_type"),
-            "scope_paths": list(snap.get("scope_paths") or []),
-            "unresolved_blockers": blockers[:10],
-            "pending_gates": evidence["pending_gates"],
-            "latest_pause": evidence["latest_pause"],
-            "changed_files": evidence["changed_files"],
-            "verification_summary": evidence["verification_summary"],
-            "token_usage": evidence["token_usage"],
-            "event_count": len(events),
-            "recent_events": recent_events,
-        }
-        if live_state is not None:
-            receipt["live_execution"] = dict(live_state)
-        return receipt, None
-
-    def _exec_list_runs(self, arguments: Mapping[str, Any]) -> str:
-        arg_err = self._validate_control_arguments("list_runs", arguments)
-        if arg_err is not None:
-            err = f"Error: {arg_err}"
-            self._record_trace("list_runs", arguments, ok=False, summary=err)
-            return err
-        raw_limit = arguments.get("limit", 10)
-        limit = (
-            max(1, min(50, int(raw_limit)))
-            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
-            else 10
-        )
-        thread_only = bool(arguments.get("thread_only", False))
-        thread_run_ids = set(self._thread_dispatched_run_ids()) if thread_only else None
-        runs = self.store.list_runs(
-            limit=max(limit, 50) if thread_only else limit,
-            workspace_id=self.workspace_id,
-            workspace_root=(self.workspace_root if self.workspace_id is None else None),
-            unbound_only=(self.workspace_id is None and self.workspace_root is None),
-        )
-        compact: list[dict[str, Any]] = []
-        for r in runs:
-            if thread_run_ids is not None and r["run_id"] not in thread_run_ids:
-                continue
-            entry: dict[str, Any] = {
-                "run_id": r["run_id"],
-                "title": r["title"],
-                "workflow_name": r["workflow_name"],
-                "status": r["status"],
-                "task_type": r.get("task_type"),
-                "updated_at": r.get("updated_at"),
-            }
-            if self._execution_tracker is not None:
-                live = self._execution_tracker.get_state(r["run_id"])
-                if live is not None:
-                    entry["live_state"] = live.get("state")
-            compact.append(entry)
-            if len(compact) >= limit:
-                break
-        self._record_trace(
-            "list_runs",
-            arguments,
-            ok=True,
-            summary=f"listed {len(compact)} runs",
-        )
-        return json.dumps({"runs": compact}, ensure_ascii=False, indent=2)
-
-    def _exec_get_run_receipt(self, arguments: Mapping[str, Any]) -> str:
-        arg_err = self._validate_control_arguments("get_run_receipt", arguments)
-        if arg_err is not None:
-            err = f"Error: {arg_err}"
-            self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
-            return err
-
-        raw_run_id = str(arguments.get("run_id") or "").strip()
-        raw_run_ids = arguments.get("run_ids")
-        thread_only = bool(arguments.get("thread_only", False))
-        raw_limit = arguments.get("limit")
-        receipt_limit = (
-            max(1, min(200, int(raw_limit)))
-            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
-            else 50
-        )
-
-        # Backward-compatible single run lookup
-        if raw_run_id and raw_run_ids is None and not thread_only:
-            receipt, rec_err = self._build_single_receipt(raw_run_id)
-            if rec_err is not None or receipt is None:
-                err = f"Error: {rec_err}"
-                self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
-                return err
-            self._record_trace(
-                "get_run_receipt",
-                arguments,
-                ok=True,
-                summary=f"read receipt for {raw_run_id} ({receipt['status']})",
-            )
-            return json.dumps(receipt, ensure_ascii=False, indent=2)
-
-        target_ids: list[str] = []
-        seen_ids: set[str] = set()
-        if raw_run_id:
-            seen_ids.add(raw_run_id)
-            target_ids.append(raw_run_id)
-        if raw_run_ids is not None:
-            if not isinstance(raw_run_ids, list):
-                err = "Error: run_ids must be a list of run ID strings."
-                self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
-                return err
-            for item in raw_run_ids:
-                cleaned = str(item).strip()
-                if cleaned and cleaned not in seen_ids:
-                    seen_ids.add(cleaned)
-                    target_ids.append(cleaned)
-        if thread_only:
-            # Order newest-first so recent dispatches are never silently dropped behind old runs.
-            for tid_run in reversed(self._thread_dispatched_run_ids()):
-                if tid_run not in seen_ids:
-                    seen_ids.add(tid_run)
-                    target_ids.append(tid_run)
-
-        if not target_ids and not thread_only:
-            err = (
-                "Error: get_run_receipt requires 'run_id', 'run_ids', or 'thread_only=true'."
-            )
-            self._record_trace("get_run_receipt", arguments, ok=False, summary=err)
-            return err
-
-        receipts: list[dict[str, Any]] = []
-        errors: dict[str, str] = {}
-        by_status: dict[str, int] = {}
-        active_run_ids: list[str] = []
-        awaiting_human_run_ids: list[str] = []
-        completed_run_ids: list[str] = []
-        failed_run_ids: list[str] = []
-        total_matching = len(target_ids)
-        for rid in target_ids:
-            rec, rec_err = self._build_single_receipt(rid)
-            if rec_err is not None or rec is None:
-                errors[rid] = rec_err or "unknown error"
-                continue
-            status_val = str(rec["status"])
-            by_status[status_val] = by_status.get(status_val, 0) + 1
-            live_status = (
-                str(rec["live_execution"].get("state"))
-                if isinstance(rec.get("live_execution"), Mapping)
-                else None
-            )
-            if live_status in ("queued", "running") or status_val in ("running", "created"):
-                active_run_ids.append(rid)
-            elif status_val == "awaiting_human":
-                awaiting_human_run_ids.append(rid)
-            elif status_val == "completed":
-                completed_run_ids.append(rid)
-            elif status_val in ("failed", "cancelled", "halted"):
-                failed_run_ids.append(rid)
-            if len(receipts) < receipt_limit:
-                receipts.append(rec)
-
-        aggregate = {
-            "summary": {
-                "total": sum(by_status.values()),
-                "total_matching": total_matching,
-                "returned": len(receipts),
-                "limit": receipt_limit,
-                "truncated": len(receipts) < sum(by_status.values()),
-                "by_status": by_status,
-                "active_run_ids": active_run_ids,
-                "awaiting_human_run_ids": awaiting_human_run_ids,
-                "completed_run_ids": completed_run_ids,
-                "failed_run_ids": failed_run_ids,
-            },
-            "receipts": receipts,
-            "errors": errors,
-        }
-        self._record_trace(
-            "get_run_receipt",
-            arguments,
-            ok=True,
-            summary=(
-                f"aggregated {sum(by_status.values())} runs "
-                f"(returned {len(receipts)}, {len(errors)} errors)"
-            ),
-        )
-        return json.dumps(aggregate, ensure_ascii=False, indent=2)
-
-
-class ZeusService:
-    """Workspace-scoped Zeus Chief-of-Staff orchestration service.
-
-    Designed for direct reuse across CLI, ``SessionRunner --workflow auto``,
-    trajectory evals, and future Ariadne Web REST/SSE handlers.
-    """
-
-    def __init__(
-        self,
-        *,
-        store: RunStore,
-        provider: LLMProvider,
-        config: ZeusConfig | None = None,
-        run_dispatcher: ZeusRunDispatcher | None = None,
-        execution_tracker: RunExecutionTracker | None = None,
-    ) -> None:
-        self.store = store
-        self.provider = provider
-        self.config = config or ZeusConfig()
-        self._run_dispatcher = run_dispatcher
-        self._execution_tracker = execution_tracker
-
-    def build_workflow_catalog(self) -> list[dict[str, Any]]:
-        catalog = load_workflow_catalog(self.config.custom_workflows)
-        return summarize_workflow_catalog(catalog)
-
-    def get_or_create_thread(
-        self,
-        *,
-        workspace_id: str | None = None,
-        workspace_root: Path | str | None = None,
-        title: str | None = None,
-    ) -> ZeusThread:
-        effective_ws_id = workspace_id if workspace_id is not None else self.config.workspace_id
-        effective_ws_root = (
-            workspace_root if workspace_root is not None else self.config.workspace_root
-        )
-        return self.store.get_or_create_zeus_thread(
-            workspace_id=effective_ws_id,
-            workspace_root=effective_ws_root,
-            title=title,
-        )
-
-    def get_thread(self, thread_id: str) -> ZeusThread | None:
-        return self.store.get_zeus_thread(thread_id)
-
-    def list_threads(
-        self,
-        *,
-        workspace_id: str | None = None,
-        limit: int = 50,
-    ) -> list[ZeusThread]:
-        return self.store.list_zeus_threads(workspace_id=workspace_id, limit=limit)
-
-    def list_messages(
-        self,
-        thread_id: str,
-        *,
-        after_seq: int = 0,
-        limit: int | None = None,
-    ) -> list[ZeusMessage]:
-        return self.store.list_zeus_messages(thread_id, after_seq=after_seq, limit=limit)
-
-    def reset_thread(self, thread_id: str) -> int:
-        return self.store.reset_zeus_thread(thread_id)
-
-    def _assert_thread_matches_config(self, thread: ZeusThread) -> None:
-        if (
-            self.config.workspace_id is not None
-            and thread.workspace_id is not None
-            and self.config.workspace_id != thread.workspace_id
-        ):
-            raise ValueError(
-                f"Zeus thread '{thread.thread_id}' is bound to workspace_id "
-                f"'{thread.workspace_id}', not '{self.config.workspace_id}'"
-            )
-        if self.config.workspace_root is not None and thread.workspace_root is not None:
-            cfg_root = self.config.workspace_root.resolve()
-            thr_root = Path(thread.workspace_root).resolve()
-            if cfg_root != thr_root:
-                raise ValueError(
-                    f"Zeus thread '{thread.thread_id}' is bound to workspace "
-                    f"'{thr_root}', not '{cfg_root}'"
-                )
-
-    def _default_dispatcher(self, thread: ZeusThread) -> ZeusRunDispatcher:
-        bound_root = Path(thread.workspace_root) if thread.workspace_root else None
-        bound_ws_id = thread.workspace_id
-
-        def _dispatch(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
-            run_id = self.store.create_run(
-                title=req.title,
-                mode=RunMode.EXECUTION,
-                workflow_name=req.workflow_name,
-                workspace_root=bound_root,
-                workspace_id=bound_ws_id,
-                workspace_mode=req.workspace_mode,
-                task_type=req.task_type,
-                base_ref=req.base_ref,
-                scope_paths=list(req.scope_paths),
-                actor="zeus",
-                zeus_turn_fence=req.turn_fence,
-            )
-            payload: dict[str, Any] = {
-                "raw_input": req.raw_input,
-                "constraints": list(req.constraints),
-                "workspace_id": bound_ws_id,
-                "workspace_mode": req.workspace_mode,
-                "task_type": req.task_type,
-                "base_ref": req.base_ref,
-                "scope_paths": list(req.scope_paths),
-                "scope_enforcement": req.scope_enforcement,
-                "dispatched_by": "zeus",
-                "zeus_thread_id": thread.thread_id,
-                "zeus_rationale": req.rationale,
-            }
-            if req.hillclimb_config is not None:
-                payload["hillclimb_config"] = dict(req.hillclimb_config)
-            self.store.append_event(
-                run_id=run_id,
-                stage="graph",
-                event_type="graph.input_recorded",
-                actor="zeus",
-                payload=payload,
-            )
-            return ZeusDispatchedRun(
-                run_id=run_id,
-                title=req.title,
-                workflow_name=req.workflow_name,
-                workflow_family=req.workflow_family,
-                dispatch_mode=req.dispatch_mode,
-                status="created",
-                scope_paths=list(req.scope_paths),
-                rationale=req.rationale,
-            )
-
-        return _dispatch
-
-    def _build_context_preamble(
-        self,
-        *,
-        thread: ZeusThread,
-        catalog_summary: Sequence[Mapping[str, Any]],
-        constraints: Sequence[str],
-    ) -> str:
-        sections: list[str] = []
-        ws_lines = [
-            f"thread_id: {thread.thread_id}",
-            f"workspace_id: {thread.workspace_id or 'none'}",
-            f"workspace_root: {thread.workspace_root or 'unbound (spec_only)'}",
-            f"default_workspace_mode: {self.config.default_workspace_mode}",
-        ]
-        if self.config.default_base_ref:
-            ws_lines.append(f"default_base_ref: {self.config.default_base_ref}")
-        if self.config.default_scope_enforcement:
-            ws_lines.append(f"default_scope_enforcement: {self.config.default_scope_enforcement}")
-        if constraints:
-            ws_lines.append(
-                "explicit_constraints: " + json.dumps(list(constraints), ensure_ascii=False)
-            )
-        sections.append("## Workspace Context\n" + "\n".join(ws_lines))
-
-        wf_lines: list[str] = []
-        for wf in catalog_summary:
-            flags = [
-                f"family={wf['family']}",
-                f"autonomy={wf['autonomy']}",
-                f"cost={wf['cost_tier']}",
-                f"stop_after={wf['stop_after']}",
-                f"mode={wf['dispatch_mode']}",
-                "mutates=yes" if wf["mutates_workspace"] else "mutates=no",
-                f"scope={wf['default_scope_enforcement']}",
-            ]
-            if wf["requires_workspace"]:
-                flags.append("requires_ws=yes")
-            if wf["requires_hillclimb_config"]:
-                flags.append("REQUIRES=hillclimb_config")
-            cue = str(wf.get("routing_cue") or wf.get("description") or "").strip()
-            scenarios = "; ".join(wf["applicable_scenarios"][:3])
-            anti = "; ".join(wf["anti_patterns"][:2])
-            detail_lines = [f"- `{wf['name']}` ({', '.join(flags)})"]
-            if cue:
-                detail_lines.append(f"  cue: {cue}")
-            if scenarios:
-                detail_lines.append(f"  use: {scenarios}")
-            if anti:
-                detail_lines.append(f"  avoid: {anti}")
-            wf_lines.append("\n".join(detail_lines))
-        sections.append("## Available Workflows\n" + "\n".join(wf_lines))
-
-        global_snippet = self.config.global_context_snippet.strip()[:3_000]
-        if global_snippet:
-            sections.append(f"## Global Preferences & Rules (Read-Only)\n{global_snippet}")
-
-        project_snippet = self.config.project_context_snippet.strip()[:2_000]
-        if project_snippet:
-            sections.append(f"## Project Context (Read-Only)\n{project_snippet}")
-
-        return "\n\n".join(sections)
-
-    @staticmethod
-    def _is_failed_empty_assistant_turn(msg: ZeusMessage) -> bool:
-        return (
-            msg.role == "assistant"
-            and not msg.dispatched_runs
-            and msg.content.startswith("Zeus stopped (provider_error:")
-        )
-
-    def _build_turn_messages(
-        self,
-        *,
-        thread: ZeusThread,
-        history: Sequence[ZeusMessage],
-        user_message: str,
-        catalog_summary: Sequence[Mapping[str, Any]],
-        constraints: Sequence[str],
-    ) -> list[ChatMessage]:
-        preamble = self._build_context_preamble(
-            thread=thread,
-            catalog_summary=catalog_summary,
-            constraints=constraints,
-        )
-        # Group cleaned history into complete (user, assistant) turn pairs so Q&A pairs are
-        # never split or orphaned when sliced by history_limit, and enforce one unified
-        # history_char_budget across verbatim tail + dispatched run ledger + folded summary.
-        turn_units: list[list[ZeusMessage]] = []
-        idx = 0
-        raw_recent = (
-            list(history[-self.config.history_limit :])
-            if self.config.history_limit > 0
-            else []
-        )
-        while idx < len(raw_recent):
-            cur = raw_recent[idx]
-            if cur.role == "user":
-                if idx + 1 < len(raw_recent) and raw_recent[idx + 1].role == "assistant":
-                    nxt = raw_recent[idx + 1]
-                    if not self._is_failed_empty_assistant_turn(nxt):
-                        turn_units.append([cur, nxt])
-                    idx += 2
-                    continue
-                idx += 1
-                continue
-            # Drop orphaned assistant messages whose user prompt was sliced off or missing.
-            idx += 1
-
-        def _render_msg(msg: ZeusMessage) -> ChatMessage:
-            content = msg.content
-            if msg.dispatched_runs:
-                tags = ", ".join(
-                    f"{r.workflow_name}:{r.run_id}({r.status})" for r in msg.dispatched_runs
-                )
-                content = f"{content}\n[dispatched: {tags}]"
-            role: Literal["user", "assistant"] = "user" if msg.role == "user" else "assistant"
-            return ChatMessage(role=role, content=content)
-
-        budget = max(0, self.config.history_char_budget)
-        recent_cap = max(2, self.config.history_recent_messages)
-
-        # 1) Build pinned dispatched-runs ledger strictly within budget.
-        all_dispatched_lines: list[str] = []
-        seen_runs: set[str] = set()
-        for unit in turn_units:
-            for msg in unit:
-                for run in msg.dispatched_runs:
-                    if run.run_id in seen_runs:
-                        continue
-                    seen_runs.add(run.run_id)
-                    scope_note = (
-                        f" scope={','.join(run.scope_paths[:4])}" if run.scope_paths else ""
-                    )
-                    all_dispatched_lines.append(
-                        f"- {run.run_id}: {run.workflow_name} [{run.status}] "
-                        f"{run.title}{scope_note}"
-                    )
-
-        ledger_header = "## Thread Dispatched Runs Ledger\n"
-        summary_header = "## Folded Earlier Conversation Summary\n"
-        used_chars = 0
-        dispatched_ledger: list[str] = []
-        if all_dispatched_lines and budget > len(ledger_header):
-            ledger_cap = min(budget, max(len(ledger_header), budget // 2))
-            ledger_used = len(ledger_header)
-            for line in reversed(all_dispatched_lines[-20:]):
-                cost = len(line) + (1 if dispatched_ledger else 0)
-                if ledger_used + cost > ledger_cap:
-                    break
-                dispatched_ledger.append(line)
-                ledger_used += cost
-            dispatched_ledger.reverse()
-            if dispatched_ledger:
-                used_chars += ledger_used
-
-        # 2) Pack newest whole turn units verbatim without splitting any user+assistant pair.
-        selected_units: list[list[ChatMessage]] = []
-        selected_msg_count = 0
-        split_at = 0
-        for u_idx in range(len(turn_units) - 1, -1, -1):
-            unit_msgs = [_render_msg(m) for m in turn_units[u_idx]]
-            unit_chars = sum(len(m.content) for m in unit_msgs)
-            if (
-                selected_msg_count + len(unit_msgs) > recent_cap
-                or used_chars + unit_chars > budget
-            ):
-                split_at = u_idx + 1
-                break
-            selected_units.append(unit_msgs)
-            selected_msg_count += len(unit_msgs)
-            used_chars += unit_chars
-        selected_units.reverse()
-        verbatim_tail = [m for unit in selected_units for m in unit]
-
-        # 3) Fold earlier turns strictly within remaining budget.
-        folded_lines: list[str] = []
-        folded_source = [m for unit in turn_units[:split_at] for m in unit]
-        remaining = budget - used_chars
-        if folded_source and remaining > len(summary_header) + 16:
-            folded_used = len(summary_header)
-            for msg in folded_source:
-                snippet = " ".join(msg.content.split())[:100]
-                line = f"- [{msg.role}] {snippet}"
-                cost = len(line) + (1 if folded_lines else 0)
-                if folded_used + cost > remaining:
-                    avail = remaining - folded_used - (1 if folded_lines else 0)
-                    if avail >= 16:
-                        folded_lines.append(line[:avail])
-                    break
-                folded_lines.append(line)
-                folded_used += cost
-
-        system_parts = [_ZEUS_SYSTEM_PROMPT.strip(), preamble]
-        if dispatched_ledger:
-            system_parts.append(ledger_header + "\n".join(dispatched_ledger))
-        if folded_lines:
-            system_parts.append(summary_header + "\n".join(folded_lines))
-
-        messages: list[ChatMessage] = [
-            ChatMessage(role="system", content="\n\n".join(system_parts))
-        ]
-        messages.extend(verbatim_tail)
-        messages.append(ChatMessage(role="user", content=user_message))
-        return messages
-
-    def send_message(
-        self,
-        message: str,
-        *,
-        thread_id: str | None = None,
-        constraints: Sequence[str] = (),
-        hillclimb_config: Mapping[str, Any] | None = None,
-        run_dispatcher: ZeusRunDispatcher | None = None,
-    ) -> tuple[ZeusTurnResult, list[ZeusDispatchRequest]]:
-        """Process one user turn through Zeus and persist both turns in SQLite.
-
-        Enforces workspace binding against the resolved thread and fences assistant
-        commits against concurrent turns or mid-turn thread resets via ``generation``
-        and ``expected_prev_seq``.
-        """
-        clean_message = message.strip()
-        if not clean_message:
-            raise ValueError("Zeus message must be non-empty")
-
-        if thread_id is not None:
-            existing = self.store.get_zeus_thread(thread_id)
-            if existing is None:
-                raise NotFoundError(f"Zeus thread '{thread_id}' not found")
-            self._assert_thread_matches_config(existing)
-            thread = existing
-        else:
-            thread = self.get_or_create_thread()
-
-        turn_generation = thread.generation
-        prior_history = self.store.list_zeus_messages(thread.thread_id)
-        expected_before_user = prior_history[-1].seq if prior_history else 0
-        user_msg = self.store.append_zeus_message(
-            thread.thread_id,
-            role="user",
-            content=clean_message,
-            expected_generation=turn_generation,
-            expected_prev_seq=expected_before_user,
-        )
-
-        catalog = load_workflow_catalog(self.config.custom_workflows)
-        catalog_summary = summarize_workflow_catalog(catalog)
-        effective_ws_root = (
-            Path(thread.workspace_root).resolve() if thread.workspace_root else None
-        )
-        dispatcher = (
-            run_dispatcher
-            or self._run_dispatcher
-            or self._default_dispatcher(thread)
-        )
-        def _check_turn_fresh() -> None:
-            self.store.assert_zeus_turn_fresh(
-                thread.thread_id,
-                expected_generation=turn_generation,
-                expected_prev_seq=user_msg.seq,
-            )
-
-        turn_fence = (thread.thread_id, turn_generation, user_msg.seq)
-        toolkit = ZeusToolkit(
-            store=self.store,
-            catalog=catalog,
-            run_dispatcher=dispatcher,
-            workspace_root=effective_ws_root,
-            workspace_id=thread.workspace_id,
-            default_workspace_mode=self.config.default_workspace_mode,
-            default_base_ref=self.config.default_base_ref,
-            default_scope_paths=self.config.default_scope_paths,
-            default_scope_enforcement=self.config.default_scope_enforcement,
-            inherited_constraints=constraints,
-            default_hillclimb_config=hillclimb_config,
-            max_dispatches_per_turn=self.config.max_dispatches_per_turn,
-            require_explicit_hillclimb_config=self.config.require_explicit_hillclimb_config,
-            freshness_check=_check_turn_fresh,
-            turn_fence=turn_fence,
-            thread_id=thread.thread_id,
-            execution_tracker=self._execution_tracker,
-        )
-        initial_messages = self._build_turn_messages(
-            thread=thread,
-            history=prior_history,
-            user_message=clean_message,
-            catalog_summary=catalog_summary,
-            constraints=constraints,
-        )
-        loop_result = _run_zeus_router_turn(
-            provider=self.provider,
-            toolkit=toolkit,
-            initial_messages=initial_messages,
-            max_steps=self.config.max_steps,
-            temperature=self.config.temperature,
-        )
-        reply_text = loop_result.final_content.strip()
-        if not reply_text:
-            if toolkit.dispatched_runs:
-                latest = toolkit.dispatched_runs[-1]
-                reply_text = (
-                    f"Dispatched {latest.workflow_name} ({latest.run_id}): {latest.title}"
-                )
-            else:
-                reply_text = f"Zeus stopped ({loop_result.stop_reason}) without a response."
-
-        usage = {
-            "input_tokens": loop_result.total_input_tokens,
-            "output_tokens": loop_result.total_output_tokens,
-        }
-        assistant_msg = self.store.append_zeus_message(
-            thread.thread_id,
-            role="assistant",
-            content=reply_text,
-            dispatched_runs=toolkit.dispatched_runs,
-            tool_trace=toolkit.tool_trace,
-            token_usage=usage,
-            expected_generation=turn_generation,
-            expected_prev_seq=user_msg.seq,
-        )
-        updated_thread = self.store.get_zeus_thread(thread.thread_id) or thread
-        turn_result = ZeusTurnResult(
-            thread=updated_thread,
-            user_message=user_msg,
-            assistant_message=assistant_msg,
-            dispatched_runs=list(toolkit.dispatched_runs),
-            steps_taken=loop_result.steps_taken,
-            stop_reason=loop_result.stop_reason,
-            input_tokens=loop_result.total_input_tokens,
-            output_tokens=loop_result.total_output_tokens,
-        )
-        return turn_result, list(toolkit.dispatch_requests)
-
-
-@dataclass(frozen=True)
-class _ZeusRouterOutcome:
-    final_content: str
-    steps_taken: int
-    stop_reason: str
-    total_input_tokens: int
-    total_output_tokens: int
+    fallback: DelegationStatus = "dispatched",
+) -> DelegationStatus:
+    """Aggregate multiple run statuses using deterministic attention-first precedence."""
+    if not raw_statuses:
+        return fallback
+    mapped = {_map_raw_run_status(status) for status in raw_statuses}
+    for candidate in _DELEGATION_STATUS_PRECEDENCE:
+        if candidate in mapped:
+            return candidate
+    return fallback
 
 
 def _is_transient_timeout(exc: BaseException) -> bool:
-    """Detect built-in and HTTP/SDK timeout errors across __cause__ and __context__."""
     seen: set[int] = set()
     pending: list[BaseException] = [exc]
     while pending:
@@ -2085,37 +235,1085 @@ def _is_transient_timeout(exc: BaseException) -> bool:
     return False
 
 
-def _run_zeus_router_turn(
+def _build_handoff_command(
+    *,
+    olympus_home: Path,
+    project_slug: str | None = None,
+    hermes_thread_id: str | None = None,
+    scratch_run_id: str | None = None,
+    scratch_state_dir: Path | None = None,
+) -> str:
+    """Build a directly executable CLI command preserving custom --home and quoting."""
+    home_flag = f"--home {shlex.quote(str(olympus_home.expanduser().resolve()))}"
+    if project_slug:
+        if hermes_thread_id:
+            return (
+                f"olympus hermes history {shlex.quote(hermes_thread_id)} "
+                f"--project {shlex.quote(project_slug)} {home_flag}"
+            )
+        return f"olympus hermes history --project {shlex.quote(project_slug)} {home_flag}"
+    if scratch_run_id and scratch_state_dir is not None:
+        db_path = scratch_state_dir.expanduser().resolve() / "olympus.db"
+        return f"olympus status {shlex.quote(scratch_run_id)} --db {shlex.quote(str(db_path))}"
+    return f"olympus zeus delegations --refresh {home_flag}"
+
+
+def build_default_project_hermes_bridge(
+    *,
+    provider: LLMProvider,
+    config: ZeusConfig,
+) -> ProjectHermesBridge:
+    """Build the default bridge forwarding Zeus objectives into a project's isolated Hermes."""
+
+    def _bridge(
+        project: ProjectRecord,
+        objective: str,
+        constraints: list[str],
+        mode: str,
+    ) -> ZeusProjectDelegationResult:
+        project_root = Path(project.root_path).expanduser().resolve()
+        project_state_dir = Path(project.state_dir).expanduser().resolve()
+        run_store = RunStore(project_state_dir / "olympus.db")
+        global_ctx, project_ctx = resolve_hermes_context_snippets(
+            project_root,
+            olympus_home=config.olympus_home,
+            profile_max_chars=config.profile_max_chars,
+        )
+        wait = bool(config.wait or mode == "sync")
+        executor = RunExecutionManager(
+            mode="thread" if wait else "subprocess",
+            state_dir=project_state_dir,
+        )
+        thread = run_store.get_or_create_hermes_thread(workspace_root=project_root)
+
+        dispatcher = None
+        if not config.record_only:
+            base_session_cfg = SessionConfig(
+                workspace_root=project_root,
+                state_dir=project_state_dir,
+                workspace_mode=project.default_workspace_mode,
+                stage_driver=config.stage_driver,
+                worker_driver=config.worker_driver,
+                reviewer_driver=config.reviewer_driver,
+                provider_builder=lambda **_kwargs: provider,
+            )
+            dispatcher = executor.as_dispatcher(
+                base_config=base_session_cfg,
+                hermes_thread_id=thread.thread_id,
+                wait=wait,
+            )
+
+        hermes = HermesService(
+            store=run_store,
+            provider=provider,
+            config=HermesConfig(
+                workspace_root=project_root,
+                default_workspace_mode=project.default_workspace_mode,
+                stage_driver=config.stage_driver,
+                worker_driver=config.worker_driver,
+                reviewer_driver=config.reviewer_driver,
+                global_context_snippet=global_ctx,
+                project_context_snippet=project_ctx,
+            ),
+            run_dispatcher=dispatcher,
+            execution_tracker=executor,
+        )
+        try:
+            turn, _ = hermes.send_message(
+                objective,
+                thread_id=thread.thread_id,
+                constraints=constraints,
+            )
+        finally:
+            executor.shutdown(wait=wait)
+
+        dispatched_ids = [run.run_id for run in turn.dispatched_runs]
+        reply = turn.assistant_message.content.strip()
+        needs_human = False
+        status: DelegationStatus
+        if dispatched_ids:
+            if config.record_only:
+                status = "dispatched"
+            else:
+                raw_statuses = [run.status for run in turn.dispatched_runs]
+                status = aggregate_delegation_status(raw_statuses, fallback="dispatched")
+                if status == "awaiting_human":
+                    needs_human = True
+            summary = "; ".join(
+                f"{run.workflow_name}:{run.run_id} ({run.status})"
+                for run in turn.dispatched_runs
+            )
+        else:
+            if turn.stop_reason.startswith("provider_error"):
+                status = "failed"
+            elif "?" in reply or "？" in reply:
+                status = "awaiting_human"
+                needs_human = True
+            else:
+                status = "completed"
+            summary = reply[:400]
+
+        return ZeusProjectDelegationResult(
+            hermes_thread_id=turn.thread.thread_id,
+            dispatched_run_ids=dispatched_ids,
+            status=status,
+            summary=summary,
+            assistant_reply=reply,
+            needs_human=needs_human,
+        )
+
+    return _bridge
+
+
+def build_default_scratch_runner(
+    *,
+    provider: LLMProvider,
+    config: ZeusConfig,
+) -> ScratchDirectRunner:
+    """Build the default runner executing project-unaffiliated tasks in isolated scratch dirs."""
+
+    def _run(
+        delegation_id: str,
+        prompt: str,
+        workspace_dir: Path,
+        state_dir: Path,
+    ) -> ZeusScratchResult:
+        ws = workspace_dir.expanduser().resolve()
+        st = state_dir.expanduser().resolve()
+        if ws == st or st.is_relative_to(ws) or ws.is_relative_to(st):
+            raise ValueError(
+                f"Scratch workspace_dir ({ws}) and state_dir ({st}) must be strictly disjoint."
+            )
+        ws.mkdir(parents=True, exist_ok=True)
+        st.mkdir(parents=True, exist_ok=True)
+
+        title = prompt.strip().splitlines()[0][:80] or f"Scratch task {delegation_id}"
+        if config.record_only:
+            store = RunStore(st / "olympus.db")
+            run_id = store.create_run(
+                title=title,
+                mode=RunMode.EXECUTION,
+                workflow_name="direct_agent",
+                workspace_root=str(ws),
+                workspace_mode="greenfield",
+                task_type="feature",
+                actor="zeus",
+            )
+            store.append_event(
+                run_id=run_id,
+                stage="graph",
+                event_type="graph.input_recorded",
+                actor="zeus",
+                payload={
+                    "raw_input": prompt,
+                    "workspace_mode": "greenfield",
+                    "task_type": "feature",
+                    "dispatched_by": "zeus",
+                    "delegation_id": delegation_id,
+                },
+            )
+            return ZeusScratchResult(
+                run_id=run_id,
+                workspace_dir=str(ws),
+                state_dir=str(st),
+                status="dispatched",
+                summary=f"Recorded direct_agent scratch run {run_id}",
+            )
+
+        executor = RunExecutionManager(
+            mode="thread" if config.wait else "subprocess",
+            state_dir=st,
+        )
+        base_cfg = SessionConfig(
+            workspace_root=ws,
+            state_dir=st,
+            workspace_mode="greenfield",
+            scope_enforcement="strict",
+            stage_driver=config.stage_driver,
+            worker_driver=config.worker_driver,
+            reviewer_driver=config.reviewer_driver,
+            provider_builder=lambda **_kwargs: provider,
+        )
+        req = HermesDispatchRequest(
+            workflow_name="direct_agent",
+            title=title,
+            raw_input=prompt,
+            workspace_mode="greenfield",
+            task_type="feature",
+            scope_paths=["."],
+            scope_enforcement="strict",
+            rationale=f"Zeus general scratch task {delegation_id}",
+            workflow_family="direct",
+            dispatch_mode="autonomous",
+        )
+        try:
+            dispatched = executor.submit(req, base_config=base_cfg, wait=config.wait)
+        finally:
+            executor.shutdown(wait=config.wait)
+
+        status = aggregate_delegation_status([dispatched.status], fallback="dispatched")
+        return ZeusScratchResult(
+            run_id=dispatched.run_id,
+            workspace_dir=str(ws),
+            state_dir=str(st),
+            status=status,
+            summary=f"direct_agent:{dispatched.run_id} ({dispatched.status})",
+        )
+
+    return _run
+
+
+def _detect_registered_project_hijack(
+    prompt: str,
+    active_projects: Sequence[ProjectRecord],
+) -> ProjectRecord | None:
+    """Return the targeted active project if a general-task prompt references a registered repo."""
+    text = prompt.strip()
+    if not text:
+        return None
+    for project in active_projects:
+        if project.status != "active":
+            continue
+        root = project.root_path.strip()
+        if root and root in text:
+            return project
+        slug_pattern = re.compile(
+            rf"(?<![A-Za-z0-9_-]){re.escape(project.slug)}(?![A-Za-z0-9_-])",
+            re.IGNORECASE,
+        )
+        if slug_pattern.search(text):
+            return project
+        name = project.name.strip()
+        if name and name.lower() != project.slug.lower():
+            has_non_ascii = any(ord(ch) > 127 for ch in name)
+            if has_non_ascii and len(name) >= 2:
+                if name.lower() in text.lower():
+                    return project
+            elif len(name) >= 3:
+                name_pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])",
+                    re.IGNORECASE,
+                )
+                if name_pattern.search(text):
+                    return project
+    return None
+
+
+def _read_runs_by_ids_readonly(
+    db_path: Path,
+    run_ids: Sequence[str],
+) -> tuple[list[dict[str, Any]], list[str], str | None]:
+    """Read live statuses for explicit run IDs from a SQLite RunStore in strict read-only mode."""
+    if not run_ids:
+        return [], [], None
+    if not db_path.is_file():
+        return [], [], f"State DB not found at {db_path}"
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = open_sqlite_readonly(db_path, timeout=5.0)
+        placeholders = ", ".join("?" for _ in run_ids)
+        rows = conn.execute(
+            f"""
+            SELECT run_id, title, status, workflow_name, mode, created_at, updated_at
+            FROM runs
+            WHERE run_id IN ({placeholders})
+            """,
+            tuple(run_ids),
+        ).fetchall()
+        by_id = {str(row["run_id"]): dict(row) for row in rows}
+        ordered: list[dict[str, Any]] = []
+        raw_statuses: list[str] = []
+        for run_id in run_ids:
+            row_dict = by_id.get(run_id)
+            if row_dict is None:
+                ordered.append({"run_id": run_id, "status": "missing"})
+            else:
+                ordered.append(row_dict)
+                raw_statuses.append(str(row_dict["status"]))
+        return ordered, raw_statuses, None
+    except sqlite3.Error as exc:
+        return [], [], str(exc)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+class ZeusToolkit:
+    """Deterministic 8-tool control plane exposed to Global Zeus during a single turn."""
+
+    def __init__(
+        self,
+        *,
+        service: ZeusService,
+        thread_id: str,
+        user_message_id: str,
+    ) -> None:
+        self._service = service
+        self._thread_id = thread_id
+        self._user_message_id = user_message_id
+        self.delegations: list[DelegationRecord] = []
+        self.tool_trace: list[dict[str, Any]] = []
+        self._specs = self._build_specs()
+
+    def _build_specs(self) -> dict[str, ToolSpec]:
+        specs = [
+            ToolSpec(
+                name="list_projects",
+                description="List registered Olympus projects with live read-only run counts.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "include_archived": {
+                            "type": "boolean",
+                            "description": "Include archived projects (default false).",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="get_project_status",
+                description=(
+                    "Get a project's read-only Markdown summary, run counts, recent runs, "
+                    "and runs needing attention."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "project_ref": {
+                            "type": "string",
+                            "description": "Project slug, project_id, or canonical root path.",
+                        },
+                    },
+                    "required": ["project_ref"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="create_project",
+                description=(
+                    "Provision a new greenfield project directory, git repo, isolated state store, "
+                    "and registry entry, optionally handing off an initial_prompt to its Hermes."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Human-readable project name."},
+                        "slug": {"type": "string", "description": "Optional lowercase slug."},
+                        "parent_dir": {
+                            "type": "string",
+                            "description": "Optional existing allowed parent directory.",
+                        },
+                        "init_git": {"type": "boolean", "description": "Default true."},
+                        "initial_commit": {"type": "boolean", "description": "Default true."},
+                        "scaffold": {
+                            "type": "string",
+                            "enum": ["minimal", "none"],
+                            "description": "Initial scaffold preset (default 'minimal').",
+                        },
+                        "description": {
+                            "type": "string",
+                            "description": "Short project summary.",
+                        },
+                        "initial_prompt": {
+                            "type": "string",
+                            "description": (
+                                "Optional initial objective to delegate to the new project's "
+                                "greenfield Hermes immediately after provisioning."
+                            ),
+                        },
+                        "auto_start_hermes": {
+                            "type": "boolean",
+                            "description": (
+                                "When true (default) and initial_prompt is non-empty, immediately "
+                                "delegate initial_prompt to the new project's Hermes."
+                            ),
+                        },
+                    },
+                    "required": ["name"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="manage_project",
+                description=(
+                    "Register an existing local repo, archive a registered project, or update a "
+                    "project's Markdown summary."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["register", "archive", "update_summary"],
+                        },
+                        "project_ref": {
+                            "type": "string",
+                            "description": "Required for 'archive' and 'update_summary'.",
+                        },
+                        "root_path": {
+                            "type": "string",
+                            "description": "Required for 'register': path to existing directory.",
+                        },
+                        "name": {"type": "string", "description": "Optional name for 'register'."},
+                        "slug": {"type": "string", "description": "Optional slug for 'register'."},
+                        "description": {
+                            "type": "string",
+                            "description": "Optional initial summary for 'register'.",
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Required Markdown content for 'update_summary'.",
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["replace", "append"],
+                            "description": "Write mode for 'update_summary' (default 'replace').",
+                        },
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="delegate_to_project",
+                description=(
+                    "Delegate an objective to an active registered project's isolated Hermes "
+                    "instance and record a durable DelegationRecord."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "project_ref": {
+                            "type": "string",
+                            "description": "Target project slug, project_id, or root path.",
+                        },
+                        "objective": {
+                            "type": "string",
+                            "description": "Clear engineering objective for the project's Hermes.",
+                        },
+                        "constraints": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional explicit constraints to forward.",
+                        },
+                        "depends_on": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional upstream delegation_ids this task depends on.",
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["async", "sync"],
+                            "description": "Execution mode (default 'async').",
+                        },
+                    },
+                    "required": ["project_ref", "objective"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="get_delegation_receipt",
+                description=(
+                    "Pull live read-only run statuses for a delegation from its target project "
+                    "or scratch RunStore and update the delegation status."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "delegation_id": {
+                            "type": "string",
+                            "description": "Delegation ID to inspect.",
+                        },
+                    },
+                    "required": ["delegation_id"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="update_global_context",
+                description=(
+                    "Persist cross-project preferences/rules to global profile.md or update "
+                    "handoff.md."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "target": {
+                            "type": "string",
+                            "enum": ["profile", "handoff"],
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Markdown content to write.",
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["append", "replace"],
+                            "description": "Write mode (default 'append').",
+                        },
+                    },
+                    "required": ["target", "content"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="run_general_task",
+                description=(
+                    "Execute a project-unaffiliated ad-hoc chore in an isolated scratch directory "
+                    "using direct_agent. Never use for tasks targeting any registered project."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "prompt": {
+                            "type": "string",
+                            "description": "Self-contained prompt for the scratch task.",
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Optional short title for the scratch delegation.",
+                        },
+                    },
+                    "required": ["prompt"],
+                    "additionalProperties": False,
+                },
+            ),
+        ]
+        by_name = {spec.name: spec for spec in canonical_tool_specs(specs)}
+        assert frozenset(by_name) == ZEUS_TOOL_NAMES
+        return by_name
+
+    def tool_specs(self) -> list[ToolSpec]:
+        return canonical_tool_specs(list(self._specs.values()))
+
+    def execute(self, name: str, arguments: Mapping[str, Any]) -> str:
+        if name not in ZEUS_TOOL_NAMES:
+            payload: dict[str, Any] = {
+                "ok": False,
+                "error": f"Unknown or forbidden Zeus tool: {name!r}.",
+            }
+            self._record_trace(name, arguments, ok=False, summary=payload["error"])
+            return json.dumps(payload, ensure_ascii=False)
+
+        args = dict(arguments) if isinstance(arguments, Mapping) else {}
+        handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "list_projects": self._exec_list_projects,
+            "get_project_status": self._exec_get_project_status,
+            "create_project": self._exec_create_project,
+            "manage_project": self._exec_manage_project,
+            "delegate_to_project": self._exec_delegate_to_project,
+            "get_delegation_receipt": self._exec_get_delegation_receipt,
+            "update_global_context": self._exec_update_global_context,
+            "run_general_task": self._exec_run_general_task,
+        }
+        try:
+            result = handlers[name](args)
+        except (
+            GlobalStoreError,
+            GlobalContextError,
+            ProvisioningValidationError,
+            ProjectProvisionError,
+            ValueError,
+            OSError,
+        ) as exc:
+            result = {"ok": False, "error": str(exc)}
+
+        ok = bool(result.get("ok", False))
+        summary = str(result.get("error") or result.get("summary") or name)[:200]
+        self._record_trace(name, args, ok=ok, summary=summary)
+        return json.dumps(result, ensure_ascii=False)
+
+    def record_rejected_tool_calls(
+        self,
+        tool_calls: Sequence[Any],
+        *,
+        reason: str,
+    ) -> None:
+        for tc in tool_calls:
+            name = str(getattr(tc, "name", "") or "")
+            raw_args = getattr(tc, "arguments", {})
+            args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+            if name not in ZEUS_TOOL_NAMES:
+                summary = f"Unknown or forbidden Zeus tool: {name!r} ({reason})."
+            else:
+                summary = f"Rejected tool call {name!r}: {reason}"
+            self._record_trace(name, args, ok=False, summary=summary[:200])
+
+    def _record_trace(
+        self,
+        name: str,
+        arguments: Mapping[str, Any],
+        *,
+        ok: bool,
+        summary: str,
+    ) -> None:
+        self.tool_trace.append(
+            {
+                "tool": name,
+                "arguments": dict(arguments),
+                "ok": ok,
+                "summary": summary,
+            }
+        )
+
+    def _exec_list_projects(self, args: dict[str, Any]) -> dict[str, Any]:
+        include_archived = bool(args.get("include_archived", False))
+        digests = self._service.provisioner.list_projects_with_counts(
+            include_archived=include_archived
+        )
+        items = [
+            {
+                "project_id": d.project.project_id,
+                "slug": d.project.slug,
+                "name": d.project.name,
+                "status": d.project.status,
+                "root_path": d.project.root_path,
+                "default_workspace_mode": d.project.default_workspace_mode,
+                "counts": d.counts.model_dump(mode="json"),
+                "state_db_error": d.state_db_error,
+            }
+            for d in digests
+        ]
+        return {"ok": True, "projects": items, "summary": f"Found {len(items)} project(s)."}
+
+    def _exec_get_project_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        ref = str(args.get("project_ref") or "").strip()
+        if not ref:
+            return {"ok": False, "error": "project_ref must be a non-empty string."}
+        digest = self._service.provisioner.get_project_status(ref)
+        return {
+            "ok": True,
+            "project": digest.project.model_dump(mode="json"),
+            "root_exists": digest.root_exists,
+            "state_db_exists": digest.state_db_exists,
+            "state_db_error": digest.state_db_error,
+            "summary_markdown": digest.summary_markdown,
+            "counts": digest.counts.model_dump(mode="json"),
+            "recent_runs": digest.recent_runs,
+            "attention_runs": digest.attention_runs,
+            "summary": f"Status for {digest.project.slug}: total={digest.counts.total}",
+        }
+
+    def _delegate_to_project_impl(
+        self,
+        *,
+        project: ProjectRecord,
+        objective: str,
+        constraints: Sequence[str],
+        depends_on: Sequence[str],
+        mode: str,
+    ) -> dict[str, Any]:
+        if project.status != "active":
+            return {
+                "ok": False,
+                "error": (
+                    f"Project '{project.slug}' is not active (status={project.status}); "
+                    "cannot delegate."
+                ),
+            }
+        clean_objective = objective.strip()
+        if not clean_objective:
+            return {"ok": False, "error": "objective must be a non-empty string."}
+        if mode not in ("async", "sync"):
+            return {"ok": False, "error": f"Invalid mode {mode!r}; expected 'async' or 'sync'."}
+
+        clean_constraints = [str(item).strip() for item in constraints if str(item).strip()]
+        clean_depends_on: list[str] = []
+        for dep_raw in depends_on:
+            dep_id = str(dep_raw).strip()
+            if not dep_id:
+                continue
+            if self._service.store.find_delegation(dep_id) is None:
+                return {
+                    "ok": False,
+                    "error": f"Unknown depends_on delegation_id: {dep_id!r}.",
+                }
+            if dep_id not in clean_depends_on:
+                clean_depends_on.append(dep_id)
+
+        delegation = DelegationRecord(
+            zeus_thread_id=self._thread_id,
+            zeus_message_id=self._user_message_id,
+            project_id=project.project_id,
+            kind="project_hermes",
+            objective=clean_objective,
+            constraints=clean_constraints,
+            depends_on=clean_depends_on,
+            status="dispatched",
+        )
+        self._service.store.create_delegation(delegation)
+
+        try:
+            bridge_res = self._service.project_bridge(
+                project,
+                clean_objective,
+                clean_constraints,
+                mode,
+            )
+        except Exception as exc:  # noqa: BLE001 - persist failed delegation truthfully
+            failed = self._service.store.update_delegation(
+                delegation.delegation_id,
+                status="failed",
+                summary=f"Bridge error: {exc}",
+            )
+            self.delegations.append(failed)
+            return {
+                "ok": False,
+                "error": f"Project Hermes bridge failed for '{project.slug}': {exc}",
+                "delegation": failed.model_dump(mode="json"),
+            }
+
+        summary = (bridge_res.summary or bridge_res.assistant_reply or "").strip()[:400]
+        updated = self._service.store.update_delegation(
+            delegation.delegation_id,
+            status=bridge_res.status,
+            target_hermes_thread_id=bridge_res.hermes_thread_id,
+            dispatched_run_ids=bridge_res.dispatched_run_ids,
+            summary=summary,
+        )
+        self.delegations.append(updated)
+        return {
+            "ok": True,
+            "delegation": updated.model_dump(mode="json"),
+            "project_slug": project.slug,
+            "hermes_thread_id": bridge_res.hermes_thread_id,
+            "dispatched_run_ids": list(bridge_res.dispatched_run_ids),
+            "needs_human": bridge_res.needs_human,
+            "assistant_reply": bridge_res.assistant_reply,
+            "handoff_command": _build_handoff_command(
+                olympus_home=self._service.olympus_home,
+                project_slug=project.slug,
+                hermes_thread_id=bridge_res.hermes_thread_id,
+            ),
+            "summary": summary or f"Delegated to {project.slug} ({updated.delegation_id})",
+        }
+
+    def _exec_create_project(self, args: dict[str, Any]) -> dict[str, Any]:
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return {"ok": False, "error": "name must be a non-empty string."}
+        slug_val = args.get("slug")
+        slug = str(slug_val).strip() if slug_val is not None and str(slug_val).strip() else None
+        parent_val = args.get("parent_dir")
+        parent_dir = (
+            str(parent_val).strip()
+            if parent_val is not None and str(parent_val).strip()
+            else None
+        )
+        init_git = bool(args.get("init_git", True))
+        initial_commit = bool(args.get("initial_commit", True))
+        scaffold_raw = str(args.get("scaffold") or "minimal").strip()
+        if scaffold_raw not in ("minimal", "none"):
+            return {
+                "ok": False,
+                "error": f"Invalid scaffold {scaffold_raw!r}; expected 'minimal' or 'none'.",
+            }
+        scaffold = cast(ScaffoldKind, scaffold_raw)
+        description = str(args.get("description") or "").strip()
+        initial_prompt = str(args.get("initial_prompt") or "").strip()
+        auto_start_hermes = bool(args.get("auto_start_hermes", True))
+
+        provision = self._service.provisioner.create_project(
+            name=name,
+            slug=slug,
+            parent_dir=parent_dir,
+            init_git=init_git,
+            initial_commit=initial_commit,
+            scaffold=scaffold,
+            description=description,
+        )
+        initial_delegation: dict[str, Any] | None = None
+        if initial_prompt and auto_start_hermes:
+            initial_delegation = self._delegate_to_project_impl(
+                project=provision.project,
+                objective=initial_prompt,
+                constraints=[],
+                depends_on=[],
+                mode="async",
+            )
+
+        hermes_thread_id = (
+            initial_delegation.get("hermes_thread_id")
+            if isinstance(initial_delegation, dict)
+            else None
+        )
+        return {
+            "ok": True,
+            "project": provision.project.model_dump(mode="json"),
+            "provision": provision.model_dump(mode="json"),
+            "initial_delegation": initial_delegation,
+            "handoff_command": _build_handoff_command(
+                olympus_home=self._service.olympus_home,
+                project_slug=provision.project.slug,
+                hermes_thread_id=str(hermes_thread_id) if hermes_thread_id else None,
+            ),
+            "summary": f"Created project '{provision.project.slug}'",
+        }
+
+    def _exec_manage_project(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "").strip()
+        if action == "register":
+            root_path = str(args.get("root_path") or "").strip()
+            if not root_path:
+                return {"ok": False, "error": "manage_project(register) requires root_path."}
+            name_val = args.get("name")
+            name = (
+                str(name_val).strip()
+                if name_val is not None and str(name_val).strip()
+                else None
+            )
+            slug_val = args.get("slug")
+            slug = (
+                str(slug_val).strip()
+                if slug_val is not None and str(slug_val).strip()
+                else None
+            )
+            description = str(args.get("description") or "").strip()
+            result = self._service.provisioner.register_project(
+                root_path=root_path,
+                name=name,
+                slug=slug,
+                description=description,
+            )
+            return {
+                "ok": True,
+                "action": "register",
+                "project": result.project.model_dump(mode="json"),
+                "already_registered": result.already_registered,
+                "summary": f"Registered project '{result.project.slug}'",
+            }
+        if action == "archive":
+            ref = str(args.get("project_ref") or "").strip()
+            if not ref:
+                return {"ok": False, "error": "manage_project(archive) requires project_ref."}
+            archived = self._service.provisioner.archive_project(ref)
+            return {
+                "ok": True,
+                "action": "archive",
+                "project": archived.model_dump(mode="json"),
+                "summary": f"Archived project '{archived.slug}'",
+            }
+        if action == "update_summary":
+            ref = str(args.get("project_ref") or "").strip()
+            content = str(args.get("content") or "")
+            mode_raw = str(args.get("mode") or "replace").strip()
+            if not ref:
+                return {
+                    "ok": False,
+                    "error": "manage_project(update_summary) requires project_ref.",
+                }
+            if not content.strip():
+                return {
+                    "ok": False,
+                    "error": "manage_project(update_summary) requires non-empty content.",
+                }
+            if mode_raw not in ("replace", "append"):
+                return {
+                    "ok": False,
+                    "error": f"Invalid mode {mode_raw!r}; expected 'replace' or 'append'.",
+                }
+            mode = cast(ContextWriteMode, mode_raw)
+            project = self._service.store.get_project(ref)
+            path = self._service.context_store.write_project_context(
+                project.slug, content, mode=mode
+            )
+            return {
+                "ok": True,
+                "action": "update_summary",
+                "project_slug": project.slug,
+                "path": str(path),
+                "mode": mode,
+                "summary": f"Updated summary for '{project.slug}'",
+            }
+        return {
+            "ok": False,
+            "error": (
+                f"Invalid manage_project action {action!r}; "
+                "expected 'register', 'archive', or 'update_summary'."
+            ),
+        }
+
+    def _exec_delegate_to_project(self, args: dict[str, Any]) -> dict[str, Any]:
+        ref = str(args.get("project_ref") or "").strip()
+        if not ref:
+            return {"ok": False, "error": "project_ref must be a non-empty string."}
+        objective = str(args.get("objective") or "")
+        raw_constraints = args.get("constraints")
+        constraints = (
+            [str(c) for c in raw_constraints] if isinstance(raw_constraints, list) else []
+        )
+        raw_depends = args.get("depends_on")
+        depends_on = [str(d) for d in raw_depends] if isinstance(raw_depends, list) else []
+        mode = str(args.get("mode") or "async").strip()
+        project = self._service.store.get_project(ref)
+        return self._delegate_to_project_impl(
+            project=project,
+            objective=objective,
+            constraints=constraints,
+            depends_on=depends_on,
+            mode=mode,
+        )
+
+    def _exec_get_delegation_receipt(self, args: dict[str, Any]) -> dict[str, Any]:
+        delegation_id = str(args.get("delegation_id") or "").strip()
+        if not delegation_id:
+            return {"ok": False, "error": "delegation_id must be a non-empty string."}
+        return self._service.refresh_delegation(delegation_id)
+
+    def _exec_update_global_context(self, args: dict[str, Any]) -> dict[str, Any]:
+        target = str(args.get("target") or "").strip()
+        content = str(args.get("content") or "")
+        mode_raw = str(args.get("mode") or "append").strip()
+        if target not in ("profile", "handoff"):
+            return {
+                "ok": False,
+                "error": f"Invalid target {target!r}; expected 'profile' or 'handoff'.",
+            }
+        if not content.strip():
+            return {"ok": False, "error": "content must be non-empty."}
+        if mode_raw not in ("append", "replace"):
+            return {
+                "ok": False,
+                "error": f"Invalid mode {mode_raw!r}; expected 'append' or 'replace'.",
+            }
+        mode = cast(ContextWriteMode, mode_raw)
+        if target == "profile":
+            path = self._service.context_store.write_profile(content, mode=mode)
+            stored = self._service.context_store.read_profile()
+        else:
+            path = self._service.context_store.write_handoff(content, mode=mode)
+            stored = self._service.context_store.read_handoff()
+        return {
+            "ok": True,
+            "target": target,
+            "mode": mode,
+            "path": str(path),
+            "chars": len(stored),
+            "summary": f"Updated global {target} ({mode}, {len(stored)} chars)",
+        }
+
+    def _exec_run_general_task(self, args: dict[str, Any]) -> dict[str, Any]:
+        prompt = str(args.get("prompt") or "").strip()
+        if not prompt:
+            return {"ok": False, "error": "prompt must be a non-empty string."}
+        title = str(args.get("title") or "").strip() or prompt.splitlines()[0][:80]
+
+        active_projects = self._service.store.list_projects(include_archived=False)
+        hijacked = _detect_registered_project_hijack(prompt, active_projects)
+        if hijacked is not None:
+            return {
+                "ok": False,
+                "error": (
+                    f"Blocked by anti-hijack guard: prompt targets registered project "
+                    f"'{hijacked.slug}' ({hijacked.root_path}). "
+                    f"Use delegate_to_project(project_ref='{hijacked.slug}', ...) instead of "
+                    "run_general_task."
+                ),
+                "blocked_project_slug": hijacked.slug,
+            }
+
+        delegation_id = new_id("del")
+        scratch_base = (self._service.olympus_home / "scratch" / delegation_id).resolve()
+        workspace_dir = scratch_base / "workspace"
+        state_dir = scratch_base / "state"
+
+        delegation = DelegationRecord(
+            delegation_id=delegation_id,
+            zeus_thread_id=self._thread_id,
+            zeus_message_id=self._user_message_id,
+            project_id=None,
+            kind="general_scratch",
+            objective=prompt,
+            status="dispatched",
+            summary=title,
+        )
+        self._service.store.create_delegation(delegation)
+
+        try:
+            scratch_res = self._service.scratch_runner(
+                delegation_id,
+                prompt,
+                workspace_dir,
+                state_dir,
+            )
+        except Exception as exc:  # noqa: BLE001 - persist failed scratch delegation truthfully
+            failed = self._service.store.update_delegation(
+                delegation_id,
+                status="failed",
+                summary=f"Scratch runner error: {exc}",
+            )
+            self.delegations.append(failed)
+            return {
+                "ok": False,
+                "error": f"Scratch runner failed: {exc}",
+                "delegation": failed.model_dump(mode="json"),
+            }
+
+        run_ids = [scratch_res.run_id] if scratch_res.run_id else []
+        summary = (scratch_res.summary or title).strip()[:400]
+        updated = self._service.store.update_delegation(
+            delegation_id,
+            status=scratch_res.status,
+            dispatched_run_ids=run_ids,
+            summary=summary,
+        )
+        self.delegations.append(updated)
+        handoff_cmd = _build_handoff_command(
+            olympus_home=self._service.olympus_home,
+            scratch_run_id=scratch_res.run_id,
+            scratch_state_dir=Path(scratch_res.state_dir) if scratch_res.run_id else None,
+        )
+        return {
+            "ok": True,
+            "delegation": updated.model_dump(mode="json"),
+            "run_id": scratch_res.run_id,
+            "workspace_dir": scratch_res.workspace_dir,
+            "state_dir": scratch_res.state_dir,
+            "handoff_command": handoff_cmd,
+            "summary": summary,
+        }
+
+
+@dataclass(frozen=True)
+class _ZeusLoopOutcome:
+    final_content: str
+    steps_taken: int
+    stop_reason: str
+    total_input_tokens: int
+    total_output_tokens: int
+
+
+def _run_zeus_turn_loop(
     *,
     provider: LLMProvider,
     toolkit: ZeusToolkit,
     initial_messages: Sequence[ChatMessage],
     max_steps: int,
     temperature: float,
-) -> _ZeusRouterOutcome:
-    """Bounded read-only CoS routing turn over Zeus's control/read tools."""
+) -> _ZeusLoopOutcome:
     messages: list[ChatMessage] = list(initial_messages)
     tools = toolkit.tool_specs()
-    pre_tool_hook = toolkit.as_pre_tool_hook()
     limit = max(1, max_steps)
     total_in = 0
     total_out = 0
     provider_calls = 0
     retried_timeout = False
-    synthesis_prompt_appended = False
+    synthesis_appended = False
 
     while provider_calls < limit:
         synthesizing = provider_calls == limit - 1 and any(
             msg.role == "tool" for msg in messages
         )
-        if synthesizing and not synthesis_prompt_appended:
-            synthesis_prompt_appended = True
+        if synthesizing and not synthesis_appended:
+            synthesis_appended = True
             messages.append(
                 ChatMessage(
                     role="user",
                     content=(
-                        "Tool step limit reached. Synthesize your final response concisely "
-                        "using the evidence gathered so far, with no further tool calls."
+                        "Tool step limit reached. Summarize the actions and receipts concisely "
+                        "with no further tool calls."
                     ),
                 )
             )
@@ -2127,11 +1325,11 @@ def _run_zeus_router_turn(
                 tools=step_tools,
                 temperature=temperature,
             )
-        except Exception as exc:  # noqa: BLE001 - preserve dispatched runs and token accounting
+        except Exception as exc:  # noqa: BLE001 - preserve delegations and token accounting
             if not retried_timeout and _is_transient_timeout(exc) and provider_calls < limit:
                 retried_timeout = True
                 continue
-            return _ZeusRouterOutcome(
+            return _ZeusLoopOutcome(
                 final_content="",
                 steps_taken=provider_calls,
                 stop_reason=f"provider_error: {exc}",
@@ -2150,7 +1348,12 @@ def _run_zeus_router_turn(
             )
         )
         if synthesizing:
-            return _ZeusRouterOutcome(
+            if resp.tool_calls:
+                toolkit.record_rejected_tool_calls(
+                    resp.tool_calls,
+                    reason="final synthesis turn does not permit tool calls",
+                )
+            return _ZeusLoopOutcome(
                 final_content=resp.content,
                 steps_taken=provider_calls,
                 stop_reason="completed" if resp.content.strip() else "max_steps",
@@ -2158,7 +1361,7 @@ def _run_zeus_router_turn(
                 total_output_tokens=total_out,
             )
         if not resp.tool_calls:
-            return _ZeusRouterOutcome(
+            return _ZeusLoopOutcome(
                 final_content=resp.content,
                 steps_taken=provider_calls,
                 stop_reason="completed",
@@ -2166,10 +1369,7 @@ def _run_zeus_router_turn(
                 total_output_tokens=total_out,
             )
         for tc in resp.tool_calls:
-            allowed, reason = pre_tool_hook(tc.name, tc.arguments)
-            output = (
-                f"BLOCKED: {reason}" if not allowed else toolkit.execute(tc.name, tc.arguments)
-            )
+            output = toolkit.execute(tc.name, tc.arguments)
             messages.append(
                 ChatMessage(
                     role="tool",
@@ -2179,7 +1379,7 @@ def _run_zeus_router_turn(
                 )
             )
 
-    return _ZeusRouterOutcome(
+    return _ZeusLoopOutcome(
         final_content="",
         steps_taken=provider_calls,
         stop_reason="max_steps",
@@ -2188,15 +1388,379 @@ def _run_zeus_router_turn(
     )
 
 
+class ZeusService:
+    """Global Chief-of-Staff service coordinating projects, delegations, and global memory."""
+
+    def __init__(
+        self,
+        *,
+        provider: LLMProvider,
+        config: ZeusConfig | None = None,
+        provisioner: ProjectProvisioner | None = None,
+        project_bridge: ProjectHermesBridge | None = None,
+        scratch_runner: ScratchDirectRunner | None = None,
+    ) -> None:
+        self.provider = provider
+        self.config = config or ZeusConfig()
+        if provisioner is not None:
+            self.provisioner = provisioner
+            self.olympus_home = provisioner.olympus_home
+        else:
+            self.olympus_home = resolve_olympus_home(self.config.olympus_home)
+            self.provisioner = ProjectProvisioner(
+                olympus_home=self.olympus_home,
+                allowed_roots=self.config.allowed_roots,
+            )
+        self.context_store = GlobalContextStore(
+            self.olympus_home,
+            profile_max_chars=self.config.profile_max_chars,
+            handoff_max_chars=self.config.handoff_max_chars,
+        )
+        self.project_bridge: ProjectHermesBridge = (
+            project_bridge
+            or build_default_project_hermes_bridge(provider=self.provider, config=self.config)
+        )
+        self.scratch_runner: ScratchDirectRunner = (
+            scratch_runner
+            or build_default_scratch_runner(provider=self.provider, config=self.config)
+        )
+
+    @property
+    def store(self) -> GlobalStore:
+        return self.provisioner.store
+
+    def get_or_create_thread(self, thread_id: str | None = None) -> ZeusThread:
+        return self.store.get_or_create_zeus_thread(thread_id=thread_id)
+
+    def _build_context_preamble(self, *, thread: ZeusThread) -> str:
+        sections: list[str] = [
+            f"## Zeus Session\nthread_id: {thread.thread_id}\ngeneration: {thread.generation}"
+        ]
+        try:
+            profile_text = self.context_store.read_profile(
+                max_chars=self.config.profile_max_chars
+            ).strip()
+        except (GlobalContextError, OSError):
+            profile_text = ""
+        if profile_text:
+            sections.append(f"## Global Profile (profile.md)\n{profile_text}")
+
+        try:
+            handoff_text = self.context_store.read_handoff(
+                max_chars=self.config.handoff_max_chars
+            ).strip()
+        except (GlobalContextError, OSError):
+            handoff_text = ""
+        if handoff_text:
+            sections.append(f"## Active Handoff Digest (handoff.md)\n{handoff_text}")
+
+        projects = self.store.list_projects(include_archived=False)
+        if projects:
+            proj_lines = [
+                f"- `{p.slug}` ({p.name}) [status={p.status}, mode={p.default_workspace_mode}] "
+                f"root={p.root_path}"
+                for p in projects
+            ]
+            sections.append("## Registered Projects\n" + "\n".join(proj_lines))
+        else:
+            sections.append("## Registered Projects\n(none registered)")
+
+        return "\n\n".join(sections)
+
+    def _build_turn_messages(
+        self,
+        *,
+        thread: ZeusThread,
+        history: Sequence[ZeusMessage],
+        user_message: str,
+    ) -> list[ChatMessage]:
+        preamble = self._build_context_preamble(thread=thread)
+        system_content = f"{_ZEUS_SYSTEM_PROMPT.strip()}\n\n{preamble}"
+
+        raw_recent = (
+            list(history[-self.config.history_limit :])
+            if self.config.history_limit > 0
+            else []
+        )
+        turn_units: list[list[ZeusMessage]] = []
+        idx = 0
+        while idx < len(raw_recent):
+            cur = raw_recent[idx]
+            if (
+                cur.role == "user"
+                and idx + 1 < len(raw_recent)
+                and raw_recent[idx + 1].role == "assistant"
+            ):
+                turn_units.append([cur, raw_recent[idx + 1]])
+                idx += 2
+                continue
+            idx += 1
+
+        def _render(msg: ZeusMessage) -> ChatMessage:
+            content = msg.content
+            if msg.delegations:
+                tags = ", ".join(
+                    f"{d.delegation_id}:{d.kind}({d.status})" for d in msg.delegations
+                )
+                content = f"{content}\n[delegations: {tags}]"
+            role: Literal["user", "assistant"] = "user" if msg.role == "user" else "assistant"
+            return ChatMessage(role=role, content=content)
+
+        budget = max(0, self.config.history_char_budget)
+        used = 0
+        selected_units: list[list[ChatMessage]] = []
+        for unit in reversed(turn_units):
+            rendered = [_render(m) for m in unit]
+            cost = sum(len(m.content) for m in rendered)
+            if used + cost > budget:
+                break
+            selected_units.append(rendered)
+            used += cost
+        selected_units.reverse()
+
+        messages: list[ChatMessage] = [ChatMessage(role="system", content=system_content)]
+        for rendered_unit in selected_units:
+            messages.extend(rendered_unit)
+        messages.append(ChatMessage(role="user", content=user_message))
+        return messages
+
+    def send_message(
+        self,
+        message: str,
+        *,
+        thread_id: str | None = None,
+    ) -> ZeusTurnResult:
+        """Process one conversational turn through Global Zeus and persist receipts."""
+        clean_message = message.strip()
+        if not clean_message:
+            raise ValueError("Zeus message must be non-empty")
+
+        thread = (
+            self.store.get_zeus_thread(thread_id)
+            if thread_id is not None
+            else self.store.get_or_create_zeus_thread()
+        )
+        prior_history = self.store.list_zeus_messages(
+            thread.thread_id,
+            generation=thread.generation,
+        )
+        user_msg = self.store.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="user",
+            content=clean_message,
+            generation=thread.generation,
+        )
+
+        toolkit = ZeusToolkit(
+            service=self,
+            thread_id=thread.thread_id,
+            user_message_id=user_msg.message_id,
+        )
+        initial_messages = self._build_turn_messages(
+            thread=thread,
+            history=prior_history,
+            user_message=clean_message,
+        )
+        outcome = _run_zeus_turn_loop(
+            provider=self.provider,
+            toolkit=toolkit,
+            initial_messages=initial_messages,
+            max_steps=self.config.max_steps,
+            temperature=self.config.temperature,
+        )
+        reply_text = outcome.final_content.strip()
+        if not reply_text:
+            if toolkit.delegations:
+                latest = toolkit.delegations[-1]
+                reply_text = (
+                    f"Recorded delegation {latest.delegation_id} ({latest.kind}, {latest.status})."
+                )
+            else:
+                reply_text = f"Zeus stopped ({outcome.stop_reason}) without a response."
+
+        usage = {
+            "input_tokens": outcome.total_input_tokens,
+            "output_tokens": outcome.total_output_tokens,
+        }
+        assistant_msg = self.store.append_zeus_message(
+            thread_id=thread.thread_id,
+            role="assistant",
+            content=reply_text,
+            delegations=toolkit.delegations,
+            tool_trace=toolkit.tool_trace,
+            token_usage=usage,
+            generation=thread.generation,
+        )
+        updated_thread = self.store.get_zeus_thread(thread.thread_id)
+        return ZeusTurnResult(
+            thread=updated_thread,
+            user_message=user_msg,
+            assistant_message=assistant_msg,
+            delegations=list(toolkit.delegations),
+            steps_taken=outcome.steps_taken,
+            stop_reason=outcome.stop_reason,
+            input_tokens=outcome.total_input_tokens,
+            output_tokens=outcome.total_output_tokens,
+        )
+
+    def refresh_delegation(self, delegation_id: str) -> dict[str, Any]:
+        """Pull live read-only run statuses for a delegation and update GlobalStore."""
+        delegation = self.store.get_delegation(delegation_id)
+        project: ProjectRecord | None = None
+        state_dir: Path | None = None
+        handoff_command = _build_handoff_command(olympus_home=self.olympus_home)
+
+        if delegation.kind == "project_hermes" and delegation.project_id:
+            project = self.store.find_project(delegation.project_id)
+            if project is not None:
+                state_dir = Path(project.state_dir).expanduser().resolve()
+                handoff_command = _build_handoff_command(
+                    olympus_home=self.olympus_home,
+                    project_slug=project.slug,
+                    hermes_thread_id=delegation.target_hermes_thread_id,
+                )
+        elif delegation.kind == "general_scratch":
+            state_dir = (
+                self.olympus_home / "scratch" / delegation.delegation_id / "state"
+            ).resolve()
+            if delegation.dispatched_run_ids:
+                handoff_command = _build_handoff_command(
+                    olympus_home=self.olympus_home,
+                    scratch_run_id=delegation.dispatched_run_ids[0],
+                    scratch_state_dir=state_dir,
+                )
+
+        runs: list[dict[str, Any]] = []
+        state_db_error: str | None = None
+        if delegation.dispatched_run_ids and state_dir is not None:
+            runs, raw_statuses, state_db_error = _read_runs_by_ids_readonly(
+                state_dir / "olympus.db",
+                delegation.dispatched_run_ids,
+            )
+            if state_db_error is None and raw_statuses:
+                new_status = aggregate_delegation_status(
+                    raw_statuses,
+                    fallback=delegation.status,
+                )
+                if new_status != delegation.status:
+                    if not self.store.read_only:
+                        delegation = self.store.update_delegation(
+                            delegation.delegation_id,
+                            status=new_status,
+                        )
+                    else:
+                        delegation = delegation.model_copy(update={"status": new_status})
+
+        return {
+            "ok": True,
+            "delegation": delegation.model_dump(mode="json"),
+            "project_slug": project.slug if project is not None else None,
+            "status": delegation.status,
+            "runs": runs,
+            "state_db_error": state_db_error,
+            "handoff_command": handoff_command,
+            "summary": (
+                f"Delegation {delegation.delegation_id}: status={delegation.status}"
+                + (f" (db_error={state_db_error})" if state_db_error else "")
+            ),
+        }
+
+    def _build_deterministic_handoff_summary(
+        self,
+        *,
+        thread: ZeusThread,
+        messages: Sequence[ZeusMessage],
+        delegations: Sequence[DelegationRecord],
+    ) -> str:
+        lines: list[str] = [
+            f"# Zeus Handoff (thread={thread.thread_id}, from_gen={thread.generation})",
+            "",
+        ]
+        active_dels = [
+            d
+            for d in delegations
+            if d.status in ("dispatched", "running", "awaiting_human", "paused")
+        ]
+        recent_dels = active_dels or list(delegations[-5:])
+        if recent_dels:
+            lines.append("## Delegations")
+            for d in recent_dels[-10:]:
+                obj = " ".join(d.objective.split())[:100]
+                lines.append(f"- {d.delegation_id} [{d.kind}:{d.status}] {obj}")
+            lines.append("")
+
+        if messages:
+            lines.append("## Recent Conversation Highlights")
+            for msg in messages[-8:]:
+                snippet = " ".join(msg.content.split())[:120]
+                lines.append(f"- [{msg.role}] {snippet}")
+            lines.append("")
+        else:
+            lines.append("No messages recorded in previous generation.")
+
+        digest = "\n".join(lines).strip()
+        if len(digest) > self.config.handoff_max_chars:
+            digest = digest[: self.config.handoff_max_chars].rstrip()
+        return digest
+
+    def handoff(
+        self,
+        *,
+        thread_id: str | None = None,
+        summary: str | None = None,
+    ) -> ZeusHandoffResult:
+        """Atomically write handoff.md and increment thread generation for a clean hot-reset."""
+        thread = (
+            self.store.get_zeus_thread(thread_id)
+            if thread_id is not None
+            else self.store.get_or_create_zeus_thread()
+        )
+        previous_generation = thread.generation
+        if summary is not None and summary.strip():
+            handoff_text = summary.strip()
+        else:
+            gen_messages = self.store.list_zeus_messages(
+                thread.thread_id,
+                generation=previous_generation,
+            )
+            thread_delegations = self.store.list_delegations(zeus_thread_id=thread.thread_id)
+            handoff_text = self._build_deterministic_handoff_summary(
+                thread=thread,
+                messages=gen_messages,
+                delegations=thread_delegations,
+            )
+
+        handoff_path = self.context_store.write_handoff(handoff_text, mode="replace")
+        updated_thread = self.store.increment_zeus_generation(thread.thread_id)
+        return ZeusHandoffResult(
+            thread=updated_thread,
+            handoff_path=str(handoff_path),
+            previous_generation=previous_generation,
+            new_generation=updated_thread.generation,
+            summary=handoff_text,
+        )
+
+    def reset(self, *, thread_id: str | None = None) -> ZeusThread:
+        """Increment thread generation without overwriting handoff.md (preserves full history)."""
+        thread = (
+            self.store.get_zeus_thread(thread_id)
+            if thread_id is not None
+            else self.store.get_or_create_zeus_thread()
+        )
+        return self.store.increment_zeus_generation(thread.thread_id)
+
+
 __all__ = [
-    "RunExecutionTracker",
-    "ScopeEnforcement",
+    "ZEUS_TOOL_NAMES",
+    "ProjectHermesBridge",
+    "ScratchDirectRunner",
     "ZeusConfig",
-    "ZeusDispatchRequest",
-    "ZeusRunDispatcher",
+    "ZeusHandoffResult",
+    "ZeusProjectDelegationResult",
+    "ZeusScratchResult",
     "ZeusService",
     "ZeusToolkit",
-    "load_workflow_catalog",
-    "resolve_zeus_context_snippets",
-    "summarize_workflow_catalog",
+    "aggregate_delegation_status",
+    "build_default_project_hermes_bridge",
+    "build_default_scratch_runner",
 ]

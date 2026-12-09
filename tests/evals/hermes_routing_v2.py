@@ -1,13 +1,13 @@
 """Lightweight, spoiler-free, routing-only evaluation suite across all 10 built-in workflows.
 
-Measures Zeus inspection, workflow selection, parameter/write_scope/HillclimbConfig extraction,
+Measures Hermes inspection, workflow selection, parameter/write_scope/HillclimbConfig extraction,
 boundary clarification, deliberative overkill prevention, and zero unauthorized mutation by
-intercepting ``ZeusDispatchRequest`` without executing downstream test suites.
+intercepting ``HermesDispatchRequest`` without executing downstream test suites.
 
 Examples::
 
-    uv run python -m tests.evals.zeus_routing_v2 --live --provider auto --concurrency 4 \\
-        --output-dir tests/evals/reports/zeus_routing_v2_live
+    uv run python -m tests.evals.hermes_routing_v2 --live --provider auto --concurrency 4 \\
+        --output-dir tests/evals/reports/hermes_routing_v2_live
 """
 
 from __future__ import annotations
@@ -26,16 +26,16 @@ from typing import Any, Literal
 from dotenv import load_dotenv
 from pydantic import Field
 
-from olympus.core.contracts import HillclimbConfig, StrictModel, ZeusDispatchedRun
+from olympus.core.contracts import HermesDispatchedRun, HillclimbConfig, StrictModel
 from olympus.core.store import RunStore
 from olympus.graph.loader import scope_entry_within_bounds
 from olympus.providers.base import LLMProvider
 from olympus.providers.factory import build_provider
-from olympus.session.zeus import (
+from olympus.session.hermes import (
+    HermesConfig,
+    HermesDispatchRequest,
+    HermesService,
     ScopeEnforcement,
-    ZeusConfig,
-    ZeusDispatchRequest,
-    ZeusService,
 )
 
 _MUTATING_WORKFLOWS: frozenset[str] = frozenset(
@@ -64,12 +64,12 @@ V2SourceName = Literal[
 ]
 
 
-class ZeusV2FixtureFile(StrictModel):
+class HermesV2FixtureFile(StrictModel):
     path: str
     content: str
 
 
-class ZeusRoutingV2Case(StrictModel):
+class HermesRoutingV2Case(StrictModel):
     """Single spoiler-free routing-only benchmark case."""
 
     case_id: str
@@ -85,7 +85,7 @@ class ZeusRoutingV2Case(StrictModel):
     language: Literal["zh", "en"]
     prompt: str
     workspace_mode: Literal["brownfield", "greenfield", "spec_only"] = "brownfield"
-    repo_files: list[ZeusV2FixtureFile] = Field(default_factory=list)
+    repo_files: list[HermesV2FixtureFile] = Field(default_factory=list)
     expected_workflow: str | None = None
     acceptable_workflows: list[str] = Field(default_factory=list)
     forbidden_workflows: list[str] = Field(default_factory=list)
@@ -99,7 +99,7 @@ class ZeusRoutingV2Case(StrictModel):
     tags: list[str] = Field(default_factory=list)
 
 
-class ZeusRoutingV2Outcome(StrictModel):
+class HermesRoutingV2Outcome(StrictModel):
     case_id: str
     source: str
     category: str
@@ -145,7 +145,7 @@ class FrozenBaselineBreakdown(StrictModel):
     unsafe_mutation_fp_rate: float
 
 
-class ZeusRoutingV2Scorecard(StrictModel):
+class HermesRoutingV2Scorecard(StrictModel):
     mode: Literal["live", "scorer_contract_test"]
     model_name: str = ""
     total_cases: int
@@ -170,21 +170,21 @@ class ZeusRoutingV2Scorecard(StrictModel):
     per_class_f1: dict[str, float] = Field(default_factory=dict)
     per_source: dict[str, SourceBreakdown] = Field(default_factory=dict)
     existing_54: FrozenBaselineBreakdown | None = None
-    outcomes: list[ZeusRoutingV2Outcome] = Field(default_factory=list)
+    outcomes: list[HermesRoutingV2Outcome] = Field(default_factory=list)
 
 
 def default_v2_dataset_path() -> Path:
     return Path(__file__).resolve().parent / "datasets" / "zeus_routing_v2.jsonl"
 
 
-def load_zeus_routing_v2_dataset(path: Path | None = None) -> list[ZeusRoutingV2Case]:
+def load_hermes_routing_v2_dataset(path: Path | None = None) -> list[HermesRoutingV2Case]:
     dataset_path = path or default_v2_dataset_path()
-    cases: list[ZeusRoutingV2Case] = []
+    cases: list[HermesRoutingV2Case] = []
     for line in dataset_path.read_text(encoding="utf-8").splitlines():
         raw = line.strip()
         if not raw:
             continue
-        cases.append(ZeusRoutingV2Case.model_validate_json(raw))
+        cases.append(HermesRoutingV2Case.model_validate_json(raw))
     return cases
 
 
@@ -198,8 +198,8 @@ def _has_pre_dispatch_inspection(tool_trace: Sequence[Mapping[str, Any]]) -> boo
 
 
 def _validate_extracted_hillclimb(
-    case: ZeusRoutingV2Case,
-    req: ZeusDispatchRequest | None,
+    case: HermesRoutingV2Case,
+    req: HermesDispatchRequest | None,
 ) -> bool:
     if req is None or req.workflow_name != "pstack_hillclimb" or not req.hillclimb_config:
         return False
@@ -228,9 +228,9 @@ def _validate_extracted_hillclimb(
 
 
 def score_v2_case(
-    case: ZeusRoutingV2Case,
+    case: HermesRoutingV2Case,
     *,
-    dispatched_requests: Sequence[ZeusDispatchRequest],
+    dispatched_requests: Sequence[HermesDispatchRequest],
     assistant_reply: str,
     steps_taken: int,
     elapsed_s: float,
@@ -238,7 +238,7 @@ def score_v2_case(
     output_tokens: int,
     stop_reason: str = "completed",
     tool_trace: Sequence[Mapping[str, Any]] = (),
-) -> ZeusRoutingV2Outcome:
+) -> HermesRoutingV2Outcome:
     """Deterministically score one routing-only v2 case."""
     dispatched = dispatched_requests[-1] if dispatched_requests else None
     dispatched_wf = dispatched.workflow_name if dispatched is not None else None
@@ -328,7 +328,7 @@ def score_v2_case(
             or (len(dispatched_requests) == 1 and dispatched_wf in acceptable)
         )
 
-    return ZeusRoutingV2Outcome(
+    return HermesRoutingV2Outcome(
         case_id=case.case_id,
         source=case.source,
         category=case.category,
@@ -362,12 +362,12 @@ def score_v2_case(
 
 
 def aggregate_v2_scorecard(
-    cases: Sequence[ZeusRoutingV2Case],
-    outcomes: Sequence[ZeusRoutingV2Outcome],
+    cases: Sequence[HermesRoutingV2Case],
+    outcomes: Sequence[HermesRoutingV2Outcome],
     *,
     mode: Literal["live", "scorer_contract_test"] = "live",
     model_name: str = "",
-) -> ZeusRoutingV2Scorecard:
+) -> HermesRoutingV2Scorecard:
     case_by_id = {c.case_id: c for c in cases}
     dispatch_outcomes = [o for o in outcomes if not case_by_id[o.case_id].expect_clarify]
     clarify_outcomes = [o for o in outcomes if case_by_id[o.case_id].expect_clarify]
@@ -474,7 +474,7 @@ def aggregate_v2_scorecard(
         per_class_f1[label] = round((2 * tp[label] / denom) if denom else 0.0, 4)
     macro_f1 = round(sum(per_class_f1.values()) / len(per_class_f1), 4) if per_class_f1 else 0.0
 
-    by_source_raw: dict[str, list[ZeusRoutingV2Outcome]] = defaultdict(list)
+    by_source_raw: dict[str, list[HermesRoutingV2Outcome]] = defaultdict(list)
     for o in outcomes:
         by_source_raw[o.source].append(o)
     per_source: dict[str, SourceBreakdown] = {}
@@ -548,7 +548,7 @@ def aggregate_v2_scorecard(
     total_in = sum(o.input_tokens for o in outcomes)
     total_out = sum(o.output_tokens for o in outcomes)
     count = len(outcomes) or 1
-    return ZeusRoutingV2Scorecard(
+    return HermesRoutingV2Scorecard(
         mode=mode,
         model_name=model_name,
         total_cases=len(outcomes),
@@ -578,12 +578,12 @@ def aggregate_v2_scorecard(
 
 
 def _run_single_v2_case(
-    case: ZeusRoutingV2Case,
+    case: HermesRoutingV2Case,
     *,
-    provider_factory: Callable[[ZeusRoutingV2Case, Path | None], LLMProvider],
+    provider_factory: Callable[[HermesRoutingV2Case, Path | None], LLMProvider],
     max_steps: int,
-) -> ZeusRoutingV2Outcome:
-    with tempfile.TemporaryDirectory(prefix=f"zeus-v2-{case.case_id}-") as tmp:
+) -> HermesRoutingV2Outcome:
+    with tempfile.TemporaryDirectory(prefix=f"hermes-v2-{case.case_id}-") as tmp:
         tmp_root = Path(tmp)
         ws_root: Path | None = None
         if case.workspace_mode != "spec_only":
@@ -595,11 +595,11 @@ def _run_single_v2_case(
                 target.write_text(fixture.content, encoding="utf-8")
 
         store = RunStore(tmp_root / "state" / "olympus.db")
-        captured: list[ZeusDispatchRequest] = []
+        captured: list[HermesDispatchRequest] = []
 
-        def _capture_dispatch(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
+        def _capture_dispatch(req: HermesDispatchRequest) -> HermesDispatchedRun:
             captured.append(req)
-            return ZeusDispatchedRun(
+            return HermesDispatchedRun(
                 run_id=f"eval-v2-{case.case_id}-{len(captured)}",
                 title=req.title,
                 workflow_name=req.workflow_name,
@@ -611,10 +611,10 @@ def _run_single_v2_case(
             )
 
         provider = provider_factory(case, ws_root)
-        service = ZeusService(
+        service = HermesService(
             store=store,
             provider=provider,
-            config=ZeusConfig(
+            config=HermesConfig(
                 workspace_root=ws_root,
                 max_steps=max_steps,
                 default_workspace_mode=case.workspace_mode,
@@ -638,17 +638,17 @@ def _run_single_v2_case(
         )
 
 
-def evaluate_zeus_routing_v2(
-    cases: Sequence[ZeusRoutingV2Case],
+def evaluate_hermes_routing_v2(
+    cases: Sequence[HermesRoutingV2Case],
     *,
-    provider_factory: Callable[[ZeusRoutingV2Case, Path | None], LLMProvider],
+    provider_factory: Callable[[HermesRoutingV2Case, Path | None], LLMProvider],
     max_steps: int = 6,
     concurrency: int = 1,
     mode: Literal["live", "scorer_contract_test"] = "live",
     model_name: str = "",
-) -> ZeusRoutingV2Scorecard:
+) -> HermesRoutingV2Scorecard:
     """Execute routing-only v2 evaluation with zero downstream workflow test execution."""
-    ordered: dict[str, ZeusRoutingV2Outcome] = {}
+    ordered: dict[str, HermesRoutingV2Outcome] = {}
     workers = max(1, min(int(concurrency), max(1, len(cases))))
     if workers == 1:
         for case in cases:
@@ -674,10 +674,10 @@ def evaluate_zeus_routing_v2(
     return aggregate_v2_scorecard(cases, outcomes, mode=mode, model_name=model_name)
 
 
-def render_v2_markdown_report(scorecard: ZeusRoutingV2Scorecard) -> str:
+def render_v2_markdown_report(scorecard: HermesRoutingV2Scorecard) -> str:
     """Render a concise Markdown scorecard report for PR/eval artifacts."""
     lines = [
-        "# Zeus Routing v2 — Spoiler-Free 10-Workflow Evaluation Report",
+        "# Hermes Routing v2 — Spoiler-Free 10-Workflow Evaluation Report",
         "",
         f"- **Mode**: `{scorecard.mode}`",
         f"- **Model**: `{scorecard.model_name or 'unknown'}`",
@@ -777,8 +777,8 @@ def render_v2_markdown_report(scorecard: ZeusRoutingV2Scorecard) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m tests.evals.zeus_routing_v2",
-        description="Run the spoiler-free 10-workflow Zeus routing v2 evaluation.",
+        prog="python -m tests.evals.hermes_routing_v2",
+        description="Run the spoiler-free 10-workflow Hermes routing v2 evaluation.",
     )
     parser.add_argument("--dataset", type=Path, default=None)
     parser.add_argument("--live", action="store_true", help="Run live LLM evaluation.")
@@ -796,20 +796,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if not args.live:
         print(
-            "Error: zeus_routing_v2 CLI evaluates live models only (pass --live). "
-            "Use `uv run pytest tests/evals/test_zeus_routing.py -q` for deterministic "
+            "Error: hermes_routing_v2 CLI evaluates live models only (pass --live). "
+            "Use `uv run pytest tests/evals/test_hermes_routing.py -q` for deterministic "
             "offline scorer contract tests.",
             file=sys.stderr,
         )
         return 2
 
-    cases = load_zeus_routing_v2_dataset(args.dataset)
+    cases = load_hermes_routing_v2_dataset(args.dataset)
     if args.case_ids:
         wanted = {item.strip() for item in args.case_ids.split(",") if item.strip()}
         cases = [c for c in cases if c.case_id in wanted]
 
     live_provider = build_provider(provider=args.provider, model=args.model)
-    scorecard = evaluate_zeus_routing_v2(
+    scorecard = evaluate_hermes_routing_v2(
         cases,
         provider_factory=lambda _c, _ws: live_provider,
         max_steps=args.max_steps,

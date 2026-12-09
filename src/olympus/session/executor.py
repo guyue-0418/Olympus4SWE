@@ -1,4 +1,4 @@
-"""Headless asynchronous run execution manager shared by Zeus, CLI, and future supervisors.
+"""Headless asynchronous run execution manager shared by Hermes, CLI, and future supervisors.
 
 Strictly lives under ``olympus.session`` with zero ``olympus.web`` or ``olympus.cli`` imports
 (Architecture Invariant #4). Supports both in-process worker-thread execution (for long-lived
@@ -21,13 +21,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from olympus.core.contracts import RunStatus, ZeusDispatchedRun
+from olympus.core.contracts import HermesDispatchedRun, RunStatus
 from olympus.core.store import NotFoundError, RunStore
 from olympus.graph.loader import WorkflowDefinition, scope_entry_within_bounds
 from olympus.harness.driver import ActiveTurnHandle
 from olympus.session.contracts import GatePolicyName, SessionEnvelope, SessionStatus, StepMode
+from olympus.session.hermes import HermesDispatchRequest, HermesRunDispatcher
 from olympus.session.runner import SessionConfig, SessionRunner, resolve_state_dir
-from olympus.session.zeus import ZeusDispatchRequest, ZeusRunDispatcher
 
 ExecutionMode = Literal["thread", "subprocess"]
 ExecutionStateName = Literal[
@@ -117,7 +117,7 @@ class _ManagedRun:
     title: str
     mode: ExecutionMode
     state: ExecutionStateName = "queued"
-    zeus_thread_id: str | None = None
+    hermes_thread_id: str | None = None
     state_dir: Path | None = None
     pid: int | None = None
     proc: subprocess.Popen[Any] | None = None
@@ -158,7 +158,7 @@ class RunExecutionManager:
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(
                     max_workers=self._max_workers,
-                    thread_name_prefix="olympus-zeus-run",
+                    thread_name_prefix="olympus-hermes-run",
                 )
             return self._pool
 
@@ -188,20 +188,20 @@ class RunExecutionManager:
 
     def _build_run_config(
         self,
-        req: ZeusDispatchRequest,
+        req: HermesDispatchRequest,
         *,
         base_config: SessionConfig,
-        zeus_thread_id: str | None,
+        hermes_thread_id: str | None,
         run_id_slot: list[str],
     ) -> SessionConfig:
         merged_meta: dict[str, Any] = {
             **dict(base_config.metadata),
-            "dispatched_by": "zeus",
-            "zeus_rationale": req.rationale,
+            "dispatched_by": "hermes",
+            "hermes_rationale": req.rationale,
             "scope_enforcement": req.scope_enforcement,
         }
-        if zeus_thread_id:
-            merged_meta["zeus_thread_id"] = zeus_thread_id
+        if hermes_thread_id:
+            merged_meta["hermes_thread_id"] = hermes_thread_id
 
         def _late_handle_registrar(handle: ActiveTurnHandle) -> None:
             if run_id_slot:
@@ -410,26 +410,26 @@ class RunExecutionManager:
                 run_id=run_id,
                 stage="session",
                 event_type="session.failed",
-                actor="zeus",
+                actor="hermes",
                 payload={"error": message},
             )
             runner.store.set_run_status(run_id, RunStatus.FAILED)
 
     def submit(
         self,
-        req: ZeusDispatchRequest,
+        req: HermesDispatchRequest,
         *,
         base_config: SessionConfig,
-        zeus_thread_id: str | None = None,
+        hermes_thread_id: str | None = None,
         wait: bool = False,
         timeout_s: float | None = None,
-    ) -> ZeusDispatchedRun:
+    ) -> HermesDispatchedRun:
         """Persist a run record synchronously, then run inline or in a background worker."""
         run_id_slot: list[str] = []
         run_cfg = self._build_run_config(
             req,
             base_config=base_config,
-            zeus_thread_id=zeus_thread_id,
+            hermes_thread_id=hermes_thread_id,
             run_id_slot=run_id_slot,
         )
         runner = SessionRunner(run_cfg)
@@ -445,7 +445,7 @@ class RunExecutionManager:
             task_type_override=req.task_type,
             base_ref_override=req.base_ref,
             scope_paths_override=list(run_cfg.scope_paths),
-            zeus_turn_fence=req.turn_fence,
+            hermes_turn_fence=req.turn_fence,
         )
         run_id_slot.append(run_id)
 
@@ -455,7 +455,7 @@ class RunExecutionManager:
             title=req.title,
             mode="thread" if wait else self._mode,
             state="queued",
-            zeus_thread_id=zeus_thread_id,
+            hermes_thread_id=hermes_thread_id,
             state_dir=resolved_state,
         )
         with self._lock:
@@ -490,7 +490,7 @@ class RunExecutionManager:
                     definition=definition,
                     raw_input=clean_goal,
                 )
-            return ZeusDispatchedRun(
+            return HermesDispatchedRun(
                 run_id=run_id,
                 title=req.title,
                 workflow_name=env.workflow or definition.name,
@@ -505,7 +505,7 @@ class RunExecutionManager:
             with self._lock:
                 if entry.cancel_requested:
                     entry.state = "cancelled"
-                    return ZeusDispatchedRun(
+                    return HermesDispatchedRun(
                         run_id=run_id,
                         title=req.title,
                         workflow_name=definition.name,
@@ -545,7 +545,7 @@ class RunExecutionManager:
                         os.kill(pid, signal.SIGTERM)
                 with suppress(OSError):
                     _pid_file(resolved_state, run_id).unlink(missing_ok=True)
-                return ZeusDispatchedRun(
+                return HermesDispatchedRun(
                     run_id=run_id,
                     title=req.title,
                     workflow_name=definition.name,
@@ -576,7 +576,7 @@ class RunExecutionManager:
             with self._lock:
                 entry.future = fut
 
-        return ZeusDispatchedRun(
+        return HermesDispatchedRun(
             run_id=run_id,
             title=req.title,
             workflow_name=definition.name,
@@ -591,17 +591,17 @@ class RunExecutionManager:
         self,
         *,
         base_config: SessionConfig,
-        zeus_thread_id: str | None = None,
+        hermes_thread_id: str | None = None,
         wait: bool = False,
         timeout_s: float | None = None,
-    ) -> ZeusRunDispatcher:
-        """Bind this execution manager as a ``ZeusRunDispatcher`` callback."""
+    ) -> HermesRunDispatcher:
+        """Bind this execution manager as a ``HermesRunDispatcher`` callback."""
 
-        def _dispatch(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
+        def _dispatch(req: HermesDispatchRequest) -> HermesDispatchedRun:
             return self.submit(
                 req,
                 base_config=base_config,
-                zeus_thread_id=zeus_thread_id,
+                hermes_thread_id=hermes_thread_id,
                 wait=wait,
                 timeout_s=timeout_s,
             )
@@ -645,7 +645,7 @@ class RunExecutionManager:
                     "state": state,
                     "pid": pid,
                     "log_path": entry.log_path,
-                    "zeus_thread_id": entry.zeus_thread_id,
+                    "hermes_thread_id": entry.hermes_thread_id,
                     "cancel_requested": entry.cancel_requested,
                     "error": entry.error,
                 }
@@ -739,7 +739,7 @@ class RunExecutionManager:
                         run_id=run_id,
                         stage="session",
                         event_type="session.cancelled",
-                        actor="zeus",
+                        actor="hermes",
                         payload={"reason": reason},
                     )
                     target_store.set_run_status(run_id, RunStatus.CANCELLED)

@@ -1702,43 +1702,43 @@ class HillclimbReport(FingerprintedModel):
         return self
 
 
-ZeusDispatchMode = Literal["autonomous", "collaborative"]
+HermesDispatchMode = Literal["autonomous", "collaborative"]
 
 
-class ZeusDispatchedRun(StrictModel):
-    """Structured run card emitted when Zeus dispatches a downstream workflow."""
+class HermesDispatchedRun(StrictModel):
+    """Structured run card emitted when Hermes dispatches a downstream workflow."""
 
     run_id: str = Field(min_length=1)
     title: str = Field(min_length=1)
     workflow_name: str = Field(min_length=1)
     workflow_family: str = "sdlc"
-    dispatch_mode: ZeusDispatchMode = "autonomous"
+    dispatch_mode: HermesDispatchMode = "autonomous"
     status: str = "created"
     scope_paths: list[str] = Field(default_factory=list)
     rationale: str = ""
 
 
-class ZeusMessage(StrictModel):
-    """One persisted turn in a workspace-scoped Zeus conversation."""
+class HermesMessage(StrictModel):
+    """One persisted turn in a workspace-scoped Hermes conversation."""
 
-    message_id: str = Field(default_factory=lambda: new_id("zmsg"))
+    message_id: str = Field(default_factory=lambda: new_id("hmsg"))
     thread_id: str = Field(min_length=1)
     seq: int = Field(ge=1)
     role: Literal["user", "assistant"]
     content: str
-    dispatched_runs: list[ZeusDispatchedRun] = Field(default_factory=list)
+    dispatched_runs: list[HermesDispatchedRun] = Field(default_factory=list)
     tool_trace: list[dict[str, Any]] = Field(default_factory=list)
     token_usage: dict[str, int] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utc_now)
 
 
-class ZeusThread(StrictModel):
-    """Pinned workspace-scoped Zeus Chief-of-Staff conversation header."""
+class HermesThread(StrictModel):
+    """Pinned workspace-scoped Hermes Project Chief-of-Staff conversation header."""
 
-    thread_id: str = Field(default_factory=lambda: new_id("zeus"))
+    thread_id: str = Field(default_factory=lambda: new_id("hermes"))
     workspace_id: str | None = None
     workspace_root: str | None = None
-    title: str = "Zeus"
+    title: str = "Hermes"
     pinned: bool = True
     generation: int = Field(default=0, ge=0)
     message_count: int = Field(default=0, ge=0)
@@ -1746,13 +1746,13 @@ class ZeusThread(StrictModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
-class ZeusTurnResult(StrictModel):
-    """Complete result returned by one Zeus conversational turn."""
+class HermesTurnResult(StrictModel):
+    """Complete result returned by one Hermes conversational turn."""
 
-    thread: ZeusThread
-    user_message: ZeusMessage
-    assistant_message: ZeusMessage
-    dispatched_runs: list[ZeusDispatchedRun] = Field(default_factory=list)
+    thread: HermesThread
+    user_message: HermesMessage
+    assistant_message: HermesMessage
+    dispatched_runs: list[HermesDispatchedRun] = Field(default_factory=list)
     steps_taken: int = Field(default=0, ge=0)
     stop_reason: str = "completed"
     input_tokens: int = Field(default=0, ge=0)
@@ -1761,7 +1761,7 @@ class ZeusTurnResult(StrictModel):
 
 WorkspaceModeName = Literal["brownfield", "greenfield", "spec_only"]
 ProjectStatus = Literal["active", "archived", "missing"]
-DelegationKind = Literal["project_zeus", "general_scratch"]
+DelegationKind = Literal["project_hermes", "general_scratch"]
 DelegationStatus = Literal[
     "dispatched",
     "running",
@@ -1816,17 +1816,17 @@ class ProjectStatusDigest(StrictModel):
 
 
 class DelegationRecord(StrictModel):
-    """Durable record of a global CCoS delegation to a project Zeus or scratch run."""
+    """Durable record of a global Zeus delegation to a project Hermes or scratch run."""
 
     delegation_id: str = Field(default_factory=lambda: new_id("del"), min_length=1)
-    ccos_thread_id: str = Field(min_length=1)
-    ccos_message_id: str | None = None
+    zeus_thread_id: str = Field(min_length=1)
+    zeus_message_id: str | None = None
     project_id: str | None = None
-    kind: DelegationKind = "project_zeus"
+    kind: DelegationKind = "project_hermes"
     objective: str = Field(min_length=1)
     constraints: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
-    target_zeus_thread_id: str | None = None
+    target_hermes_thread_id: str | None = None
     dispatched_run_ids: list[str] = Field(default_factory=list)
     status: DelegationStatus = "dispatched"
     summary: str = ""
@@ -1834,11 +1834,11 @@ class DelegationRecord(StrictModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
-class CCoSThread(StrictModel):
-    """Global Chief-of-Staff conversation thread header."""
+class ZeusThread(StrictModel):
+    """Global Chief-of-Staff (Zeus) conversation thread header."""
 
-    thread_id: str = Field(default_factory=lambda: new_id("ccos"), min_length=1)
-    title: str = "CCoS"
+    thread_id: str = Field(default_factory=lambda: new_id("zeus"), min_length=1)
+    title: str = "Zeus"
     pinned: bool = True
     generation: int = Field(default=0, ge=0)
     message_count: int = Field(default=0, ge=0)
@@ -1846,10 +1846,10 @@ class CCoSThread(StrictModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
-class CCoSMessage(StrictModel):
-    """One persisted turn in a global CCoS conversation thread."""
+class ZeusMessage(StrictModel):
+    """One persisted turn in a global Zeus conversation thread."""
 
-    message_id: str = Field(default_factory=lambda: new_id("cmsg"), min_length=1)
+    message_id: str = Field(default_factory=lambda: new_id("zmsg"), min_length=1)
     thread_id: str = Field(min_length=1)
     seq: int = Field(ge=1)
     role: Literal["user", "assistant"]
@@ -1860,12 +1860,12 @@ class CCoSMessage(StrictModel):
     created_at: datetime = Field(default_factory=utc_now)
 
 
-class CCoSTurnResult(StrictModel):
-    """Complete result returned by one global CCoS conversational turn."""
+class ZeusTurnResult(StrictModel):
+    """Complete result returned by one global Zeus conversational turn."""
 
-    thread: CCoSThread
-    user_message: CCoSMessage
-    assistant_message: CCoSMessage
+    thread: ZeusThread
+    user_message: ZeusMessage
+    assistant_message: ZeusMessage
     delegations: list[DelegationRecord] = Field(default_factory=list)
     steps_taken: int = Field(default=0, ge=0)
     stop_reason: str = "completed"

@@ -1,4 +1,4 @@
-"""Deterministic SQLite GlobalStore for Olympus projects, CCoS threads, and delegations."""
+"""Deterministic SQLite GlobalStore for Olympus projects, Zeus threads, and delegations."""
 
 from __future__ import annotations
 
@@ -12,13 +12,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from olympus.core.contracts import (
-    CCoSMessage,
-    CCoSThread,
     DelegationRecord,
     DelegationStatus,
     ProjectRecord,
     ProjectStatus,
     WorkspaceModeName,
+    ZeusMessage,
+    ZeusThread,
     new_id,
     utc_now,
 )
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS projects (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS ccos_threads (
+CREATE TABLE IF NOT EXISTS zeus_threads (
     thread_id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     pinned INTEGER NOT NULL DEFAULT 1,
@@ -71,9 +71,9 @@ CREATE TABLE IF NOT EXISTS ccos_threads (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS ccos_messages (
+CREATE TABLE IF NOT EXISTS zeus_messages (
     message_id TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL REFERENCES ccos_threads(thread_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL REFERENCES zeus_threads(thread_id) ON DELETE CASCADE,
     seq INTEGER NOT NULL,
     generation INTEGER NOT NULL DEFAULT 0,
     role TEXT NOT NULL,
@@ -85,19 +85,19 @@ CREATE TABLE IF NOT EXISTS ccos_messages (
     UNIQUE(thread_id, seq)
 );
 
-CREATE INDEX IF NOT EXISTS idx_ccos_messages_thread
-ON ccos_messages (thread_id, seq);
+CREATE INDEX IF NOT EXISTS idx_zeus_messages_thread
+ON zeus_messages (thread_id, seq);
 
 CREATE TABLE IF NOT EXISTS delegations (
     delegation_id TEXT PRIMARY KEY,
-    ccos_thread_id TEXT NOT NULL REFERENCES ccos_threads(thread_id) ON DELETE CASCADE,
-    ccos_message_id TEXT,
+    zeus_thread_id TEXT NOT NULL REFERENCES zeus_threads(thread_id) ON DELETE CASCADE,
+    zeus_message_id TEXT,
     project_id TEXT REFERENCES projects(project_id) ON DELETE SET NULL,
     kind TEXT NOT NULL,
     objective TEXT NOT NULL,
     constraints_json TEXT NOT NULL DEFAULT '[]',
     depends_on_json TEXT NOT NULL DEFAULT '[]',
-    target_zeus_thread_id TEXT,
+    target_hermes_thread_id TEXT,
     dispatched_run_ids_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'dispatched',
     summary TEXT NOT NULL DEFAULT '',
@@ -106,7 +106,7 @@ CREATE TABLE IF NOT EXISTS delegations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_delegations_thread
-ON delegations (ccos_thread_id, created_at);
+ON delegations (zeus_thread_id, created_at);
 
 CREATE INDEX IF NOT EXISTS idx_delegations_project
 ON delegations (project_id);
@@ -147,7 +147,7 @@ def open_sqlite_readonly(db_path: Path | str, *, timeout: float = 5.0) -> sqlite
 
 
 class GlobalStore:
-    """Durable SQLite registry for global projects, CCoS threads, messages, and delegations."""
+    """Durable SQLite registry for global projects, Zeus threads, messages, and delegations."""
 
     def __init__(self, db_path: Path | str, *, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
@@ -167,26 +167,145 @@ class GlobalStore:
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
+            self._migrate_legacy_tables(conn)
             conn.executescript(_GLOBAL_SCHEMA_SQL)
-            self._migrate_ccos_messages_columns(conn)
+            self._migrate_zeus_messages_columns(conn)
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_ccos_messages_generation "
-                "ON ccos_messages (thread_id, generation, seq)"
+                "CREATE INDEX IF NOT EXISTS idx_zeus_messages_generation "
+                "ON zeus_messages (thread_id, generation, seq)"
             )
         finally:
             conn.close()
 
     @staticmethod
-    def _ccos_messages_has_generation(conn: sqlite3.Connection) -> bool:
-        rows = conn.execute("PRAGMA table_info(ccos_messages)").fetchall()
+    def _normalize_legacy_delegation_dict(raw: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        item = dict(raw)
+        changed = False
+        if "ccos_thread_id" in item and "zeus_thread_id" not in item:
+            item["zeus_thread_id"] = item.pop("ccos_thread_id")
+            changed = True
+        if "ccos_message_id" in item and "zeus_message_id" not in item:
+            item["zeus_message_id"] = item.pop("ccos_message_id")
+            changed = True
+        if "target_zeus_thread_id" in item and "target_hermes_thread_id" not in item:
+            item["target_hermes_thread_id"] = item.pop("target_zeus_thread_id")
+            changed = True
+        if item.get("kind") == "project_zeus":
+            item["kind"] = "project_hermes"
+            changed = True
+        return item, changed
+
+    @classmethod
+    def _migrate_legacy_tables(cls, conn: sqlite3.Connection) -> None:
+        """Idempotently upgrade legacy ccos_* tables/columns and project_zeus rows."""
+        tables = {
+            str(row["name"])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        has_legacy_tables = (
+            ("ccos_threads" in tables and "zeus_threads" not in tables)
+            or ("ccos_messages" in tables and "zeus_messages" not in tables)
+        )
+        delegation_cols: set[str] = set()
+        if "delegations" in tables:
+            delegation_cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(delegations)").fetchall()
+            }
+        has_legacy_delegation_cols = bool(
+            {"ccos_thread_id", "ccos_message_id", "target_zeus_thread_id"} & delegation_cols
+        )
+        has_legacy_kinds = False
+        if "delegations" in tables:
+            row = conn.execute(
+                "SELECT 1 FROM delegations WHERE kind = 'project_zeus' LIMIT 1"
+            ).fetchone()
+            has_legacy_kinds = row is not None
+
+        if not (has_legacy_tables or has_legacy_delegation_cols or has_legacy_kinds):
+            return
+
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            if "ccos_threads" in tables and "zeus_threads" not in tables:
+                conn.execute("DROP INDEX IF EXISTS idx_ccos_messages_thread")
+                conn.execute("DROP INDEX IF EXISTS idx_ccos_messages_generation")
+                conn.execute("DROP INDEX IF EXISTS idx_delegations_thread")
+                conn.execute("ALTER TABLE ccos_threads RENAME TO zeus_threads")
+                tables.add("zeus_threads")
+            if "ccos_messages" in tables and "zeus_messages" not in tables:
+                conn.execute("DROP INDEX IF EXISTS idx_ccos_messages_thread")
+                conn.execute("DROP INDEX IF EXISTS idx_ccos_messages_generation")
+                conn.execute("ALTER TABLE ccos_messages RENAME TO zeus_messages")
+                tables.add("zeus_messages")
+
+            if "delegations" in tables:
+                if "ccos_thread_id" in delegation_cols and "zeus_thread_id" not in delegation_cols:
+                    conn.execute("DROP INDEX IF EXISTS idx_delegations_thread")
+                    conn.execute(
+                        "ALTER TABLE delegations RENAME COLUMN ccos_thread_id TO zeus_thread_id"
+                    )
+                if (
+                    "ccos_message_id" in delegation_cols
+                    and "zeus_message_id" not in delegation_cols
+                ):
+                    conn.execute(
+                        "ALTER TABLE delegations RENAME COLUMN ccos_message_id TO zeus_message_id"
+                    )
+                if (
+                    "target_zeus_thread_id" in delegation_cols
+                    and "target_hermes_thread_id" not in delegation_cols
+                ):
+                    conn.execute(
+                        "ALTER TABLE delegations "
+                        "RENAME COLUMN target_zeus_thread_id TO target_hermes_thread_id"
+                    )
+                conn.execute(
+                    "UPDATE delegations SET kind = 'project_hermes' WHERE kind = 'project_zeus'"
+                )
+
+            if "zeus_messages" in tables:
+                msg_rows = conn.execute(
+                    "SELECT message_id, delegations_json FROM zeus_messages "
+                    "WHERE delegations_json IS NOT NULL AND delegations_json != '[]'"
+                ).fetchall()
+                for msg_row in msg_rows:
+                    raw_items = json.loads(str(msg_row["delegations_json"] or "[]"))
+                    if not isinstance(raw_items, list):
+                        continue
+                    updated_items: list[Any] = []
+                    any_changed = False
+                    for entry in raw_items:
+                        if isinstance(entry, dict):
+                            norm, changed = cls._normalize_legacy_delegation_dict(entry)
+                            updated_items.append(norm)
+                            any_changed = any_changed or changed
+                        else:
+                            updated_items.append(entry)
+                    if any_changed:
+                        conn.execute(
+                            "UPDATE zeus_messages SET delegations_json = ? WHERE message_id = ?",
+                            (json.dumps(updated_items, ensure_ascii=False), msg_row["message_id"]),
+                        )
+
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+
+    @staticmethod
+    def _zeus_messages_has_generation(conn: sqlite3.Connection) -> bool:
+        rows = conn.execute("PRAGMA table_info(zeus_messages)").fetchall()
         return any(str(row["name"]) == "generation" for row in rows)
 
     @classmethod
-    def _migrate_ccos_messages_columns(cls, conn: sqlite3.Connection) -> None:
-        """Idempotently add the generation column to pre-existing ccos_messages tables."""
-        if not cls._ccos_messages_has_generation(conn):
+    def _migrate_zeus_messages_columns(cls, conn: sqlite3.Connection) -> None:
+        """Idempotently add the generation column to pre-existing zeus_messages tables."""
+        if not cls._zeus_messages_has_generation(conn):
             conn.execute(
-                "ALTER TABLE ccos_messages ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+                "ALTER TABLE zeus_messages ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
             )
 
     @contextmanager
@@ -252,8 +371,8 @@ class GlobalStore:
         )
 
     @staticmethod
-    def _ccos_thread_from_row(row: sqlite3.Row, message_count: int) -> CCoSThread:
-        return CCoSThread(
+    def _zeus_thread_from_row(row: sqlite3.Row, message_count: int) -> ZeusThread:
+        return ZeusThread(
             thread_id=str(row["thread_id"]),
             title=str(row["title"]),
             pinned=bool(row["pinned"]),
@@ -263,18 +382,23 @@ class GlobalStore:
             updated_at=datetime.fromisoformat(str(row["updated_at"])),
         )
 
-    @staticmethod
-    def _ccos_message_from_row(row: sqlite3.Row) -> CCoSMessage:
+    @classmethod
+    def _zeus_message_from_row(cls, row: sqlite3.Row) -> ZeusMessage:
         raw_delegations = json.loads(str(row["delegations_json"] or "[]"))
         raw_trace = json.loads(str(row["tool_trace_json"] or "[]"))
         raw_usage = json.loads(str(row["token_usage_json"] or "{}"))
-        return CCoSMessage(
+        delegations: list[DelegationRecord] = []
+        for item in raw_delegations:
+            if isinstance(item, dict):
+                item, _ = cls._normalize_legacy_delegation_dict(item)
+            delegations.append(DelegationRecord.model_validate(item))
+        return ZeusMessage(
             message_id=str(row["message_id"]),
             thread_id=str(row["thread_id"]),
             seq=int(row["seq"]),
             role=row["role"],
             content=str(row["content"]),
-            delegations=[DelegationRecord.model_validate(item) for item in raw_delegations],
+            delegations=delegations,
             tool_trace=list(raw_trace),
             token_usage={str(k): int(v) for k, v in dict(raw_usage).items()},
             created_at=datetime.fromisoformat(str(row["created_at"])),
@@ -284,14 +408,14 @@ class GlobalStore:
     def _delegation_from_row(row: sqlite3.Row) -> DelegationRecord:
         return DelegationRecord(
             delegation_id=str(row["delegation_id"]),
-            ccos_thread_id=str(row["ccos_thread_id"]),
-            ccos_message_id=row["ccos_message_id"],
+            zeus_thread_id=str(row["zeus_thread_id"]),
+            zeus_message_id=row["zeus_message_id"],
             project_id=row["project_id"],
             kind=row["kind"],
             objective=str(row["objective"]),
             constraints=list(json.loads(str(row["constraints_json"] or "[]"))),
             depends_on=list(json.loads(str(row["depends_on_json"] or "[]"))),
-            target_zeus_thread_id=row["target_zeus_thread_id"],
+            target_hermes_thread_id=row["target_hermes_thread_id"],
             dispatched_run_ids=list(json.loads(str(row["dispatched_run_ids_json"] or "[]"))),
             status=row["status"],
             summary=str(row["summary"] or ""),
@@ -491,84 +615,84 @@ class GlobalStore:
             )
             return cursor.rowcount > 0
 
-    # ---- CCoS Threads & Messages ------------------------------------------
+    # ---- Zeus Threads & Messages ------------------------------------------
 
     def _thread_message_count(self, conn: sqlite3.Connection, thread_id: str) -> int:
         row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM ccos_messages WHERE thread_id = ?",
+            "SELECT COUNT(*) AS cnt FROM zeus_messages WHERE thread_id = ?",
             (thread_id,),
         ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
-    def get_or_create_ccos_thread(
+    def get_or_create_zeus_thread(
         self,
         *,
         thread_id: str | None = None,
-        title: str = "CCoS",
+        title: str = "Zeus",
         pinned: bool = True,
-    ) -> CCoSThread:
-        """Fetch an existing CCoS thread or atomically create one."""
+    ) -> ZeusThread:
+        """Fetch an existing Zeus thread or atomically create one."""
         with self._tx() as conn:
             if thread_id is not None:
                 row = conn.execute(
-                    "SELECT * FROM ccos_threads WHERE thread_id = ?",
+                    "SELECT * FROM zeus_threads WHERE thread_id = ?",
                     (thread_id,),
                 ).fetchone()
                 if row is not None:
                     count = self._thread_message_count(conn, thread_id)
-                    return self._ccos_thread_from_row(row, count)
+                    return self._zeus_thread_from_row(row, count)
                 target_id = thread_id
             else:
                 row = conn.execute(
-                    "SELECT * FROM ccos_threads WHERE pinned = 1 "
+                    "SELECT * FROM zeus_threads WHERE pinned = 1 "
                     "ORDER BY created_at ASC, thread_id ASC LIMIT 1"
                 ).fetchone()
                 if row is not None:
                     tid = str(row["thread_id"])
-                    return self._ccos_thread_from_row(row, self._thread_message_count(conn, tid))
-                target_id = new_id("ccos")
+                    return self._zeus_thread_from_row(row, self._thread_message_count(conn, tid))
+                target_id = new_id("zeus")
 
             now = utc_now().isoformat()
             conn.execute(
                 """
-                INSERT INTO ccos_threads (
+                INSERT INTO zeus_threads (
                     thread_id, title, pinned, generation, created_at, updated_at
                 ) VALUES (?, ?, ?, 0, ?, ?)
                 """,
                 (target_id, title, int(pinned), now, now),
             )
             created = conn.execute(
-                "SELECT * FROM ccos_threads WHERE thread_id = ?",
+                "SELECT * FROM zeus_threads WHERE thread_id = ?",
                 (target_id,),
             ).fetchone()
             assert created is not None
-            return self._ccos_thread_from_row(created, 0)
+            return self._zeus_thread_from_row(created, 0)
 
-    def find_ccos_thread(self, thread_id: str) -> CCoSThread | None:
-        """Return a CCoS thread by ID in read-only mode, or None when absent."""
+    def find_zeus_thread(self, thread_id: str) -> ZeusThread | None:
+        """Return a Zeus thread by ID in read-only mode, or None when absent."""
         if not self.db_path.is_file():
             return None
         conn = open_sqlite_readonly(self.db_path)
         try:
             row = conn.execute(
-                "SELECT * FROM ccos_threads WHERE thread_id = ?",
+                "SELECT * FROM zeus_threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             if row is None:
                 return None
-            return self._ccos_thread_from_row(row, self._thread_message_count(conn, thread_id))
+            return self._zeus_thread_from_row(row, self._thread_message_count(conn, thread_id))
         finally:
             conn.close()
 
-    def get_ccos_thread(self, thread_id: str) -> CCoSThread:
-        """Return a CCoS thread by ID or raise GlobalStoreError."""
-        thread = self.find_ccos_thread(thread_id)
+    def get_zeus_thread(self, thread_id: str) -> ZeusThread:
+        """Return a Zeus thread by ID or raise GlobalStoreError."""
+        thread = self.find_zeus_thread(thread_id)
         if thread is None:
-            raise GlobalStoreError(f"CCoS thread {thread_id!r} not found")
+            raise GlobalStoreError(f"Zeus thread {thread_id!r} not found")
         return thread
 
-    def list_ccos_threads(self) -> list[CCoSThread]:
-        """List all CCoS threads with message counts in strict read-only mode."""
+    def list_zeus_threads(self) -> list[ZeusThread]:
+        """List all Zeus threads with message counts in strict read-only mode."""
         if not self.db_path.is_file():
             return []
         conn = open_sqlite_readonly(self.db_path)
@@ -576,44 +700,44 @@ class GlobalStore:
             rows = conn.execute(
                 """
                 SELECT t.*, COALESCE(m.cnt, 0) AS message_count
-                FROM ccos_threads t
+                FROM zeus_threads t
                 LEFT JOIN (
                     SELECT thread_id, COUNT(*) AS cnt
-                    FROM ccos_messages
+                    FROM zeus_messages
                     GROUP BY thread_id
                 ) m ON m.thread_id = t.thread_id
                 ORDER BY t.pinned DESC, t.updated_at DESC, t.thread_id ASC
                 """
             ).fetchall()
             return [
-                self._ccos_thread_from_row(row, int(row["message_count"]))
+                self._zeus_thread_from_row(row, int(row["message_count"]))
                 for row in rows
             ]
         finally:
             conn.close()
 
-    def increment_ccos_generation(self, thread_id: str) -> CCoSThread:
-        """Atomically increment a CCoS thread's generation counter to fence stale turns."""
+    def increment_zeus_generation(self, thread_id: str) -> ZeusThread:
+        """Atomically increment a Zeus thread's generation counter to fence stale turns."""
         now = utc_now().isoformat()
         with self._tx() as conn:
             cursor = conn.execute(
                 """
-                UPDATE ccos_threads
+                UPDATE zeus_threads
                 SET generation = generation + 1, updated_at = ?
                 WHERE thread_id = ?
                 """,
                 (now, thread_id),
             )
             if cursor.rowcount == 0:
-                raise GlobalStoreError(f"CCoS thread {thread_id!r} not found")
+                raise GlobalStoreError(f"Zeus thread {thread_id!r} not found")
             row = conn.execute(
-                "SELECT * FROM ccos_threads WHERE thread_id = ?",
+                "SELECT * FROM zeus_threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             assert row is not None
-            return self._ccos_thread_from_row(row, self._thread_message_count(conn, thread_id))
+            return self._zeus_thread_from_row(row, self._thread_message_count(conn, thread_id))
 
-    def append_ccos_message(
+    def append_zeus_message(
         self,
         *,
         thread_id: str,
@@ -624,9 +748,9 @@ class GlobalStore:
         token_usage: Mapping[str, int] | None = None,
         message_id: str | None = None,
         generation: int | None = None,
-    ) -> CCoSMessage:
-        """Append a sequenced message to a CCoS thread, tagged with its generation."""
-        msg_id = message_id or new_id("cmsg")
+    ) -> ZeusMessage:
+        """Append a sequenced message to a Zeus thread, tagged with its generation."""
+        msg_id = message_id or new_id("zmsg")
         now = utc_now().isoformat()
         delegations_json = json.dumps(
             [item.model_dump(mode="json") for item in delegations],
@@ -639,22 +763,22 @@ class GlobalStore:
         )
         with self._tx() as conn:
             thread_row = conn.execute(
-                "SELECT generation FROM ccos_threads WHERE thread_id = ?",
+                "SELECT generation FROM zeus_threads WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             if thread_row is None:
-                raise GlobalStoreError(f"CCoS thread {thread_id!r} not found")
+                raise GlobalStoreError(f"Zeus thread {thread_id!r} not found")
             effective_generation = (
                 int(thread_row["generation"]) if generation is None else int(generation)
             )
             seq_row = conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM ccos_messages WHERE thread_id = ?",
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM zeus_messages WHERE thread_id = ?",
                 (thread_id,),
             ).fetchone()
             next_seq = int(seq_row["max_seq"]) + 1
             conn.execute(
                 """
-                INSERT INTO ccos_messages (
+                INSERT INTO zeus_messages (
                     message_id, thread_id, seq, generation, role, content,
                     delegations_json, tool_trace_json, token_usage_json, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -673,25 +797,25 @@ class GlobalStore:
                 ),
             )
             conn.execute(
-                "UPDATE ccos_threads SET updated_at = ? WHERE thread_id = ?",
+                "UPDATE zeus_threads SET updated_at = ? WHERE thread_id = ?",
                 (now, thread_id),
             )
             created = conn.execute(
-                "SELECT * FROM ccos_messages WHERE message_id = ?",
+                "SELECT * FROM zeus_messages WHERE message_id = ?",
                 (msg_id,),
             ).fetchone()
             assert created is not None
-            return self._ccos_message_from_row(created)
+            return self._zeus_message_from_row(created)
 
-    def list_ccos_messages(
+    def list_zeus_messages(
         self,
         thread_id: str,
         *,
         after_seq: int = 0,
         generation: int | None = None,
         limit: int | None = None,
-    ) -> list[CCoSMessage]:
-        """List messages in a CCoS thread ordered by sequence number (read-only)."""
+    ) -> list[ZeusMessage]:
+        """List messages in a Zeus thread ordered by sequence number (read-only)."""
         if not self.db_path.is_file():
             return []
         conn = open_sqlite_readonly(self.db_path)
@@ -699,7 +823,7 @@ class GlobalStore:
             clauses = ["thread_id = ?", "seq > ?"]
             params: list[Any] = [thread_id, after_seq]
             if generation is not None:
-                if self._ccos_messages_has_generation(conn):
+                if self._zeus_messages_has_generation(conn):
                     clauses.append("generation = ?")
                     params.append(int(generation))
                 elif int(generation) != 0:
@@ -711,41 +835,41 @@ class GlobalStore:
             where_sql = " AND ".join(clauses)
             rows = conn.execute(
                 f"""
-                SELECT * FROM ccos_messages
+                SELECT * FROM zeus_messages
                 WHERE {where_sql}
                 ORDER BY seq ASC{limit_sql}
                 """,
                 tuple(params),
             ).fetchall()
-            return [self._ccos_message_from_row(row) for row in rows]
+            return [self._zeus_message_from_row(row) for row in rows]
         finally:
             conn.close()
 
     # ---- Delegations ------------------------------------------------------
 
     def create_delegation(self, delegation: DelegationRecord) -> DelegationRecord:
-        """Persist a new CCoS delegation record."""
+        """Persist a new Zeus delegation record."""
         try:
             with self._tx() as conn:
                 conn.execute(
                     """
                     INSERT INTO delegations (
-                        delegation_id, ccos_thread_id, ccos_message_id, project_id,
+                        delegation_id, zeus_thread_id, zeus_message_id, project_id,
                         kind, objective, constraints_json, depends_on_json,
-                        target_zeus_thread_id, dispatched_run_ids_json,
+                        target_hermes_thread_id, dispatched_run_ids_json,
                         status, summary, created_at, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         delegation.delegation_id,
-                        delegation.ccos_thread_id,
-                        delegation.ccos_message_id,
+                        delegation.zeus_thread_id,
+                        delegation.zeus_message_id,
                         delegation.project_id,
                         delegation.kind,
                         delegation.objective,
                         json.dumps(delegation.constraints, ensure_ascii=False),
                         json.dumps(delegation.depends_on, ensure_ascii=False),
-                        delegation.target_zeus_thread_id,
+                        delegation.target_hermes_thread_id,
                         json.dumps(delegation.dispatched_run_ids, ensure_ascii=False),
                         delegation.status,
                         delegation.summary,
@@ -785,7 +909,7 @@ class GlobalStore:
     def list_delegations(
         self,
         *,
-        ccos_thread_id: str | None = None,
+        zeus_thread_id: str | None = None,
         project_id: str | None = None,
         status: DelegationStatus | None = None,
     ) -> list[DelegationRecord]:
@@ -794,9 +918,9 @@ class GlobalStore:
             return []
         clauses: list[str] = []
         params: list[Any] = []
-        if ccos_thread_id is not None:
-            clauses.append("ccos_thread_id = ?")
-            params.append(ccos_thread_id)
+        if zeus_thread_id is not None:
+            clauses.append("zeus_thread_id = ?")
+            params.append(zeus_thread_id)
         if project_id is not None:
             clauses.append("project_id = ?")
             params.append(project_id)
@@ -819,7 +943,7 @@ class GlobalStore:
         delegation_id: str,
         *,
         status: DelegationStatus | None = None,
-        target_zeus_thread_id: str | None = None,
+        target_hermes_thread_id: str | None = None,
         dispatched_run_ids: Sequence[str] | None = None,
         summary: str | None = None,
     ) -> DelegationRecord:
@@ -833,10 +957,10 @@ class GlobalStore:
             if existing is None:
                 raise GlobalStoreError(f"Delegation {delegation_id!r} not found")
             new_status = status if status is not None else str(existing["status"])
-            new_zeus = (
-                target_zeus_thread_id
-                if target_zeus_thread_id is not None
-                else existing["target_zeus_thread_id"]
+            new_hermes = (
+                target_hermes_thread_id
+                if target_hermes_thread_id is not None
+                else existing["target_hermes_thread_id"]
             )
             new_runs_json = (
                 json.dumps(list(dispatched_run_ids), ensure_ascii=False)
@@ -847,11 +971,11 @@ class GlobalStore:
             conn.execute(
                 """
                 UPDATE delegations
-                SET status = ?, target_zeus_thread_id = ?, dispatched_run_ids_json = ?,
+                SET status = ?, target_hermes_thread_id = ?, dispatched_run_ids_json = ?,
                     summary = ?, updated_at = ?
                 WHERE delegation_id = ?
                 """,
-                (new_status, new_zeus, new_runs_json, new_summary, now, delegation_id),
+                (new_status, new_hermes, new_runs_json, new_summary, now, delegation_id),
             )
             updated = conn.execute(
                 "SELECT * FROM delegations WHERE delegation_id = ?",

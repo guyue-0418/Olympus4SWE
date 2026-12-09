@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -131,7 +133,7 @@ def test_find_active_project_state_dir_readonly_has_no_side_effects(tmp_path: Pa
     assert GlobalStore.find_active_project_state_dir_readonly(missing_db, repo) is None
 
 
-def test_ccos_threads_messages_generation_and_delegations(tmp_path: Path) -> None:
+def test_zeus_threads_messages_generation_and_delegations(tmp_path: Path) -> None:
     store = GlobalStore(tmp_path / "global.db")
     project = store.create_project(
         ProjectRecord(
@@ -143,30 +145,32 @@ def test_ccos_threads_messages_generation_and_delegations(tmp_path: Path) -> Non
         )
     )
 
-    thread = store.get_or_create_ccos_thread()
-    same_thread = store.get_or_create_ccos_thread()
+    thread = store.get_or_create_zeus_thread()
+    same_thread = store.get_or_create_zeus_thread()
     assert thread.thread_id == same_thread.thread_id
+    assert thread.thread_id.startswith("zeus-")
+    assert thread.title == "Zeus"
     assert thread.generation == 0
     assert thread.message_count == 0
 
     delegation = DelegationRecord(
-        ccos_thread_id=thread.thread_id,
+        zeus_thread_id=thread.thread_id,
         project_id=project.project_id,
         objective="Implement feature X",
         constraints=["Keep core pure"],
         depends_on=[],
     )
-    msg1 = store.append_ccos_message(
+    msg1 = store.append_zeus_message(
         thread_id=thread.thread_id,
         role="user",
         content="Ship feature X in beta",
     )
-    msg2 = store.append_ccos_message(
+    msg2 = store.append_zeus_message(
         thread_id=thread.thread_id,
         role="assistant",
-        content="Delegated to Beta Zeus",
+        content="Delegated to Beta Hermes",
         delegations=[delegation],
-        tool_trace=[{"tool": "delegate_project", "ok": True}],
+        tool_trace=[{"tool": "delegate_to_project", "ok": True}],
         token_usage={"input_tokens": 120, "output_tokens": 45},
     )
     assert msg1.seq == 1
@@ -174,28 +178,28 @@ def test_ccos_threads_messages_generation_and_delegations(tmp_path: Path) -> Non
     assert msg2.delegations[0].delegation_id == delegation.delegation_id
     assert msg2.token_usage == {"input_tokens": 120, "output_tokens": 45}
 
-    fetched_messages = store.list_ccos_messages(thread.thread_id)
+    fetched_messages = store.list_zeus_messages(thread.thread_id)
     assert [m.seq for m in fetched_messages] == [1, 2]
-    assert [m.seq for m in store.list_ccos_messages(thread.thread_id, after_seq=1)] == [2]
+    assert [m.seq for m in store.list_zeus_messages(thread.thread_id, after_seq=1)] == [2]
 
-    updated_thread = store.increment_ccos_generation(thread.thread_id)
+    updated_thread = store.increment_zeus_generation(thread.thread_id)
     assert updated_thread.generation == 1
     assert updated_thread.message_count == 2
-    assert store.list_ccos_threads()[0].message_count == 2
+    assert store.list_zeus_threads()[0].message_count == 2
 
     saved_del = store.create_delegation(
-        delegation.model_copy(update={"ccos_message_id": msg2.message_id})
+        delegation.model_copy(update={"zeus_message_id": msg2.message_id})
     )
     assert store.get_delegation(saved_del.delegation_id).objective == "Implement feature X"
     updated_del = store.update_delegation(
         saved_del.delegation_id,
         status="running",
-        target_zeus_thread_id="zeus_123",
+        target_hermes_thread_id="hermes_123",
         dispatched_run_ids=["run_1", "run_2"],
         summary="In progress",
     )
     assert updated_del.status == "running"
-    assert updated_del.target_zeus_thread_id == "zeus_123"
+    assert updated_del.target_hermes_thread_id == "hermes_123"
     assert updated_del.dispatched_run_ids == ["run_1", "run_2"]
     assert len(store.list_delegations(project_id=project.project_id, status="running")) == 1
 
@@ -204,4 +208,169 @@ def test_ccos_threads_messages_generation_and_delegations(tmp_path: Path) -> Non
     assert store.get_delegation(saved_del.delegation_id).project_id is None
 
     with pytest.raises(GlobalStoreError):
-        store.get_ccos_thread("ccos_missing")
+        store.get_zeus_thread("zeus_missing")
+
+
+def test_global_store_idempotent_legacy_ccos_migration(tmp_path: Path) -> None:
+    """Pre-existing global.db files using legacy ccos_* tables/columns upgrade without data loss."""
+    db_path = tmp_path / "global.db"
+    now = "2026-12-01T00:00:00+00:00"
+    legacy_delegation_json = json.dumps(
+        [
+            {
+                "delegation_id": "del_legacy1",
+                "ccos_thread_id": "ccos_legacy1",
+                "ccos_message_id": "cmsg_legacy1",
+                "project_id": "proj_legacy1",
+                "kind": "project_zeus",
+                "objective": "Fix legacy bug",
+                "constraints": ["no regressions"],
+                "depends_on": [],
+                "target_zeus_thread_id": "zeus_proj1",
+                "dispatched_run_ids": ["run_legacy1"],
+                "status": "running",
+                "summary": "In flight",
+                "created_at": now,
+                "updated_at": now,
+            }
+        ]
+    )
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE projects (
+                project_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                state_dir TEXT NOT NULL UNIQUE,
+                context_path TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                is_git_repo INTEGER NOT NULL DEFAULT 0,
+                default_branch TEXT,
+                default_workspace_mode TEXT NOT NULL DEFAULT 'brownfield',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE ccos_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 1,
+                generation INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE ccos_messages (
+                message_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES ccos_threads(thread_id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                delegations_json TEXT NOT NULL DEFAULT '[]',
+                tool_trace_json TEXT NOT NULL DEFAULT '[]',
+                token_usage_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                UNIQUE(thread_id, seq)
+            );
+            CREATE INDEX idx_ccos_messages_thread ON ccos_messages (thread_id, seq);
+            CREATE TABLE delegations (
+                delegation_id TEXT PRIMARY KEY,
+                ccos_thread_id TEXT NOT NULL REFERENCES ccos_threads(thread_id) ON DELETE CASCADE,
+                ccos_message_id TEXT,
+                project_id TEXT REFERENCES projects(project_id) ON DELETE SET NULL,
+                kind TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                constraints_json TEXT NOT NULL DEFAULT '[]',
+                depends_on_json TEXT NOT NULL DEFAULT '[]',
+                target_zeus_thread_id TEXT,
+                dispatched_run_ids_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'dispatched',
+                summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX idx_delegations_thread ON delegations (ccos_thread_id, created_at);
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO projects VALUES (
+                'proj_legacy1', 'alpha', 'Alpha', ?, ?, ?, 'active', 1, 'main', 'brownfield', ?, ?
+            )
+            """,
+            (
+                str((tmp_path / "alpha").resolve()),
+                str((tmp_path / "state" / "alpha").resolve()),
+                str((tmp_path / "context" / "alpha.md").resolve()),
+                now,
+                now,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO ccos_threads VALUES ('ccos_legacy1', 'CCoS', 1, 0, ?, ?)",
+            (now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO ccos_messages (
+                message_id, thread_id, seq, role, content, delegations_json,
+                tool_trace_json, token_usage_json, created_at
+            ) VALUES ('cmsg_legacy1', 'ccos_legacy1', 1, 'assistant', 'Delegated', ?, '[]', '{}', ?)
+            """,
+            (legacy_delegation_json, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO delegations VALUES (
+                'del_legacy1', 'ccos_legacy1', 'cmsg_legacy1', 'proj_legacy1', 'project_zeus',
+                'Fix legacy bug', '["no regressions"]', '[]', 'zeus_proj1', '["run_legacy1"]',
+                'running', 'In flight', ?, ?
+            )
+            """,
+            (now, now),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # First open upgrades schema + rows cleanly; second open is a no-op (idempotent).
+    store = GlobalStore(db_path)
+    store_again = GlobalStore(db_path)
+
+    threads = store_again.list_zeus_threads()
+    assert len(threads) == 1
+    assert threads[0].thread_id == "ccos_legacy1"
+    assert threads[0].message_count == 1
+
+    messages = store_again.list_zeus_messages("ccos_legacy1", generation=0)
+    assert len(messages) == 1
+    assert messages[0].delegations[0].zeus_thread_id == "ccos_legacy1"
+    assert messages[0].delegations[0].target_hermes_thread_id == "zeus_proj1"
+    assert messages[0].delegations[0].kind == "project_hermes"
+
+    delegations = store_again.list_delegations(zeus_thread_id="ccos_legacy1")
+    assert len(delegations) == 1
+    assert delegations[0].kind == "project_hermes"
+    assert delegations[0].zeus_message_id == "cmsg_legacy1"
+    assert delegations[0].target_hermes_thread_id == "zeus_proj1"
+
+    # Verify foreign keys remain intact and legacy tables are gone.
+    check_conn = sqlite3.connect(db_path)
+    try:
+        tables = {
+            row[0]
+            for row in check_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "zeus_threads" in tables
+        assert "zeus_messages" in tables
+        assert "ccos_threads" not in tables
+        assert "ccos_messages" not in tables
+        assert check_conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        check_conn.close()
+    assert store.db_path == store_again.db_path

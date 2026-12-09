@@ -25,7 +25,8 @@ Olympus4SWE 不依赖重型黑盒编排框架，而是从第一性原理出发�
 
 ```mermaid
 flowchart LR
-    Zeus["Zeus（人类决策者）"] -->|Oracle：Scope x Task Type| Prometheus["Prometheus · Align\n（意图对齐 · GoalSpec）"]
+    Zeus["Zeus · 全局幕僚长\n（跨项目总控与审批权威）"] -->|按项目委派| Hermes["Hermes · 项目幕僚长\n（单仓只读路由）"]
+    Hermes -->|Oracle：Scope x Task Type| Prometheus["Prometheus · Align\n（意图对齐 · GoalSpec）"]
     Prometheus -->|Gate 1 · SHA-256 冻结| Athena["Athena · Design & Plan\n（白盒设计 · DesignSpec + TaskPlan DAG）"]
     Athena -->|Gate 2 · 不相交 write_scope| Hephaestus["Hephaestus · Build\n（Worktree 沙盒 + AgentDriver）"]
     Hephaestus -->|后置 Diff Gate 拦截| Momus["Momus · Review\n（冷启动 Diff 审查）"]
@@ -35,14 +36,15 @@ flowchart LR
 
 | 角色 | 职责定位 |
 | :--- | :--- |
-| **Zeus** *(人类操作者)* | 在目标 Workspace 下发 **Oracle**（`brownfield` / `greenfield` / `spec_only` × `feature` / `fix` / `refactor` / `blueprint`），回答澄清问题，并在哈希绑定闸门拍板审批。 |
+| **Zeus** *(全局幕僚长与审批权威)* | 唯一顶层跨项目幕僚长（`olympus zeus`），统筹注册项目、全局偏好/交接上下文与跨项目委派，并在哈希绑定闸门拍板审批。 |
+| **Hermes** *(项目幕僚长)* | 单项目严格只读入口与路由代理（`olympus hermes`），探查工作区上下文、界定 **Oracle**（`brownfield` / `greenfield` / `spec_only` × `feature` / `fix` / `refactor` / `blueprint`）、派发匹配的 Pantheon 工作流并追踪运行回执。 |
 | **Prometheus** *(Align)* | Stage 1 意图对齐：只读探测仓库事实、收敛阻塞歧义，并冻结人类确认的 `GoalSpec`。 |
 | **Athena** *(Design & Plan)* | Stage 2a 架构与拆包：编写白盒 `DesignSpec`（模块边界、数据模型、接口契约）并将其分解为经依赖校验的 `TaskPlan` DAG。 |
 | **Hephaestus** *(Build)* | Stage 2 编码执行：在隔离沙盒内通过配置的 `AgentDriver`（`auto` / `pi` / `native`）实现单个 `TaskNode`。 |
 | **Momus** *(Review & Audit)* | 冷启动代码审查：独立审阅执行 Diff，区分 `Important` 与 `Nit` 缺陷并约束有界返工收敛。 |
 | **Argus** *(Verify)* | 冷启动只读独立验收（符合条件的远程 Provider 且安装 `pi` 时默认 `pi`）：对照上游冻结契约审计沙盒 Diff、执行多任务 Post-DAG 统一复核并审阅编排器产出的交付与实机 E2E 证据（`verify_product`），出具可审计的通过/拒绝结论。 |
 
-**Web 工作台**基于同一份 SQLite 事件流提供两层协同视图：
+**Ariadne Web 工作台**基于同一份 SQLite 事件流提供两层协同视图：
 - **L1 · Oracle Board**：支持多 Workspace 切换、按球权归属分列（`Awaiting Your Ruling` · `In Flight · Pantheon Active` · `Delivered & Verified`）、侧抽屉 **Quick Ruling Drawer** 原地澄清/审批/修订，以及底部常驻五神席位栏 **Pantheon Dock**。
 - **L2 · Ariadne Cockpit**：按需打开的 Oracle 深潜标签页，提供双图联动实时拓扑（Workflow Graph + Task DAG，基于 React Flow + ELK）、带显式修订入口的哈希绑定契约审阅、Product E2E 实机截图与 Post-DAG 轮次时间线、任务矩阵、事件瀑布流与可拖拽检查器。
 

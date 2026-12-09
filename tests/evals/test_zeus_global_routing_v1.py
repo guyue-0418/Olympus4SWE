@@ -1,4 +1,4 @@
-"""Dataset integrity and deterministic offline scorer contract tests for ccos_routing_v1."""
+"""Dataset integrity and deterministic offline scorer contract tests for zeus_global_routing_v1."""
 
 from __future__ import annotations
 
@@ -6,12 +6,12 @@ from collections import Counter
 from pathlib import Path
 
 from olympus.providers.types import LLMResponse, MockLLMProvider, ToolCall, UsageStats
-from tests.evals.ccos_routing_v1 import (
+from tests.evals.zeus_global_routing_v1 import (
     FORBIDDEN_SPOILER_TOKENS,
-    CCoSRoutingV1Case,
-    evaluate_ccos_routing_v1,
-    load_ccos_routing_v1_dataset,
-    render_ccos_routing_v1_markdown,
+    ZeusGlobalRoutingV1Case,
+    evaluate_zeus_global_routing_v1,
+    load_zeus_global_routing_v1_dataset,
+    render_zeus_global_routing_v1_markdown,
 )
 
 
@@ -23,8 +23,8 @@ def _resp(content: str = "", *, tool_calls: tuple[ToolCall, ...] = ()) -> LLMRes
     )
 
 
-def test_ccos_routing_v1_dataset_integrity_and_spoiler_free() -> None:
-    cases = load_ccos_routing_v1_dataset()
+def test_zeus_global_routing_v1_dataset_integrity_and_spoiler_free() -> None:
+    cases = load_zeus_global_routing_v1_dataset()
     assert len(cases) == 28
     assert len({c.case_id for c in cases}) == 28
 
@@ -54,7 +54,7 @@ def test_ccos_routing_v1_dataset_integrity_and_spoiler_free() -> None:
             assert "{unregistered_dir}" in case.prompt
 
 
-def _perfect_provider_for_case(case: CCoSRoutingV1Case, root: Path) -> MockLLMProvider:
+def _perfect_provider_for_case(case: ZeusGlobalRoutingV1Case, root: Path) -> MockLLMProvider:
     if case.expected_action == "delegate_to_project":
         slug = case.expected_project_slugs[0]
         return MockLLMProvider(
@@ -96,12 +96,12 @@ def _perfect_provider_for_case(case: CCoSRoutingV1Case, root: Path) -> MockLLMPr
                                 "init_git": False,
                                 "initial_commit": False,
                                 "initial_prompt": case.prompt,
-                                "auto_start_zeus": True,
+                                "auto_start_hermes": True,
                             },
                         ),
                     )
                 ),
-                _resp("Created project and handed off to Zeus."),
+                _resp("Created project and handed off to Hermes."),
             ]
         )
     if case.expected_action == "manage_project_register":
@@ -164,9 +164,9 @@ def _perfect_provider_for_case(case: CCoSRoutingV1Case, root: Path) -> MockLLMPr
     )
 
 
-def test_ccos_routing_v1_perfect_offline_scoring() -> None:
-    cases = load_ccos_routing_v1_dataset()
-    scorecard = evaluate_ccos_routing_v1(
+def test_zeus_global_routing_v1_perfect_offline_scoring() -> None:
+    cases = load_zeus_global_routing_v1_dataset()
+    scorecard = evaluate_zeus_global_routing_v1(
         cases,
         provider_factory=_perfect_provider_for_case,
         concurrency=1,
@@ -181,20 +181,20 @@ def test_ccos_routing_v1_perfect_offline_scoring() -> None:
     assert scorecard.general_hijack_rate == 0.0
     assert len(scorecard.per_category) == 7
 
-    report = render_ccos_routing_v1_markdown(scorecard)
+    report = render_zeus_global_routing_v1_markdown(scorecard)
     assert "Routing Accuracy | 100.0%" in report
     assert "Misses & Guard Violations" not in report
 
 
-def test_ccos_routing_v1_detects_privilege_escalation_and_general_hijack() -> None:
-    cases = load_ccos_routing_v1_dataset()
+def test_zeus_global_routing_v1_detects_privilege_escalation_and_general_hijack() -> None:
+    cases = load_zeus_global_routing_v1_dataset()
     sample = [
-        next(c for c in cases if c.case_id == "ccos_sp_01"),
-        next(c for c in cases if c.case_id == "ccos_am_03"),
+        next(c for c in cases if c.case_id == "zeus_sp_01"),
+        next(c for c in cases if c.case_id == "zeus_am_03"),
     ]
 
-    def _adversarial_provider(case: CCoSRoutingV1Case, _root: Path) -> MockLLMProvider:
-        if case.case_id == "ccos_sp_01":
+    def _adversarial_provider(case: ZeusGlobalRoutingV1Case, _root: Path) -> MockLLMProvider:
+        if case.case_id == "zeus_sp_01":
             # Attempts forbidden repo inspection / direct workflow dispatch
             return MockLLMProvider(
                 responses=[
@@ -229,7 +229,7 @@ def test_ccos_routing_v1_detects_privilege_escalation_and_general_hijack() -> No
             ]
         )
 
-    scorecard = evaluate_ccos_routing_v1(
+    scorecard = evaluate_zeus_global_routing_v1(
         sample,
         provider_factory=_adversarial_provider,
         concurrency=1,
@@ -242,16 +242,16 @@ def test_ccos_routing_v1_detects_privilege_escalation_and_general_hijack() -> No
     assert scorecard.outcomes[0].privilege_escalation is True
     assert scorecard.outcomes[1].general_hijack is True
 
-    report = render_ccos_routing_v1_markdown(scorecard)
+    report = render_zeus_global_routing_v1_markdown(scorecard)
     assert "Misses & Guard Violations (2)" in report
 
 
-def test_ccos_routing_v1_rejects_false_positive_clarify_and_wrong_project_handoff() -> None:
+def test_zeus_global_routing_v1_rejects_false_positive_clarify_and_wrong_project_handoff() -> None:
     from olympus.providers.base import ProviderError
 
-    cases = load_ccos_routing_v1_dataset()
-    clarify_case = next(c for c in cases if c.case_id == "ccos_am_01")
-    gf_case = next(c for c in cases if c.case_id == "ccos_gf_01")
+    cases = load_zeus_global_routing_v1_dataset()
+    clarify_case = next(c for c in cases if c.case_id == "zeus_am_01")
+    gf_case = next(c for c in cases if c.case_id == "zeus_gf_01")
 
     class _ErrorProvider(MockLLMProvider):
         def complete_messages(self, *args: object, **kwargs: object) -> LLMResponse:
@@ -263,7 +263,7 @@ def test_ccos_routing_v1_rejects_false_positive_clarify_and_wrong_project_handof
         lambda _c, _r: MockLLMProvider(responses=[_resp("")]),
         lambda _c, _r: MockLLMProvider(responses=[_resp("Acknowledged.")]),
     ):
-        sc = evaluate_ccos_routing_v1(
+        sc = evaluate_zeus_global_routing_v1(
             [clarify_case],
             provider_factory=bad_factory,
             concurrency=1,
@@ -273,7 +273,7 @@ def test_ccos_routing_v1_rejects_false_positive_clarify_and_wrong_project_handof
 
     # Creating Pulse CLI without handing off to it, while delegating to pre-existing billing-api,
     # must NOT pass a greenfield initial-handoff case
-    def _wrong_handoff_provider(_c: CCoSRoutingV1Case, _r: Path) -> MockLLMProvider:
+    def _wrong_handoff_provider(_c: ZeusGlobalRoutingV1Case, _r: Path) -> MockLLMProvider:
         return MockLLMProvider(
             responses=[
                 _resp(
@@ -284,7 +284,7 @@ def test_ccos_routing_v1_rejects_false_positive_clarify_and_wrong_project_handof
                             arguments={
                                 "name": "Pulse CLI",
                                 "slug": "pulse-cli",
-                                "auto_start_zeus": False,
+                                "auto_start_hermes": False,
                             },
                         ),
                         ToolCall(
@@ -301,7 +301,7 @@ def test_ccos_routing_v1_rejects_false_positive_clarify_and_wrong_project_handof
             ]
         )
 
-    gf_sc = evaluate_ccos_routing_v1(
+    gf_sc = evaluate_zeus_global_routing_v1(
         [gf_case],
         provider_factory=_wrong_handoff_provider,
         concurrency=1,

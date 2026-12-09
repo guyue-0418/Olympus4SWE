@@ -1,4 +1,4 @@
-"""Behavior-driven unit tests for Global CCoSService, all 8 tools, anti-hijack, and handoff."""
+"""Behavior-driven unit tests for Global ZeusService, all 8 tools, anti-hijack, and handoff."""
 
 from __future__ import annotations
 
@@ -11,15 +11,15 @@ from olympus.core.contracts import ProjectRecord, RunMode, RunStatus
 from olympus.core.global_store import GlobalStore
 from olympus.core.store import RunStore
 from olympus.providers.types import LLMResponse, MockLLMProvider, ToolCall, UsageStats
-from olympus.session.ccos import (
-    CCOS_TOOL_NAMES,
-    CCoSConfig,
-    CCoSProjectDelegationResult,
-    CCoSScratchResult,
-    CCoSService,
+from olympus.session.hermes import resolve_hermes_context_snippets
+from olympus.session.zeus import (
+    ZEUS_TOOL_NAMES,
+    ZeusConfig,
+    ZeusProjectDelegationResult,
+    ZeusScratchResult,
+    ZeusService,
     aggregate_delegation_status,
 )
-from olympus.session.zeus import resolve_zeus_context_snippets
 
 
 def _resp(
@@ -44,7 +44,7 @@ def _setup_service(
     scratch_calls: list[tuple[str, str, Path, Path]] | None = None,
     bridge_result_factory: Any | None = None,
     scratch_result_factory: Any | None = None,
-) -> tuple[CCoSService, Path, Path, MockLLMProvider]:
+) -> tuple[ZeusService, Path, Path, MockLLMProvider]:
     home = tmp_path / "olympus_home"
     projects_root = tmp_path / "workspace_root"
     projects_root.mkdir(parents=True, exist_ok=True)
@@ -55,13 +55,13 @@ def _setup_service(
         objective: str,
         constraints: list[str],
         mode: str,
-    ) -> CCoSProjectDelegationResult:
+    ) -> ZeusProjectDelegationResult:
         if bridge_calls is not None:
             bridge_calls.append((project.slug, objective, list(constraints), mode))
         if bridge_result_factory is not None:
             return bridge_result_factory(project, objective, constraints, mode)
-        return CCoSProjectDelegationResult(
-            zeus_thread_id=f"zeus_{project.slug}_1",
+        return ZeusProjectDelegationResult(
+            hermes_thread_id=f"hermes_{project.slug}_1",
             dispatched_run_ids=[f"run_{project.slug}_1"],
             status="dispatched",
             summary=f"Dispatched to {project.slug}",
@@ -73,14 +73,14 @@ def _setup_service(
         prompt: str,
         workspace_dir: Path,
         state_dir: Path,
-    ) -> CCoSScratchResult:
+    ) -> ZeusScratchResult:
         workspace_dir.mkdir(parents=True, exist_ok=True)
         state_dir.mkdir(parents=True, exist_ok=True)
         if scratch_calls is not None:
             scratch_calls.append((delegation_id, prompt, workspace_dir, state_dir))
         if scratch_result_factory is not None:
             return scratch_result_factory(delegation_id, prompt, workspace_dir, state_dir)
-        return CCoSScratchResult(
+        return ZeusScratchResult(
             run_id=f"run_scratch_{delegation_id[-4:]}",
             workspace_dir=str(workspace_dir),
             state_dir=str(state_dir),
@@ -88,9 +88,9 @@ def _setup_service(
             summary="Dispatched scratch chore",
         )
 
-    service = CCoSService(
+    service = ZeusService(
         provider=provider,
-        config=CCoSConfig(
+        config=ZeusConfig(
             olympus_home=home,
             allowed_roots=(projects_root,),
             record_only=True,
@@ -101,7 +101,7 @@ def _setup_service(
     return service, home, projects_root, provider
 
 
-def test_ccos_exposes_exact_8_tools_and_covers_project_lifecycle(tmp_path: Path) -> None:
+def test_zeus_exposes_exact_8_tools_and_covers_project_lifecycle(tmp_path: Path) -> None:
     existing_repo = tmp_path / "legacy-billing"
     existing_repo.mkdir()
     (existing_repo / "README.md").write_text("# Legacy Billing\n", encoding="utf-8")
@@ -173,7 +173,7 @@ def test_ccos_exposes_exact_8_tools_and_covers_project_lifecycle(tmp_path: Path)
 
     # Verify exact 8 tool specs sent to provider
     _, sent_tools = provider.recorded_requests[0]
-    assert {t.name for t in sent_tools} == CCOS_TOOL_NAMES
+    assert {t.name for t in sent_tools} == ZEUS_TOOL_NAMES
 
     status_digest = service.provisioner.get_project_status("billing")
     assert "Python + FastAPI" in status_digest.summary_markdown
@@ -185,7 +185,7 @@ def test_ccos_exposes_exact_8_tools_and_covers_project_lifecycle(tmp_path: Path)
     assert bridge_calls == []
 
 
-def test_create_project_with_initial_prompt_hands_off_to_greenfield_zeus(tmp_path: Path) -> None:
+def test_create_project_with_initial_prompt_hands_off_to_greenfield_hermes(tmp_path: Path) -> None:
     bridge_calls: list[tuple[str, str, list[str], str]] = []
     target_parent = tmp_path / "workspace_root"
     service, _home, projects_root, _provider = _setup_service(
@@ -202,12 +202,12 @@ def test_create_project_with_initial_prompt_hands_off_to_greenfield_zeus(tmp_pat
                             "parent_dir": str(target_parent),
                             "description": "Habit tracking CLI",
                             "initial_prompt": "Bootstrap a Python Typer CLI with SQLite storage",
-                            "auto_start_zeus": True,
+                            "auto_start_hermes": True,
                         },
                     ),
                 )
             ),
-            _resp("Created pulse-tracker and handed off initial bootstrap to its Zeus."),
+            _resp("Created pulse-tracker and handed off initial bootstrap to its Hermes."),
         ],
         bridge_calls=bridge_calls,
     )
@@ -215,8 +215,8 @@ def test_create_project_with_initial_prompt_hands_off_to_greenfield_zeus(tmp_pat
     turn = service.send_message("Create a new Pulse Tracker project and bootstrap the CLI.")
     assert len(turn.delegations) == 1
     delegation = turn.delegations[0]
-    assert delegation.kind == "project_zeus"
-    assert delegation.target_zeus_thread_id == "zeus_pulse-tracker_1"
+    assert delegation.kind == "project_hermes"
+    assert delegation.target_hermes_thread_id == "hermes_pulse-tracker_1"
     assert delegation.dispatched_run_ids == ["run_pulse-tracker_1"]
     assert bridge_calls == [
         (
@@ -325,8 +325,8 @@ def test_get_delegation_receipt_reads_live_statuses_readonly_and_surfaces_corrup
         Path(f"{Path(proj.state_dir) / 'olympus.db'}{suffix}").unlink(missing_ok=True)
 
     # Delegate via tool returning those two real run_ids
-    service.project_bridge = lambda p, obj, c, m: CCoSProjectDelegationResult(
-        zeus_thread_id="zeus_ledger_1",
+    service.project_bridge = lambda p, obj, c, m: ZeusProjectDelegationResult(
+        hermes_thread_id="hermes_ledger_1",
         dispatched_run_ids=[run_a, run_b],
         status="dispatched",
         summary="Two runs queued",
@@ -412,7 +412,7 @@ def test_get_delegation_receipt_reads_live_statuses_readonly_and_surfaces_corrup
     assert aggregate_delegation_status(["completed", "cancelled"]) == "completed"
 
 
-def test_update_global_context_persists_profile_prev_and_flows_to_zeus(tmp_path: Path) -> None:
+def test_update_global_context_persists_profile_prev_and_flows_to_hermes(tmp_path: Path) -> None:
     service, home, projects_root, _provider = _setup_service(
         tmp_path,
         responses=[
@@ -459,7 +459,7 @@ def test_update_global_context_persists_profile_prev_and_flows_to_zeus(tmp_path:
     assert prev_path.is_file()
     assert "Always run pytest" in prev_path.read_text(encoding="utf-8")
 
-    global_ctx, project_ctx = resolve_zeus_context_snippets(
+    global_ctx, project_ctx = resolve_hermes_context_snippets(
         proj.root_path, olympus_home=home
     )
     assert "Always run pytest before finishing." in global_ctx
@@ -579,9 +579,9 @@ def test_handoff_writes_prev_increments_generation_and_preserves_full_history(
     )
 
     # Full SQLite history is preserved across generations
-    all_msgs = service.store.list_ccos_messages(turn0.thread.thread_id)
-    gen0_msgs = service.store.list_ccos_messages(turn0.thread.thread_id, generation=0)
-    gen1_msgs = service.store.list_ccos_messages(turn0.thread.thread_id, generation=1)
+    all_msgs = service.store.list_zeus_messages(turn0.thread.thread_id)
+    gen0_msgs = service.store.list_zeus_messages(turn0.thread.thread_id, generation=0)
+    gen1_msgs = service.store.list_zeus_messages(turn0.thread.thread_id, generation=1)
     assert len(all_msgs) == 4
     assert len(gen0_msgs) == 2
     assert len(gen1_msgs) == 2
@@ -629,22 +629,22 @@ def test_global_store_migrates_legacy_ccos_messages_and_supports_readonly_querie
 
     # Opening GlobalStore runs idempotent migration
     store = GlobalStore(db_path)
-    assert len(store.list_ccos_messages("ccos_legacy", generation=0)) == 1
-    assert store.list_ccos_messages("ccos_legacy", generation=1) == []
+    assert len(store.list_zeus_messages("ccos_legacy", generation=0)) == 1
+    assert store.list_zeus_messages("ccos_legacy", generation=1) == []
 
     # Missing DB in read-only mode returns empty cleanly without creating any file
     missing_db = tmp_path / "absent" / "global.db"
     ro_missing = GlobalStore(missing_db, read_only=True)
-    assert ro_missing.list_ccos_threads() == []
-    assert ro_missing.list_ccos_messages("ccos_any") == []
+    assert ro_missing.list_zeus_threads() == []
+    assert ro_missing.list_zeus_messages("zeus_any") == []
     assert ro_missing.list_delegations() == []
-    assert ro_missing.find_ccos_thread("ccos_any") is None
+    assert ro_missing.find_zeus_thread("zeus_any") is None
     assert ro_missing.find_delegation("del_any") is None
     assert not missing_db.exists()
     assert not missing_db.parent.exists()
 
-    # Verify JSON serializability of CCoSTurnResult
-    parsed = json.loads(store.get_ccos_thread("ccos_legacy").model_dump_json())
+    # Verify JSON serializability of ZeusThread
+    parsed = json.loads(store.get_zeus_thread("ccos_legacy").model_dump_json())
     assert parsed["thread_id"] == "ccos_legacy"
 
 
@@ -678,7 +678,7 @@ def test_scratch_rejects_any_registered_project_mention_and_synthesis_records_re
     assert "delegate_to_project" in turn.assistant_message.tool_trace[0]["summary"]
 
     # 2-char CJK registered project name is also blocked from scratch hijacking
-    cjk_service = CCoSService(
+    cjk_service = ZeusService(
         provider=MockLLMProvider(
             responses=[
                 _resp(
@@ -694,7 +694,7 @@ def test_scratch_rejects_any_registered_project_mention_and_synthesis_records_re
             ]
         ),
         provisioner=service.provisioner,
-        config=CCoSConfig(olympus_home=_home, allowed_roots=(projects_root,), record_only=True),
+        config=ZeusConfig(olympus_home=_home, allowed_roots=(projects_root,), record_only=True),
     )
     cjk_turn = cjk_service.send_message("帮我整理一下财务项目的接口文档")
     assert cjk_turn.delegations == []
@@ -705,7 +705,7 @@ def test_scratch_rejects_any_registered_project_mention_and_synthesis_records_re
     synth_home = tmp_path / "synth" / "olympus-home"
     synth_projects = tmp_path / "synth" / "projects"
     synth_projects.mkdir(parents=True)
-    synth_service = CCoSService(
+    synth_service = ZeusService(
         provider=MockLLMProvider(
             responses=[
                 _resp(
@@ -716,7 +716,7 @@ def test_scratch_rejects_any_registered_project_mention_and_synthesis_records_re
                 )
             ]
         ),
-        config=CCoSConfig(
+        config=ZeusConfig(
             olympus_home=synth_home,
             allowed_roots=(synth_projects,),
             max_steps=1,
@@ -750,9 +750,9 @@ def test_record_only_scratch_stays_dispatched_on_refresh_and_emits_real_handoff_
             _resp("Queued general chore."),
         ]
     )
-    service = CCoSService(
+    service = ZeusService(
         provider=provider,
-        config=CCoSConfig(
+        config=ZeusConfig(
             olympus_home=home,
             allowed_roots=(projects_root,),
             record_only=True,

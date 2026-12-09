@@ -23,12 +23,12 @@ from olympus.core.contracts import (
     BudgetLedger,
     DesignSpec,
     GoalSpec,
+    HermesDispatchedRun,
     RunMode,
     RunStatus,
     TaskNode,
     TaskPlan,
     TaskStatus,
-    ZeusDispatchedRun,
 )
 from olympus.core.control import (
     RunControl,
@@ -302,7 +302,7 @@ def _recorded_workspace(state_dir: Path | str | None, run_id: str) -> Path | Non
         if row is None:
             with suppress(sqlite3.Error):
                 row = conn.execute(
-                    "SELECT workspace_root FROM zeus_threads WHERE thread_id = ?",
+                    "SELECT workspace_root FROM hermes_threads WHERE thread_id = ?",
                     (run_id,),
                 ).fetchone()
     except sqlite3.Error:
@@ -362,7 +362,7 @@ class SessionRunner:
         constraints: list[str] | None = None,
         hillclimb_config: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
-        zeus_turn_fence: tuple[str, int, int] | None = None,
+        hermes_turn_fence: tuple[str, int, int] | None = None,
     ) -> SessionEnvelope:
         """Create a run and drive it until a pause or completion."""
         clean_goal = goal.strip()
@@ -372,7 +372,7 @@ class SessionRunner:
                 step_mode=self.config.step_mode,
             )
         if self.config.workflow.strip().lower() == "auto":
-            return self._start_via_zeus(
+            return self._start_via_hermes(
                 goal=clean_goal,
                 title=title,
                 constraints=constraints,
@@ -386,10 +386,10 @@ class SessionRunner:
             constraints=constraints,
             hillclimb_config=hillclimb_config,
             metadata=metadata,
-            zeus_turn_fence=zeus_turn_fence,
+            hermes_turn_fence=hermes_turn_fence,
         )
 
-    def _start_via_zeus(
+    def _start_via_hermes(
         self,
         *,
         goal: str,
@@ -401,11 +401,11 @@ class SessionRunner:
     ) -> SessionEnvelope:
         from dataclasses import replace
 
-        from olympus.session.zeus import (
+        from olympus.session.hermes import (
+            HermesConfig,
+            HermesDispatchRequest,
+            HermesService,
             WorkspaceModeName,
-            ZeusConfig,
-            ZeusDispatchRequest,
-            ZeusService,
         )
 
         provider = self._provider()
@@ -428,21 +428,21 @@ class SessionRunner:
         created_runs: list[tuple[str, WorkflowDefinition, str]] = []
 
         if thread_id is not None:
-            resolved_thread = self.store.get_zeus_thread(thread_id)
+            resolved_thread = self.store.get_hermes_thread(thread_id)
             if resolved_thread is None:
                 return SessionEnvelope.failure(
-                    error=f"Zeus thread '{thread_id}' not found",
+                    error=f"Hermes thread '{thread_id}' not found",
                     run_id=thread_id,
                     step_mode=self.config.step_mode,
                     workflow="auto",
                 )
         else:
-            resolved_thread = self.store.get_or_create_zeus_thread(
+            resolved_thread = self.store.get_or_create_hermes_thread(
                 workspace_id=self.config.workspace_id,
                 workspace_root=self.workspace_root,
             )
 
-        def _dispatch_and_create(req: ZeusDispatchRequest) -> ZeusDispatchedRun:
+        def _dispatch_and_create(req: HermesDispatchRequest) -> HermesDispatchedRun:
             merged_constraints = list(dict.fromkeys([*(constraints or []), *req.constraints]))
             effective_enforcement: Literal["advisory", "strict"] = (
                 "strict"
@@ -493,9 +493,9 @@ class SessionRunner:
                     )
             merged_meta: dict[str, Any] = {
                 **dict(metadata or {}),
-                "dispatched_by": "zeus",
-                "zeus_thread_id": resolved_thread.thread_id,
-                "zeus_rationale": req.rationale,
+                "dispatched_by": "hermes",
+                "hermes_thread_id": resolved_thread.thread_id,
+                "hermes_rationale": req.rationale,
                 "scope_enforcement": effective_enforcement,
             }
             run_id, definition, clean_goal = self._create_run_record(
@@ -509,10 +509,10 @@ class SessionRunner:
                 task_type_override=req.task_type,
                 base_ref_override=req.base_ref,
                 scope_paths_override=merged_scope,
-                zeus_turn_fence=req.turn_fence,
+                hermes_turn_fence=req.turn_fence,
             )
             created_runs.append((run_id, definition, clean_goal))
-            return ZeusDispatchedRun(
+            return HermesDispatchedRun(
                 run_id=run_id,
                 title=title or req.title,
                 workflow_name=definition.name,
@@ -523,10 +523,10 @@ class SessionRunner:
                 rationale=req.rationale,
             )
 
-        zeus = ZeusService(
+        hermes = HermesService(
             store=self.store,
             provider=provider,
-            config=ZeusConfig(
+            config=HermesConfig(
                 workspace_root=self.workspace_root,
                 workspace_id=self.config.workspace_id,
                 default_workspace_mode=ws_mode,
@@ -542,19 +542,19 @@ class SessionRunner:
             ),
             run_dispatcher=_dispatch_and_create,
         )
-        turn, _ = zeus.send_message(
+        turn, _ = hermes.send_message(
             goal,
             thread_id=resolved_thread.thread_id,
             constraints=list(constraints or []),
             hillclimb_config=effective_caller_hc,
         )
-        zeus_usage = TokenUsageSummary(
+        hermes_usage = TokenUsageSummary(
             llm_calls=turn.steps_taken,
             input_tokens=turn.input_tokens,
             output_tokens=turn.output_tokens,
             total_tokens=turn.input_tokens + turn.output_tokens,
             by_actor={
-                "zeus": ActorTokenUsage(
+                "hermes": ActorTokenUsage(
                     llm_calls=turn.steps_taken,
                     input_tokens=turn.input_tokens,
                     output_tokens=turn.output_tokens,
@@ -579,7 +579,7 @@ class SessionRunner:
                 "scope_paths": list(self.config.scope_paths),
                 "metadata": {**dict(self.config.metadata), **dict(metadata or {})},
             }
-            self.store.set_zeus_pending_session_context(turn.thread.thread_id, pending_ctx)
+            self.store.set_hermes_pending_session_context(turn.thread.thread_id, pending_ctx)
             return SessionEnvelope(
                 run_id=turn.thread.thread_id,
                 status=SessionStatus.NEEDS_INPUT,
@@ -587,10 +587,10 @@ class SessionRunner:
                 step_mode=self.config.step_mode,
                 workflow="auto",
                 message=turn.assistant_message.content,
-                token_usage=zeus_usage,
+                token_usage=hermes_usage,
             )
 
-        self.store.set_zeus_pending_session_context(turn.thread.thread_id, None)
+        self.store.set_hermes_pending_session_context(turn.thread.thread_id, None)
         run_id, definition, clean_goal = created_runs[0]
         del replace
         return self._drive(
@@ -613,7 +613,7 @@ class SessionRunner:
         task_type_override: str | None = None,
         base_ref_override: str | None = None,
         scope_paths_override: list[str] | None = None,
-        zeus_turn_fence: tuple[str, int, int] | None = None,
+        hermes_turn_fence: tuple[str, int, int] | None = None,
     ) -> tuple[str, WorkflowDefinition, str]:
         clean_goal = goal.strip()
         definition = load_workflow(workflow)
@@ -679,7 +679,7 @@ class SessionRunner:
             base_ref=base_ref_override if base_ref_override is not None else self.config.base_ref,
             scope_paths=effective_scope,
             actor="session",
-            zeus_turn_fence=zeus_turn_fence,
+            hermes_turn_fence=hermes_turn_fence,
         )
         toplevel = _git_toplevel(self.workspace_root)
         started_payload: dict[str, Any] = {
@@ -719,7 +719,7 @@ class SessionRunner:
         task_type_override: str | None = None,
         base_ref_override: str | None = None,
         scope_paths_override: list[str] | None = None,
-        zeus_turn_fence: tuple[str, int, int] | None = None,
+        hermes_turn_fence: tuple[str, int, int] | None = None,
     ) -> tuple[str, WorkflowDefinition, str]:
         """Persist a new run record and ``session.started`` event without blocking on execution."""
         return self._create_run_record(
@@ -733,7 +733,7 @@ class SessionRunner:
             task_type_override=task_type_override,
             base_ref_override=base_ref_override,
             scope_paths_override=scope_paths_override,
-            zeus_turn_fence=zeus_turn_fence,
+            hermes_turn_fence=hermes_turn_fence,
         )
 
     def execute_created_run(
@@ -782,7 +782,7 @@ class SessionRunner:
         task_type_override: str | None = None,
         base_ref_override: str | None = None,
         scope_paths_override: list[str] | None = None,
-        zeus_turn_fence: tuple[str, int, int] | None = None,
+        hermes_turn_fence: tuple[str, int, int] | None = None,
     ) -> SessionEnvelope:
         try:
             run_id, definition, clean_goal = self._create_run_record(
@@ -796,7 +796,7 @@ class SessionRunner:
                 task_type_override=task_type_override,
                 base_ref_override=base_ref_override,
                 scope_paths_override=scope_paths_override,
-                zeus_turn_fence=zeus_turn_fence,
+                hermes_turn_fence=hermes_turn_fence,
             )
         except ConcurrencyConflictError:
             raise
@@ -814,14 +814,14 @@ class SessionRunner:
     def reply(self, *, run_id: str, message: str) -> SessionEnvelope:
         """Route one free-form reply and continue the same workflow."""
         text = message.strip()
-        zeus_thread = self.store.get_zeus_thread(run_id)
-        if zeus_thread is not None:
-            if zeus_thread.workspace_root:
-                recorded_root = Path(zeus_thread.workspace_root).resolve()
+        hermes_thread = self.store.get_hermes_thread(run_id)
+        if hermes_thread is not None:
+            if hermes_thread.workspace_root:
+                recorded_root = Path(hermes_thread.workspace_root).resolve()
                 if recorded_root != self.workspace_root:
                     return SessionEnvelope.failure(
                         error=(
-                            f"--workspace {self.workspace_root} does not match the Zeus thread's "
+                            f"--workspace {self.workspace_root} does not match the Hermes thread's "
                             f"recorded workspace {recorded_root}; refusing to continue in a "
                             "different repository"
                         ),
@@ -829,7 +829,9 @@ class SessionRunner:
                         step_mode=self.config.step_mode,
                         workflow="auto",
                     )
-            pending_ctx = self.store.get_zeus_pending_session_context(zeus_thread.thread_id) or {}
+            pending_ctx = (
+                self.store.get_hermes_pending_session_context(hermes_thread.thread_id) or {}
+            )
             restored_step_mode = self.config.step_mode
             if not self.config.step_mode_explicit and isinstance(
                 pending_ctx.get("step_mode"), str
@@ -847,7 +849,7 @@ class SessionRunner:
                     pause_kind=PauseKind.CLARIFY,
                     step_mode=restored_step_mode,
                     workflow="auto",
-                    message="Reply was empty; please answer Zeus's clarifying question.",
+                    message="Reply was empty; please answer Hermes's clarifying question.",
                 )
             from dataclasses import replace
 
@@ -896,13 +898,13 @@ class SessionRunner:
                 if isinstance(pending_ctx.get("title"), str) and pending_ctx["title"].strip()
                 else None
             )
-            return restored_runner._start_via_zeus(
+            return restored_runner._start_via_hermes(
                 goal=text,
                 title=restored_title,
                 constraints=restored_constraints,
                 hillclimb_config=restored_cfg.hillclimb_config,
                 metadata=restored_cfg.metadata,
-                thread_id=zeus_thread.thread_id,
+                thread_id=hermes_thread.thread_id,
             )
         try:
             snap = self.store.get_run(run_id)
