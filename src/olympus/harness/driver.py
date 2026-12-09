@@ -1,4 +1,8 @@
-"""Execution contract for external coding agent harnesses (Pi, OpenCode, and future drivers)."""
+"""Execution contract for external coding agent harnesses.
+
+Shipped drivers: Pi, OpenCode, and Claude Code; third-party harnesses register
+through :func:`register_external_driver`.
+"""
 
 from __future__ import annotations
 
@@ -40,7 +44,7 @@ NonEmptySetting = Annotated[str, StringConstraints(strip_whitespace=True, min_le
 
 _REMOVED_NATIVE_ERROR = (
     "Custom native coding agent has been removed; configure an external driver "
-    "('pi', 'opencode', or 'auto')."
+    "('pi', 'opencode', 'claude_code', or 'auto')."
 )
 
 
@@ -56,7 +60,9 @@ def _reject_native_spec(spec: str) -> str:
     return cleaned
 
 
-_RESERVED_DRIVER_NAMES: frozenset[str] = frozenset({"native", "auto", "pi", "opencode"})
+_RESERVED_DRIVER_NAMES: frozenset[str] = frozenset(
+    {"native", "auto", "pi", "opencode", "claude_code"}
+)
 _EXTRA_DRIVERS_LOCK = threading.Lock()
 _EXTRA_EXTERNAL_DRIVERS: dict[
     str, tuple[ExternalDriverFactory, DriverAvailabilityProbe | None]
@@ -349,6 +355,7 @@ def resolve_driver_spec(
     1. Registered extra external drivers whose availability probe passes.
     2. ``pi`` (when ``pi_available()`` on an external-driver-eligible provider).
     3. ``opencode`` (when ``opencode_available()`` on an external-driver-eligible provider).
+    4. ``claude_code`` (when ``claude_code_available()`` on an external-driver-eligible provider).
     Raises :class:`ExternalDriverUnavailableError` if none is available.
     """
     cleaned = _reject_native_spec(spec)
@@ -371,12 +378,16 @@ def resolve_driver_spec(
             return f"pi@{model}" if model else "pi"
         if opencode_available():
             return f"opencode@{model}" if model else "opencode"
+        from olympus.harness.claude_code import claude_code_available
+
+        if claude_code_available():
+            return f"claude_code@{model}" if model else "claude_code"
 
     raise ExternalDriverUnavailableError(
-        "No external coding agent driver is available (checked: pi, opencode). "
-        "Install Pi (https://github.com/badlogic/pi-mono) or OpenCode (https://opencode.ai), "
-        "or configure an explicit registered external driver. Custom native coding agent "
-        "fallback has been removed."
+        "No external coding agent driver is available (checked: pi, opencode, claude_code). "
+        "Install Pi (https://github.com/badlogic/pi-mono), OpenCode (https://opencode.ai), "
+        "or Claude Code (https://code.claude.com), or configure an explicit registered "
+        "external driver. Custom native coding agent fallback has been removed."
     )
 
 
@@ -448,6 +459,7 @@ def default_driver_factories(
     model_provider: ModelProviderFactory | None = None,
 ) -> dict[str, DriverFactory]:
     """Lazily build the external drivers shipped with Olympus (never at import time)."""
+    from olympus.harness.claude_code import ClaudeCodeDriver
     from olympus.harness.opencode import OpenCodeDriver
     from olympus.harness.pi import PiDriver
 
@@ -469,6 +481,11 @@ def default_driver_factories(
             run_id=run_id,
             provider=provider,
             context_window=context_window,
+        ),
+        "claude_code": lambda: ClaudeCodeDriver(
+            store=store,
+            run_id=run_id,
+            provider=provider,
         ),
     }
 
